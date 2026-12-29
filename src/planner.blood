@@ -95,6 +95,52 @@ priv fn bind_row(mut row: Branch, inputs: Vec<Field>, sqlite: bool) {
     }
 }
 
+// After demand specialization, a ground string relation with one
+// remaining column is a membership test. Keep tuple alternatives intact
+// when more than one column still needs a comparison.
+priv fn membership(policy: Policy, source: Source, inputs: Vec<Field>, sqlite: bool) -> str {
+    if source.rules.len() < 2 {
+        return ""
+    }
+    let slot = inputs.len()
+    for i in 0..inputs.len() {
+        let input = inputs[i]
+        if input.known.is_empty() {
+            if slot < inputs.len() || input.typ != "string" || input.physical != "text" {
+                return ""
+            }
+            slot = i
+        }
+    }
+    if slot == inputs.len() {
+        return ""
+    }
+    for m in policy.mappings {
+        if key(m.head) == source.key {
+            return ""
+        }
+    }
+    let values: Vec<str> = []
+    for rule in source.rules {
+        if !rule.body.is_empty() {
+            return ""
+        }
+        for i in 0..inputs.len() {
+            let term = rule.head.args[i]
+            if !term.literal || term.typ != "string" || (i != slot && term.value != inputs[i].known) {
+                return ""
+            }
+        }
+        let value = literal(rule.head.args[slot],sqlite)
+        if !values.contains(value) {
+            values.push(value)
+        }
+    }
+    let column = inputs[slot].sql
+    let collate = collation("text",sqlite)
+    "$column$collate IN (${std.text.join(values,", ")})"
+}
+
 priv fn premise(mut plan: Plan, policy: Policy, a: Atom, vars: Map<str,Field>) -> Vec<Branch> fails { Problem } {
     let source = plan.sources.get(a.name) ?? { fail .Invalid { message: "unknown source" } }
     let inputs: Vec<Field> = []
@@ -115,7 +161,40 @@ priv fn premise(mut plan: Plan, policy: Policy, a: Atom, vars: Map<str,Field>) -
             }
         }
     }
-    relation(mut plan,policy,id,inputs)?
+    if !plan.decision || !plan.working.keys_view().is_empty() {
+        return relation(mut plan,policy,id,inputs)?
+    }
+    let closed = !source.rules.is_empty()
+    for input in inputs {
+        if input.sql.is_empty() && !input.wildcard {
+            return relation(mut plan,policy,id,inputs)?
+        }
+        if input.local {
+            closed = false
+        }
+    }
+    let specialized = plan.sources.get(id) ?? source
+    let test_sql = membership(policy,specialized,inputs,plan.sqlite)
+    if !test_sql.is_empty() {
+        return [Branch { fields: inputs, checks: [test_sql] }]
+    }
+    // A closed subgoal depends only on parameters, constants or host
+    // columns. Reuse its witness test across sibling alternatives.
+    let guard = if closed { "$id:${std.json.encode(inputs)}" } else { "" }
+    if closed && plan.guards.lookup(guard) is .Some(check) {
+        return [Branch { fields: inputs, guards: [check.clone()] }]
+    }
+    let rows = relation(mut plan,policy,id,inputs)?
+    if rows.is_empty() {
+        return []
+    }
+    let row = if rows.len() == 1 { rows[0].clone() } else { existence(rows,inputs) }
+    if closed && !row.sources.is_empty() {
+        let check = "EXISTS (${select_sql(row,"1")})"
+        plan.guards.insert(guard,check.clone())
+        return [Branch { fields: inputs, guards: [check] }]
+    }
+    [row]
 }
 
 priv struct Binding {
@@ -131,6 +210,11 @@ priv fn extend(mut binding: Binding, a: Atom, child: Branch, sqlite: bool) {
     for check in child.checks {
         if !binding.row.checks.contains(check) {
             binding.row.checks.push(check.clone())
+        }
+    }
+    for guard in child.guards {
+        if !binding.row.guards.contains(guard) {
+            binding.row.guards.push(guard.clone())
         }
     }
     if !child.steps.is_empty() {
@@ -177,20 +261,30 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
             pending.push(i)
         }
     }
+    let factor = plan.decision && plan.working.keys_view().is_empty()
     while !pending.is_empty() && !bindings.is_empty() {
         let best: u64 = 0
         let score: u64 = 0
         for j in 0..pending.len() {
             let a = r.body[pending[j]]
             let rank: u64 = if plan.working.contains(a.name) { 100 } else { 0 }
-            if plan.sources.lookup(a.name) is .Some(node) {
-                if !node.rules.is_empty() && node.rules[0].body.is_empty() {
-                    rank += 10
-                }
-            }
             for t in a.args {
                 if t.literal || t.name.starts_with("$") || bindings[0].vars.contains(t.name) {
                     rank += 1
+                }
+            }
+            if plan.sources.lookup(a.name) is .Some(node) {
+                // Bind shared keys before expanding alternatives. Keep the
+                // usual priority for single facts and recursive walks.
+                if factor && node.rules.len() > 1 && !closure(plan.graph,a.name).contains(a.name) {
+                    rank = if node.rules[0].body.is_empty() { 0 } else { 1 }
+                } else {
+                    if factor {
+                        rank += 2
+                    }
+                    if !node.rules.is_empty() && node.rules[0].body.is_empty() {
+                        rank += 10
+                    }
                 }
             }
             if rank > score {
@@ -217,6 +311,15 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
     let rows: Vec<Branch> = []
     for binding in bindings {
         rows.push(finish_rule(mut plan,policy,target,r,inputs,binding)?)
+    }
+    // A bound rule can share scans introduced before its first split.
+    if factor && rows.len() > 1 {
+        for input in inputs {
+            if input.sql.is_empty() {
+                return rows
+            }
+        }
+        return [existence(rows,inputs)]
     }
     rows
 }
@@ -693,6 +796,7 @@ priv fn query(mut plan: Plan, policy: Policy, op: Operation, k: str, mut types: 
 }
 
 priv fn decision(mut plan: Plan, policy: Policy, op: Operation, k: str, resource: str) -> str fails { Problem } {
+    plan.decision = true
     let names = policy.variants.get(k) ?? []
     let branches: Vec<str> = []
     for name in names {

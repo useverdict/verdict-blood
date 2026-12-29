@@ -37,6 +37,7 @@ priv fn collation(physical: str, sqlite: bool) -> str {
     ""
 }
 
+@derive(std.Json)
 priv struct Field {
     sql: str = ""
     typ: str = ""
@@ -59,6 +60,8 @@ priv struct Source {
 priv struct Plan {
     sqlite: bool = false
     proof: bool = false
+    decision: bool = false
+    guards: Map<str,str> = Map.new()
     context: SqlContext
     graph: Map<str,Vec<str>> = Map.new()
     serial: u64 = 0
@@ -172,7 +175,80 @@ priv struct Branch {
     fields: Vec<Field> = []
     sources: Vec<str> = []
     checks: Vec<str> = []
+    guards: Vec<str> = []
     steps: str = ""
+}
+
+// Aliases are unique per scan. A source shared by every alternative
+// therefore denotes the same binding, including its correlated columns.
+priv fn existence(rows: Vec<Branch>, inputs: Vec<Field>) -> Branch {
+    let common = Branch { fields: inputs.clone() }
+    for source in rows[0].sources {
+        if (rows.all { row => row.sources.contains(source) }) {
+            common.sources.push(source.clone())
+        }
+    }
+    for check in rows[0].checks {
+        if (rows.all { row => row.checks.contains(check) }) {
+            common.checks.push(check.clone())
+        }
+    }
+    for guard in rows[0].guards {
+        if (rows.all { row => row.guards.contains(guard) }) {
+            common.guards.push(guard.clone())
+        }
+    }
+    let groups: Map<str,Vec<Branch>> = Map.new()
+    for row in rows {
+        let rest = Branch {}
+        rest.sources = row.sources.filter { source => !common.sources.contains(source) }
+        rest.checks = row.checks.filter { check => !common.checks.contains(check) }
+        rest.guards = row.guards.filter { guard => !common.guards.contains(guard) }
+        let guard = rest.guards.pop() ?? ""
+        let group = groups.get(guard) ?? []
+        group.push(rest)
+        groups.insert(guard,group)
+    }
+    let alternatives: Vec<str> = []
+    for guard in groups.keys_view() {
+        let terms: Vec<str> = []
+        for rest in groups.get(guard) ?? [] {
+            let condition = ""
+            if !rest.sources.is_empty() {
+                let query = select_sql(rest,"1")
+                condition = "EXISTS ($query)"
+            } else if !rest.checks.is_empty() || !rest.guards.is_empty() {
+                condition = std.text.join(predicates(rest)," AND ")
+            } else if guard.is_empty() {
+                return common
+            } else {
+                terms = []
+                break
+            }
+            if !terms.contains(condition) {
+                terms.push(condition)
+            }
+        }
+        let choices = std.text.join(terms,"\n  OR ")
+        if guard.is_empty() {
+            alternatives.push(choices)
+        } else if terms.is_empty() {
+            alternatives.push(guard.clone())
+        } else {
+            alternatives.push("($guard AND ($choices))")
+        }
+    }
+    let choices = std.text.join(alternatives,"\n  OR ")
+    common.checks.push("($choices)")
+    common
+}
+
+priv fn predicates(row: Branch) -> Vec<str> {
+    let checks = row.checks.clone()
+    for guard in row.guards {
+        checks.push(guard.clone())
+    }
+    checks
 }
 
 priv fn select_sql(row: Branch, columns: str) -> str {
@@ -180,7 +256,7 @@ priv fn select_sql(row: Branch, columns: str) -> str {
     if !row.sources.is_empty() {
         sql.push("\nFROM ${std.text.join(row.sources,"\nCROSS JOIN ")}")
     }
-    sql.push(where_sql(row.checks))
+    sql.push(where_sql(predicates(row)))
     sql
 }
 
