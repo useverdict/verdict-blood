@@ -1,10 +1,19 @@
 #!/usr/bin/env node
+import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
-const args=process.argv.slice(2), values={suite:'scenarios',dialect:'pg',seeds:'25','conformance-cli':resolve(root,'../verdict-conformance/packages/conformance/dist/cli.js')};
+function conformanceCli() {
+  const relative='verdict-conformance/packages/conformance/dist/cli.js';
+  for(let dir=root; dirname(dir)!==dir; dir=dirname(dir)) {
+    const candidate=resolve(dir,relative);
+    if(existsSync(candidate)) return candidate;
+  }
+  return resolve(root,'..',relative);
+}
+const args=process.argv.slice(2), values={suite:'scenarios',dialect:'pg',seeds:'25','conformance-cli':conformanceCli()};
 let json=false, skipBuild=false;
 for(let i=0;i<args.length;i++) {
   const a=args[i];

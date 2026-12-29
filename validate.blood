@@ -1,0 +1,299 @@
+namespace verdict_blood
+
+priv fn closure(graph: Map<str,Vec<str>>, root: str) -> Set<str> {
+    let found: Set<str> = Set.new()
+    let work = graph.get(root) ?? []
+    while !work.is_empty() {
+        let node = work.pop() ?? ""
+        if found.insert(node.clone()) {
+            let edges = graph.get(node) ?? []
+            for edge in edges {
+                work.push(edge.clone())
+            }
+        }
+    }
+    found
+}
+
+priv fn variable(t: Term) -> bool {
+    !t.name.is_empty() && !t.name.starts_with("$") && t.name != "_"
+}
+
+priv fn bound(t: Term, names: Set<str>) -> bool {
+    !variable(t) || names.contains(t.name)
+}
+
+priv fn check_terms(policy: Policy, a: Atom, mut qualifiers: Map<str,str>) fails { Problem } {
+    for t in a.args {
+        if t.name.starts_with("$") && !policy.globals.contains(t.name) {
+            fail .Invalid { message: "undeclared global ${t.name}" }
+        }
+        if variable(t) && !t.typ.is_empty() {
+            if (qualifiers.get(t.name) ?? t.typ.clone()) != t.typ {
+                fail .Invalid { message: "conflicting qualifiers" }
+            }
+            qualifiers.insert(t.name.clone(),t.typ.clone())
+        }
+    }
+}
+
+priv fn check_rule(policy: Policy, r: Rule) fails { Problem } {
+    let names: Set<str> = Set.new()
+    let qualifiers: Map<str,str> = Map.new()
+    check_terms(policy,r.head,mut qualifiers)?
+    for a in r.body {
+        check_terms(policy,a,mut qualifiers)?
+        if a.op.is_empty() && !a.neg {
+            for t in a.args {
+                if variable(t) {
+                    names.insert(t.name.clone())
+                }
+            }
+        }
+    }
+    loop {
+        let before = names.len()
+        for a in r.body {
+            if a.op == "=" {
+                for i in 0..2 {
+                    if bound(a.args[1-i],names) && variable(a.args[i]) {
+                        names.insert(a.args[i].name.clone())
+                    }
+                }
+            }
+        }
+        if before == names.len() {
+            break
+        }
+    }
+    for t in r.head.args {
+        let terminal = policy.profile == "authorization" && one_of(["allow","deny"],r.head.name) && r.head.args.len() == 3
+        if terminal && (t.name == "_" || (!t.typ.is_empty() && !bound(t,names))) {
+            continue
+        }
+        if t.name == "_" || !bound(t,names) {
+            fail .Invalid { message: "unbound head ${t.name}" }
+        }
+    }
+    for a in r.body {
+        for t in a.args {
+            if !bound(t,names) {
+                fail .Invalid { message: "unbound variable ${t.name}" }
+            }
+        }
+        if a.op.is_empty() {
+            if !policy.graph.contains(key(a)) {
+                fail .Invalid { message: "unknown predicate ${key(a)}" }
+            }
+            if policy.profile == "authorization" && one_of(["allow","deny","authorize"],a.name) {
+                fail .Invalid { message: "terminal predicate" }
+            }
+            if a.neg {
+                if closure(policy.graph,key(a)).contains(key(r.head)) {
+                    fail .Invalid { message: "negative cycle" }
+                }
+                if policy.profile == "authorization" {
+                    for other in policy.rules {
+                        if key(other.head) == key(a) && !other.body.is_empty() {
+                            fail .Invalid { message: "negation requires facts" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn signature(policy: Policy, r: Rule) -> Vec<str> {
+    let vars: Map<str,str> = Map.new()
+    for a in r.body {
+        if a.op.is_empty() {
+            let types = policy.types.get(key(a)) ?? []
+            for i in 0..a.args.len() {
+                let t = a.args[i]
+                if variable(t) {
+                    let typ = types.get_cloned(i) ?? ""
+                    if !typ.is_empty() {
+                        vars.insert(t.name.clone(),typ)
+                    }
+                }
+            }
+        }
+    }
+    for a in r.body {
+        if a.op == "=" {
+            for i in 0..2 {
+                let t = a.args[i]
+                let other = a.args[1-i]
+                let typ = logical(policy,other,vars)
+                if variable(t) && !typ.is_empty() {
+                    vars.insert(t.name.clone(),typ)
+                }
+            }
+        }
+    }
+    let result: Vec<str> = []
+    for t in r.head.args {
+        result.push(logical(policy,t,vars))
+    }
+    result
+}
+
+priv fn logical(policy: Policy, t: Term, vars: Map<str,str>) -> str {
+    if t.name.starts_with("$") {
+        let g = policy.globals.get(t.name) ?? Term {}
+        return g.typ.clone()
+    }
+    if !t.typ.is_empty() {
+        return t.typ.clone()
+    }
+    vars.get(t.name) ?? ""
+}
+
+priv fn validate(mut policy: Policy) fails { Problem } {
+    for m in policy.mappings {
+        let k = key(m.head)
+        let types: Vec<str> = []
+        for t in m.head.args {
+            types.push(t.typ.clone())
+        }
+        if policy.types.lookup(k) is .Some(prior) {
+            if prior != types {
+                policy.mixed.insert(k.clone())
+            }
+        }
+        policy.types.insert(k.clone(),types)
+        policy.graph.insert(k,[])
+        for clause in m.filters {
+            for a in clause {
+                let t = a.args[0]
+                if !t.name.is_empty() {
+                    let g = policy.globals.get(t.name) ?? Term { name: "missing" }
+                    if !g.name.is_empty() {
+                        fail .Invalid { message: "expected constant in filter" }
+                    }
+                }
+                if t.typ == "null" && !one_of(["==","!="],a.op) {
+                    fail .Invalid { message: "invalid null comparison" }
+                }
+            }
+        }
+    }
+    for r in policy.rules {
+        let k = key(r.head)
+        let edges = policy.graph.get(k) ?? []
+        for a in r.body {
+            if a.op.is_empty() {
+                edges.push(key(a))
+            }
+        }
+        policy.graph.insert(k,edges)
+    }
+    if policy.profile == "authorization" {
+        for arity in 1..4 {
+            if policy.graph.contains("authorize/$arity") {
+                fail .Invalid { message: "reserved authorize" }
+            }
+        }
+    }
+    for r in policy.rules {
+        check_rule(policy,r)?
+    }
+    loop {
+        let changed = false
+        for r in policy.rules {
+            let k = key(r.head)
+            let types = policy.types.get(k) ?? Vec.filled(r.head.args.len(),"")
+            let inferred = signature(policy,r)
+            for i in 0..types.len() {
+                if types[i].is_empty() && !inferred[i].is_empty() {
+                    types.replace(i,inferred[i].clone()) ?? ""
+                    changed = true
+                }
+            }
+            policy.types.insert(k,types)
+        }
+        if !changed {
+            break
+        }
+    }
+    for r in policy.rules {
+        let inferred = signature(policy,r)
+        let expected = policy.types.get(key(r.head)) ?? []
+        for i in 0..inferred.len() {
+            if !inferred[i].is_empty() && inferred[i] != expected[i] {
+                policy.mixed.insert(key(r.head))
+            }
+        }
+        let vars: Map<str,str> = Map.new()
+        for a in r.body {
+            let types = policy.types.get(key(a)) ?? []
+            for i in 0..types.len() {
+                if variable(a.args[i]) {
+                    vars.insert(a.args[i].name.clone(),types[i].clone())
+                }
+            }
+        }
+        for a in r.body {
+            if one_of(["<","<=",">",">="],a.op) {
+                for t in a.args {
+                    if entity(logical(policy,t,vars)) {
+                        fail .Invalid { message: "identity ordering" }
+                    }
+                }
+            }
+        }
+    }
+    if policy.profile == "authorization" {
+        let allow = policy.types.get("allow/3") ?? []
+        let deny = policy.types.get("deny/3") ?? []
+        if allow.len() == 3 && deny.len() == 3 {
+            for i in 0..3 {
+                if deny[i].is_empty() {
+                    deny.replace(i,allow[i].clone()) ?? ""
+                }
+            }
+            policy.types.insert("deny/3",deny)
+        }
+    }
+}
+
+// Track native column families through variable projections, including recursive heads.
+priv fn infer_storage(mut policy: Policy) {
+    for m in policy.mappings {
+        if !m.physical.is_empty() {
+            let k = key(m.head)
+            if policy.storage.lookup(k) is .Some(prior) {
+                if prior != m.physical {
+                    policy.mixed.insert(k.clone())
+                }
+            }
+            policy.storage.insert(k,m.physical.clone())
+        }
+    }
+    loop {
+        let changed = false
+        for r in policy.rules {
+            let k = key(r.head)
+            let storage = policy.storage.get(k) ?? Vec.filled(r.head.args.len(),"")
+            for a in r.body {
+                let cols = policy.storage.get(key(a)) ?? []
+                for i in 0..cols.len() {
+                    if cols[i].is_empty() || !variable(a.args[i]) {
+                        continue
+                    }
+                    for j in 0..r.head.args.len() {
+                        if storage[j].is_empty() && r.head.args[j].name == a.args[i].name {
+                            storage.replace(j,cols[i].clone()) ?? ""
+                            changed = true
+                        }
+                    }
+                }
+            }
+            policy.storage.insert(k,storage)
+        }
+        if !changed {
+            break
+        }
+    }
+}

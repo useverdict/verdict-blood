@@ -1,0 +1,163 @@
+namespace verdict_blood
+
+@derive(std.Json)
+priv struct Ground {
+    kind: str = ""
+    entityType: str = ""
+    id: str = ""
+    iso: str = ""
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json)
+priv struct Argument {
+    free: str = ""
+    typeName: str = ""
+    bound: Ground = Ground {}
+}
+
+@derive(std.Json)
+priv struct Operation {
+    kind: str = ""
+    actor: Ground = Ground {}
+    action: str = ""
+    resource: Ground = Ground {}
+    resourceType: str = ""
+    predicate: str = ""
+    relation: str = ""
+    candidateDomain: Vec<Ground> = []
+    args: Vec<Argument> = []
+}
+
+@derive(std.Json)
+priv struct ContextFact {
+    predicate: str = ""
+    terms: Vec<Ground> = []
+}
+
+@derive(std.Json)
+priv struct Column {
+    name: str = ""
+    sqlType: str = ""
+    nullable: bool = false
+}
+
+@derive(std.Json)
+priv struct Table {
+    tableName: str = ""
+    columns: Vec<Column> = []
+}
+
+@derive(std.Json)
+priv struct Request {
+    id: str = ""
+    op: str = ""
+    sessionId: str = ""
+    policyVd: str = ""
+    profile: str = ""
+    dialect: str = ""
+    tables: Vec<Table> = []
+    operation: Operation = Operation {}
+    runtimeBindings: Map<str,Ground> = Map.new()
+    contextPredicates: Vec<str> = []
+    contextFacts: Vec<ContextFact> = []
+}
+
+priv fn ground(g: Ground) -> Term {
+    if g.kind == "identity" {
+        return Term { typ: g.entityType.clone(), value: g.id.clone() }
+    }
+    if g.kind == "bool" {
+        return Term { typ: "boolean",value: g.value.encode() }
+    }
+    if g.kind == "timestamptz" {
+        return Term { typ: g.kind.clone(),value: g.iso.clone() }
+    }
+    Term { typ: g.kind.clone(),value: g.value.as_str() ?? "" }
+}
+
+priv struct Session {
+    policy: Policy
+    templates: Map<str,Template> = Map.new()
+}
+
+priv struct Template {
+    sql: str
+    origins: Vec<str>
+    casts: Vec<str>
+    types: Vec<str>
+    result: str
+}
+
+priv fn load(req: Request) -> Session fails { Problem } {
+    let policy = parse(req.policyVd,req.profile)?
+    if req.dialect == "sqlite" || policy.database == "sqlite" {
+        fail .Invalid { message: "PostgreSQL required" }
+    }
+    for m in mut policy.mappings {
+        let contextual = req.contextPredicates.contains(m.head.name)
+        if m.table.is_empty() && !m.context {
+            m.table = m.head.name.clone()
+            for i in 0..m.head.args.len() {
+                m.columns.push("c$i")
+                m.physical.push(native(m.head.args[i].typ))
+            }
+            m.context = contextual
+        }
+    }
+    infer_storage(mut policy)
+    Session { policy: policy }
+}
+
+priv fn answer(req: Request, negative: bool, mut sessions: Map<str,Session>) -> str fails { Problem } {
+    let id = std.json.encode(req.id)
+    if negative {
+        let _policy = parse(req.policyVd,"")?
+        return "{\"id\":$id,\"ok\":true,\"rejected\":false}"
+    }
+    if req.op == "load" {
+        if req.sessionId.trim().is_empty() {
+            return "{\"id\":$id,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"missing sessionId\"}}"
+        }
+        sessions.insert(req.sessionId.clone(),load(req)?)
+        return "{\"id\":$id,\"ok\":true}"
+    }
+    if req.op != "compile" && req.op != "unload" {
+        return "{\"id\":$id,\"ok\":false,\"error\":{\"code\":\"UNKNOWN_OP\",\"message\":\"unknown operation\"}}"
+    }
+    let session = sessions.remove(req.sessionId)
+    let .Some(s) = session else {
+        return "{\"id\":$id,\"ok\":false,\"error\":{\"code\":\"UNKNOWN_SESSION\",\"message\":\"unknown session\"}}"
+    }
+    if req.op == "unload" {
+        return "{\"id\":$id,\"ok\":true}"
+    }
+    let response = compile(mut s,req) catch {
+        Problem.Invalid { message } => {
+            sessions.insert(req.sessionId.clone(),s)
+            fail .Invalid { message: message }
+        }
+    }
+    sessions.insert(req.sessionId.clone(),s)
+    response
+}
+
+priv fn response(line: str, negative: bool, mut sessions: Map<str,Session>) -> str {
+    let req = std.json.decode<Request>(line) ?? { return "{\"id\":null,\"ok\":false,\"error\":{\"code\":\"INVALID_JSON\",\"message\":\"invalid request\"}}\n" }
+    let id = std.json.encode(req.id)
+    if req.id.trim().is_empty() {
+        return "{\"id\":$id,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"missing id\"}}\n"
+    }
+    let start = std.perf.now_ns()
+    let result = answer(req,negative,mut sessions) catch {
+        Problem.Invalid { message } => {
+            let msg = std.json.encode(message)
+            if negative {
+                return "{\"id\":$id,\"ok\":true,\"rejected\":true,\"errorName\":\"ParseError\",\"errorMessage\":$msg}\n"
+            }
+            return "{\"id\":$id,\"ok\":false,\"error\":{\"code\":\"COMPILE_ERROR\",\"message\":$msg}}\n"
+        }
+    }
+    let elapsed = (std.perf.now_ns()-start)/1000
+    "${result[0..result.len()-1]},\"compileMicros\":$elapsed}\n"
+}

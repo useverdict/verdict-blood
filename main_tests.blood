@@ -5,17 +5,17 @@ test "compiler responds to a load request" {
         std.sys.Stdio.Capture.feed_text("{\"id\":\"1\",\"op\":\"load\",\"sessionId\":\"s\"}\n")
         run(false) ?? ()
         let output = std.sys.Stdio.Capture.stdout_text() ?? ""
-        assert output.contains("\"compileMicros\":0")
+        assert output.contains("\"compileMicros\":")
     }
 }
 
 test "compiler tracks sessions and rejects invalid operations" {
     provide { std.sys.Stdio.Capture } {
-        std.sys.Stdio.Capture.feed_text("{\"id\":\"1\",\"op\":\"compile\",\"sessionId\":\"s\"}\n{\"id\":\"2\",\"op\":\"load\",\"sessionId\":\"s\"}\n{\"id\":\"3\",\"op\":\"compile\",\"sessionId\":\"s\"}\n{\"id\":\"4\",\"op\":\"unload\",\"sessionId\":\"s\"}\n{\"id\":\"5\",\"op\":\"bad\"}\nnot json\n")
+        std.sys.Stdio.Capture.feed_text("{\"id\":\"1\",\"op\":\"compile\",\"sessionId\":\"s\"}\n{\"id\":\"2\",\"op\":\"load\",\"sessionId\":\"s\"}\n{\"id\":\"3\",\"op\":\"compile\",\"sessionId\":\"s\",\"operation\":{\"kind\":\"prove\"}}\n{\"id\":\"4\",\"op\":\"unload\",\"sessionId\":\"s\"}\n{\"id\":\"5\",\"op\":\"bad\"}\nnot json\n")
         run(false) ?? ()
         let output = std.sys.Stdio.Capture.stdout_text() ?? ""
         assert output.contains("UNKNOWN_SESSION")
-        assert output.contains("stub-unimplemented")
+        assert output.contains("prove-unsupported")
         assert output.contains("\"id\":\"4\",\"ok\":true")
         assert output.contains("UNKNOWN_OP")
         assert output.contains("INVALID_JSON")
@@ -28,7 +28,7 @@ test "negative mode rejects policy" {
         run(true) ?? ()
         let output = std.sys.Stdio.Capture.stdout_text() ?? ""
         assert output.contains("\"rejected\":true")
-        assert output.contains("StubUnimplemented")
+        assert output.contains("ParseError")
     }
 }
 
@@ -41,4 +41,45 @@ test "framing and required fields" {
         assert output.contains("\"id\":\"b\",\"ok\":true")
         assert !output.contains("INVALID_JSON")
     }
+}
+
+test "session rebinds query parameters" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"id\":\"l\",\"op\":\"load\",\"sessionId\":\"s\",\"policyVd\":\"declare p(int);\"}\n")
+        for n in ["1", "2"] {
+            std.sys.Stdio.Capture.feed_text("{\"id\":\"$n\",\"op\":\"compile\",\"sessionId\":\"s\",\"operation\":{\"kind\":\"query\",\"predicate\":\"p\",\"args\":[{\"bound\":{\"kind\":\"int\",\"value\":\"$n\"}}]}}\n")
+        }
+        run(false) ?? ()
+        let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert output.contains("\"cacheHit\":true")
+        assert output.contains("\"value\":\"2\"")
+    }
+}
+
+test "authorization reserves its decision and restricts negation" {
+    for source in ["authorize(User:a, \"read\", Doc:d);", "p(1); q(x) if p(x); r(x) if p(x) and not q(x);", "p(1); q(x) if p(x) and x < User:a;"] {
+        let result = try parse(source,"")
+        assert result.is_err()
+    }
+    let general = try parse("@profile(\"general\") p(1); q(x) if p(x); r(x) if p(x) and not q(x);","")
+    assert general.is_ok()
+    let cycle = try parse("@profile(\"general\") p(1); q(x) if p(x) and not r(x); r(x) if q(x);","")
+    assert cycle.is_err()
+}
+
+test "reachable globals fail closed and unrelated queries still compile" {
+    let session = load(Request { policyVd: "declare $$limit: int; p(1); q(x) if p(x) and x < $$limit;" })?
+    let req = Request { operation: Operation { kind: "query",predicate: "q",args: [Argument { free: "x" }] } }
+    let missing = try compile(mut session,req)
+    assert missing.is_err()
+    req.operation.predicate = "p"
+    let unrelated = compile(mut session,req)?
+    assert unrelated.contains("\"resultKind\":\"tuples\"")
+}
+
+test "authorization query uses deny dominance" {
+    let session = load(Request { policyVd: "allow(User:a, \"read\", Doc:d); deny(User:a, \"read\", Doc:d);" })?
+    let op = Operation { kind: "query",predicate: "authorize",args: [Argument { free: "u" },Argument { free: "a" },Argument { free: "d" }] }
+    let result = compile(mut session,Request { operation: op })?
+    assert result.contains(" EXCEPT ")
 }

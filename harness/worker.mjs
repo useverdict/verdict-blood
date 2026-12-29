@@ -30,7 +30,7 @@ const physical = (type, d) => {
   if (d==='sqlite') return /^(integer|bigint|boolean)$/.test(type)?'INTEGER':'TEXT';
   return ({'timestamptz:s':'timestamptz','timestamptz:ms':'timestamptz'})[type] ?? type;
 };
-const typeFor = t => t==='int'?'bigint':t==='boolean'?'boolean':t==='timestamptz'?'timestamptz':'text';
+const typeFor = t => t==='int'?'bigint':(t==='bool'||t==='boolean')?'boolean':t==='timestamptz'?'timestamptz':'text';
 const canonicalTables = b => b.declarations.predicates.filter(p=>p.kind==='fact').map(p=>({tableName:p.name,columns:p.argTypes.map((t,i)=>({name:`c${i}`,sqlType:typeFor(t),nullable:false})),rows:(b.groundFacts??[]).filter(f=>f.predicate===p.name).map(f=>Object.fromEntries(f.terms.map((v,i)=>[`c${i}`,v])))}));
 async function database(bundle) {
   let db, client, schema;
@@ -55,7 +55,27 @@ async function database(bundle) {
   } catch(e) { if(client){try{await client.query(`DROP SCHEMA ${quote(schema)} CASCADE`);}finally{await client.end();}} else db.close(); throw e; }
 }
 const key = x => JSON.stringify(x);
-function sortedUnique(values) { return [...new Map(values.map(v=>[key(v),v])).entries()].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([,v])=>v); }
+function compareValue(a,b) {
+  const kinds=['bool','int','timestamptz','string','identity'];
+  if(a.kind!==b.kind) return kinds.indexOf(a.kind)-kinds.indexOf(b.kind);
+  if(a.kind==='int'||a.kind==='timestamptz') {
+    const x=BigInt(a.epochMicros??a.value), y=BigInt(b.epochMicros??b.value);
+    return x<y?-1:x>y?1:0;
+  }
+  if(a.kind==='bool') return Number(a.value)-Number(b.value);
+  return Buffer.compare(Buffer.from(a.entityType??''),Buffer.from(b.entityType??'')) ||
+    Buffer.compare(Buffer.from(raw(a)),Buffer.from(raw(b)));
+}
+function sortedUnique(values) {
+  return [...new Map(values.map(v=>[key(v),v])).values()].sort((a,b)=>{
+    if(!Array.isArray(a)) return compareValue(a,b);
+    for(let i=0;i<a.length;i++) {
+      const order=compareValue(a[i],b[i]);
+      if(order) return order;
+    }
+    return 0;
+  });
+}
 function ground(value,type,tag) {
   if(tag != null) type=String(tag);
   if(value == null) throw Error('unexpected null result');
@@ -83,7 +103,7 @@ async function execute(db, plan, operation) {
   let sql=plan.sql; const params=(plan.params??[]).map(bind);
   if(plan.resultKind==='predicate') {
     const pairs=operation.pairs;
-    const candidates=pairs??(operation.candidateDomain??[]).map(x=>[x]);
+    const candidates=pairs??(operation.candidateDomain??[]).filter(v=>!plan.resultTypes?.length || valueType(v)===plan.resultTypes[0]).map(x=>[x]);
     if(!candidates.length) return {result:{kind:'values',values:[]},telemetry:{sql:[],paramCount:0}};
     const cols=pairs?['actor_id','id']:['id'];
     const domain=candidates.map((p,i)=>`SELECT ${p.map((v,j)=>`${literal(v)} AS ${quote(cols[j])}`).join(', ')}`).join(' UNION ALL ');
@@ -96,7 +116,7 @@ async function execute(db, plan, operation) {
   else if(plan.resultKind==='tuples') { const n=plan.resultTypes?.length ?? operation.args?.filter(a=>'free' in a).length ?? 0; result={kind:'tuples',tuples:sortedUnique(rows.map(r=>Array.from({length:n},(_,i)=>decode(r,i,plan.resultTypes))))}; }
   else if(plan.resultKind==='predicate') {
     const pairs=operation.pairs;
-    const types=pairs?[valueType(pairs[0][0]),valueType(pairs[0][1])]:[valueType((operation.candidateDomain??[])[0])];
+    const types=pairs?[valueType(pairs[0][0]),valueType(pairs[0][1])]:[plan.resultTypes?.[0] ?? valueType((operation.candidateDomain??[])[0])];
     const vals=rows.map(r=>pairs?colsDecode(r,types):ground(r.id,types[0]));
     result=pairs?{kind:'tuples',tuples:sortedUnique(vals)}:{kind:'values',values:sortedUnique(vals)};
   } else {
@@ -116,7 +136,7 @@ function colsDecode(row,types) {return [ground(row.actor_id,types[0]),ground(row
 async function evaluate(bundle) {
   const db=await database(bundle); const sessionId=`s${serial++}`; let loaded=false;
   try {
-    await call({id:`${sessionId}:load`,op:'load',sessionId,dialect:dialect==='pg'?'postgres':'sqlite',profile:bundle.renderedPolicyVd?.includes('@profile("general")')?'general':'authorization',policyVd:bundle.renderedPolicyVd,tables:db.tables}); loaded=true;
+    await call({id:`${sessionId}:load`,op:'load',sessionId,dialect:dialect==='pg'?'postgres':'sqlite',profile:bundle.renderedPolicyVd?.includes('@profile("general")')?'general':'authorization',policyVd:bundle.renderedPolicyVd,tables:db.tables,contextPredicates:bundle.declarations.predicates.filter(p=>p.acceptContext).map(p=>p.name)}); loaded=true;
     const requests=[];
     for(const request of bundle.requests) {
       const operations=[];

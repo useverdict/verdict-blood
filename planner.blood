@@ -1,0 +1,432 @@
+namespace verdict_blood
+
+priv fn selected(r: Rule, op: Operation) -> bool {
+    if op.kind == "query" || !one_of(["allow","deny"],r.head.name) || r.head.args.len() != 3 {
+        return true
+    }
+    let action = r.head.args[1]
+    !action.literal || (action.typ == "string" && action.value == op.action)
+}
+
+priv fn dependencies(policy: Policy, op: Operation, roots: Vec<str>) -> Map<str,Vec<str>> {
+    let graph: Map<str,Vec<str>> = Map.new()
+    let work = roots.clone()
+    while !work.is_empty() {
+        let k = work.pop() ?? ""
+        if graph.contains(k) {
+            continue
+        }
+        let edges: Vec<str> = []
+        for r in policy.rules {
+            if key(r.head) == k && selected(r,op) {
+                for a in r.body {
+                    if a.op.is_empty() {
+                        let child = key(a)
+                        edges.push(child.clone())
+                        work.push(child)
+                    }
+                }
+            }
+        }
+        graph.insert(k,edges)
+    }
+    graph
+}
+
+priv fn component(graph: Map<str,Vec<str>>, root: str) -> Vec<str> {
+    let group: Vec<str> = [root.clone()]
+    let reachable = closure(graph,root)
+    for k in graph.keys_view() {
+        if k != root && reachable.contains(k) && closure(graph,k).contains(root) {
+            group.push(k.clone())
+        }
+    }
+    group
+}
+
+priv fn ready(plan: Plan, graph: Map<str,Vec<str>>, group: Vec<str>) -> bool {
+    for k in group {
+        let edges = graph.get(k) ?? []
+        for edge in edges {
+            if !group.contains(edge) && !plan.sources.contains(edge) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn empty(source: Source) -> str {
+    let cols: Vec<str> = []
+    for i in 0..source.physical.len() {
+        cols.push("NULL::${source.physical[i]} AS c$i")
+    }
+    "SELECT ${std.text.join(cols,", ")} WHERE FALSE"
+}
+
+priv fn build_group(mut plan: Plan, policy: Policy, op: Operation, group: Vec<str>, recursive: bool) fails { Problem } {
+    let name = "walk${plan.ctes.len()}"
+    let multi = group.len() > 1
+    let seeds: Vec<str> = []
+    let steps: Vec<str> = []
+    for i in 0..group.len() {
+        let k = group[i]
+        if policy.mixed.contains(k) {
+            fail .Invalid { message: "heterogeneous relation $k requires typed alternatives" }
+        }
+        let source = source_for(policy,k,name)
+        if k == "deny/3" && source.types.len() == 3 {
+            let allowed = source_for(policy,"allow/3","")
+            let storage = policy.storage.get(k) ?? []
+            for j in 0..storage.len() {
+                if storage[j].is_empty() && allowed.physical.len() == 3 {
+                    source.physical.replace(j,allowed.physical[j].clone()) ?? ""
+                }
+            }
+        }
+        if multi {
+            source.tag = "$i"
+        }
+        plan.sources.insert(k.clone(),source)
+    }
+    for i in 0..group.len() {
+        let k = group[i]
+        let tag = if multi { "$i" } else { "" }
+        let branches = base(mut plan,policy,k)
+        for sql in branches {
+            if multi {
+                seeds.push("SELECT $i AS branch, b.* FROM ($sql) AS b")
+            } else {
+                seeds.push(sql.clone())
+            }
+        }
+        for r in policy.rules {
+            if key(r.head) != k || !selected(r,op) {
+                continue
+            }
+            let count: u64 = 0
+            for a in r.body {
+                if a.op.is_empty() && group.contains(key(a)) {
+                    count += 1
+                }
+            }
+            if count > 1 {
+                fail .Invalid { message: "nonlinear recursion" }
+            }
+            let sql = lower(mut plan,policy,r,tag,if count == 1 { name } else { "" })?
+            if count == 0 {
+                seeds.push(sql)
+            } else {
+                steps.push(sql)
+            }
+        }
+    }
+    let first = plan.sources.get(group[0]) ?? { fail .Invalid { message: "missing relation" } }
+    if seeds.is_empty() {
+        let sql = empty(first)
+        seeds.push(if multi { "SELECT 0 AS branch, b.* FROM ($sql) AS b" } else { sql.clone() })
+    }
+    let seed = std.text.join(seeds," UNION ")
+    if recursive {
+        let step = std.text.join(steps," UNION ")
+        plan.ctes.push("$name AS ($seed UNION SELECT next_row.* FROM $name AS prev CROSS JOIN LATERAL ($step) AS next_row)")
+        if multi {
+            for k in group {
+                let source = plan.sources.get(k) ?? { fail .Invalid { message: "missing relation" } }
+                source.sql = "(SELECT * FROM $name WHERE branch = ${source.tag})"
+                source.tag = ""
+                plan.sources.insert(k.clone(),source)
+            }
+        }
+    } else {
+        first.sql = "($seed)"
+        plan.sources.insert(group[0].clone(),first)
+    }
+}
+
+priv fn relations(mut plan: Plan, policy: Policy, op: Operation, roots: Vec<str>) fails { Problem } {
+    let graph = dependencies(policy,op,roots)
+    while plan.sources.len() < graph.len() {
+        let before = plan.sources.len()
+        for k in graph.keys_view() {
+            if plan.sources.contains(k) {
+                continue
+            }
+            let group = component(graph,k)
+            if ready(plan,graph,group) {
+                build_group(mut plan,policy,op,group,closure(graph,k).contains(k))?
+            }
+        }
+        if before == plan.sources.len() {
+            fail .Invalid { message: "unresolved dependencies" }
+        }
+    }
+}
+
+priv fn query(mut plan: Plan, op: Operation, k: str, mut types: Vec<str>) -> str fails { Problem } {
+    let source = plan.sources.get(k) ?? { fail .Invalid { message: "unknown relation" } }
+    if source.types.len() != op.args.len() {
+        fail .Invalid { message: "unknown query predicate" }
+    }
+    let checks: Vec<str> = []
+    let fields: Vec<str> = []
+    let free: Map<str,Field> = Map.new()
+    for i in 0..op.args.len() {
+        let arg = op.args[i]
+        let col = field(source,"q",i)
+        if arg.free.is_empty() {
+            let t = ground(arg.bound)
+            if col.typ != t.typ {
+                checks.push("FALSE")
+            } else {
+                let slot = parameter(mut plan,"q$i",col.physical)
+                checks.push("${col.sql}${collation(col.physical)} = $slot")
+            }
+        } else {
+            if !arg.typeName.is_empty() && arg.typeName != col.typ && !(arg.typeName == "bool" && col.typ == "boolean") {
+                checks.push("FALSE")
+            }
+            if free.lookup(arg.free) is .Some(prior) {
+                checks.push(predicate(col,"=",prior))
+            } else {
+                fields.push("${col.sql} AS v${fields.len()}")
+                types.push(col.typ.clone())
+                free.insert(arg.free.clone(),col)
+            }
+        }
+    }
+    let columns = if fields.is_empty() { "1" } else { std.text.join(fields,", ") }
+    "SELECT DISTINCT $columns FROM ${source.sql} AS q${where_sql(checks)}"
+}
+
+priv fn decision(mut plan: Plan, op: Operation, k: str, resource: str) -> str fails { Problem } {
+    let source = plan.sources.get(k) ?? { fail .Invalid { message: "unknown relation" } }
+    let allowed = plan.sources.get("allow/3") ?? { fail .Invalid { message: "missing allow" } }
+    if source.types.len() != 3 || source.types[0] != ground(op.actor).typ || source.types[1] != "string" || source.types[2] != resource {
+        return "SELECT NULL::${allowed.physical[2]} AS v0 WHERE FALSE"
+    }
+    let actor = parameter(mut plan,"actor",source.physical[0])
+    let action = parameter(mut plan,"action","text")
+    let checks: Vec<str> = ["a.c0${collation(source.physical[0])} = $actor","a.c1 COLLATE \"C\" = $action"]
+    if op.kind == "authorize" {
+        let slot = parameter(mut plan,"resource",source.physical[2])
+        checks.push("a.c2${collation(source.physical[2])} = $slot")
+    }
+    "SELECT a.c2 AS v0 FROM ${source.sql} AS a${where_sql(checks)}"
+}
+
+priv fn template(policy: Policy, op: Operation, resource: str) -> Template fails { Problem } {
+    let plan = Plan { operation: op.clone() }
+    let types: Vec<str> = []
+    let result = "tuples"
+    let sql = ""
+    if op.kind == "query" {
+        let pred = if op.relation.is_empty() { op.predicate.clone() } else { op.relation.clone() }
+        let k = "$pred/${op.args.len()}"
+        if k == "authorize/3" && policy.profile == "authorization" {
+            relations(mut plan,policy,op,["allow/3","deny/3"])?
+            let allowed = plan.sources.get("allow/3") ?? { fail .Invalid { message: "missing allow" } }
+            let denied = plan.sources.get("deny/3") ?? { fail .Invalid { message: "missing deny" } }
+            if allowed.types.len() != 3 {
+                fail .Invalid { message: "missing authorization signature" }
+            }
+            if denied.types == allowed.types {
+                allowed.sql = "(SELECT c0,c1,c2 FROM ${allowed.sql} AS permitted EXCEPT SELECT c0,c1,c2 FROM ${denied.sql} AS blocked)"
+            }
+            plan.sources.insert(k.clone(),allowed)
+        } else {
+            relations(mut plan,policy,op,[k.clone()])?
+        }
+        sql = query(mut plan,op,k,mut types)?
+    } else {
+        if policy.profile == "general" {
+            fail .Invalid { message: "authorization requires authorization profile" }
+        }
+        let allow_types = policy.types.get("allow/3") ?? []
+        if policy.mixed.contains("allow/3") || policy.mixed.contains("deny/3") {
+            fail .Invalid { message: "heterogeneous authorization requires typed alternatives" }
+        }
+        if allow_types.len() != 3 || allow_types[0] != ground(op.actor).typ || allow_types[2] != resource {
+            if op.kind == "authorize" {
+                return Template { sql: "SELECT FALSE AS allowed",origins: [],casts: [],types: [],result: "boolean" }
+            }
+            return Template { sql: "SELECT NULL::text AS v0 WHERE FALSE",origins: [],casts: [],types: [resource.clone()],result: "values" }
+        }
+        relations(mut plan,policy,op,["allow/3","deny/3"])?
+        let allow = decision(mut plan,op,"allow/3",resource)?
+        let deny = decision(mut plan,op,"deny/3",resource)?
+        sql = "$allow EXCEPT $deny"
+        if op.kind != "authorize" {
+            for r in policy.rules {
+                if key(r.head) == "deny/3" && r.head.args[2].name == "_" {
+                    sql = "SELECT permitted.v0 FROM ($allow) AS permitted WHERE NOT EXISTS (SELECT 1 FROM ($deny) AS blocked WHERE blocked.v0 IS NULL OR blocked.v0 = permitted.v0)"
+                    break
+                }
+            }
+        }
+        types.push(resource.clone())
+        result = "values"
+        if op.kind == "authorize" {
+            result = "boolean"
+            sql = "SELECT EXISTS ($sql) AS allowed"
+        } else if op.kind == "sql.exists" {
+            result = "predicate"
+            let source = plan.sources.get("allow/3") ?? { fail .Invalid { message: "missing allow" } }
+            if source.physical[2] == "uuid" {
+                sql = "c.id IN (SELECT permitted.v0::text FROM ($sql) AS permitted)"
+            } else {
+                sql = "c.id IN ($sql)"
+            }
+        } else if op.kind == "sql.enumerate" {
+            let source = plan.sources.get("allow/3") ?? { fail .Invalid { message: "missing allow" } }
+            let slot = parameter(mut plan,"domain","${source.physical[2]}[]")
+            sql = "SELECT d.v0 FROM ($sql) AS d WHERE d.v0 = ANY($slot)"
+        }
+    }
+    if !plan.ctes.is_empty() {
+        let prefix = "WITH RECURSIVE ${std.text.join(plan.ctes,", ")} "
+        if result == "predicate" {
+            sql = "c.id IN ($prefix${allow_sql(sql)})"
+        } else {
+            sql = "$prefix$sql"
+        }
+    }
+    Template { sql: sql,origins: plan.origins,casts: plan.casts,types: types,result: result }
+}
+
+priv fn allow_sql(sql: str) -> str {
+    sql[9..sql.len()-1].clone()
+}
+
+priv fn shape(op: Operation, resource: str) -> str {
+    let parts: Vec<str> = [op.kind.clone(),op.predicate.clone(),op.relation.clone(),ground(op.actor).typ,op.action.clone(),resource.clone()]
+    for a in op.args {
+        parts.push(a.free.clone())
+        parts.push(a.typeName.clone())
+        parts.push(ground(a.bound).typ.clone())
+    }
+    std.json.encode(parts)
+}
+
+priv fn binding(req: Request, policy: Policy, origin: str) -> Term fails { Problem } {
+    let op = req.operation
+    if origin == "actor" {
+        return ground(op.actor)
+    }
+    if origin == "action" {
+        return Term { typ: "string",value: op.action.clone() }
+    }
+    if origin == "resource" {
+        return ground(op.resource)
+    }
+    if origin.starts_with("q") {
+        let index = std.num.parse_u64(origin[1..origin.len()]) ?? 0
+        return ground(op.args[index].bound)
+    }
+    let g = req.runtimeBindings.get(origin[1..origin.len()]) ?? { fail .Invalid { message: "unassigned $origin" } }
+    let t = ground(g)
+    let declaration = policy.globals.get(origin) ?? Term {}
+    if t.typ != declaration.typ {
+        fail .Invalid { message: "wrong type for $origin" }
+    }
+    t
+}
+
+priv fn array_binding(req: Request, origin: str, resource: str) -> str {
+    let values: Vec<str> = []
+    if origin == "domain" {
+        for g in req.operation.candidateDomain {
+            let t = ground(g)
+            if t.typ == resource {
+                values.push(std.json.encode(t.value))
+            }
+        }
+    } else {
+        let parts = origin.split(":")
+        let index = std.num.parse_u64(parts[1]) ?? 0
+        for fact in req.contextFacts {
+            if "@${fact.predicate}/${fact.terms.len()}" == parts[0] {
+                let t = ground(fact.terms[index])
+                values.push(if t.typ == "boolean" { t.value.clone() } else { std.json.encode(t.value) })
+            }
+        }
+    }
+    "[${std.text.join(values,",")}]"
+}
+
+priv fn compile(mut session: Session, req: Request) -> str fails { Problem } {
+    let id = std.json.encode(req.id)
+    let op = req.operation
+    if op.kind == "prove" {
+        return "{\"id\":$id,\"ok\":true,\"unsupported\":true,\"reason\":\"prove-unsupported\"}"
+    }
+    if !one_of(["query","authorize","filter","enumerate","sql.exists","sql.enumerate"],op.kind) {
+        fail .Invalid { message: "unknown operation" }
+    }
+    for name in req.runtimeBindings.keys_view() {
+        let g = session.policy.globals.get("$$name") ?? Term { name: "unknown" }
+        if g.name.is_empty() {
+            fail .Invalid { message: "cannot bind constant" }
+        }
+    }
+    let resource = op.resourceType.clone()
+    if op.kind == "authorize" {
+        resource = ground(op.resource).typ
+    } else if op.kind == "filter" || op.kind == "sql.exists" {
+        let types = session.policy.types.get("allow/3") ?? []
+        resource = types.get_cloned(2) ?? "Document"
+    }
+    for fact in req.contextFacts {
+        let k = "${fact.predicate}/${fact.terms.len()}"
+        let types = session.policy.types.get(k) ?? []
+        if types.len() != fact.terms.len() {
+            fail .Invalid { message: "unknown context predicate $k" }
+        }
+        for i in 0..types.len() {
+            if ground(fact.terms[i]).typ != types[i] {
+                fail .Invalid { message: "invalid context type for $k" }
+            }
+        }
+    }
+    let cache_key = shape(op,resource)
+    let hit = session.templates.contains(cache_key)
+    if !hit {
+        session.templates.insert(cache_key.clone(),template(session.policy,op,resource)?)
+    }
+    let plan = session.templates.get(cache_key) ?? { fail .Invalid { message: "missing template" } }
+    let params: Vec<str> = []
+    for i in 0..plan.origins.len() {
+        let origin = plan.origins[i]
+        let cast = plan.casts[i]
+        let kind = match cast {
+            "bigint" => "int8"
+            "integer" => "int4"
+            "boolean" => "bool"
+            "bigint[]" => "int8[]"
+            "boolean[]" => "bool[]"
+            _ => cast.clone()
+        }
+        let value = ""
+        if cast.ends_with("[]") {
+            value = array_binding(req,origin,resource)
+        } else {
+            let t = binding(req,session.policy,origin)?
+            if cast == "uuid" && !valid_uuid(t.value) {
+                return "{\"id\":$id,\"ok\":true,\"staticResult\":${empty_result(plan.result)}}"
+            }
+            value = if cast == "boolean" { t.value.clone() } else { std.json.encode(t.value) }
+        }
+        params.push("{\"kind\":${std.json.encode(kind)},\"value\":$value}")
+    }
+    "{\"id\":$id,\"ok\":true,\"cacheHit\":$hit,\"sql\":${std.json.encode(plan.sql)},\"params\":[${std.text.join(params,",")}],\"resultKind\":${std.json.encode(plan.result)},\"resultTypes\":${std.json.encode(plan.types)}}"
+}
+
+priv fn empty_result(result: str) -> str {
+    if result == "boolean" {
+        return "{\"kind\":\"boolean\",\"value\":false}"
+    }
+    if result == "tuples" {
+        return "{\"kind\":\"tuples\",\"tuples\":[]}"
+    }
+    "{\"kind\":\"values\",\"values\":[]}"
+}
