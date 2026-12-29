@@ -1,0 +1,44 @@
+namespace verdict_blood
+
+test "compiler responds to a load request" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"id\":\"1\",\"op\":\"load\",\"sessionId\":\"s\"}\n")
+        run(false) ?? ()
+        let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert output.contains("\"compileMicros\":0")
+    }
+}
+
+test "compiler tracks sessions and rejects invalid operations" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"id\":\"1\",\"op\":\"compile\",\"sessionId\":\"s\"}\n{\"id\":\"2\",\"op\":\"load\",\"sessionId\":\"s\"}\n{\"id\":\"3\",\"op\":\"compile\",\"sessionId\":\"s\"}\n{\"id\":\"4\",\"op\":\"unload\",\"sessionId\":\"s\"}\n{\"id\":\"5\",\"op\":\"bad\"}\nnot json\n")
+        run(false) ?? ()
+        let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert output.contains("UNKNOWN_SESSION")
+        assert output.contains("stub-unimplemented")
+        assert output.contains("\"id\":\"4\",\"ok\":true")
+        assert output.contains("UNKNOWN_OP")
+        assert output.contains("INVALID_JSON")
+    }
+}
+
+test "negative mode rejects policy" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"id\":\"n\",\"policyVd\":\"bad\"}\n")
+        run(true) ?? ()
+        let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert output.contains("\"rejected\":true")
+        assert output.contains("StubUnimplemented")
+    }
+}
+
+test "framing and required fields" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(" \r\n{\"op\":\"load\",\"sessionId\":\"s\"}\r\n{\"id\":\"a\",\"op\":\"load\"}\n{\"id\":\"b\",\"op\":\"load\",\"sessionId\":\"s\"}")
+        run(false) ?? ()
+        let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert output.contains("INVALID_REQUEST")
+        assert output.contains("\"id\":\"b\",\"ok\":true")
+        assert !output.contains("INVALID_JSON")
+    }
+}

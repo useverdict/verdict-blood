@@ -1,0 +1,125 @@
+# Verdict Policy Language (`.vd`) Reference
+
+Concise, self-contained contract for the `.vd` policy language accepted by the Verdict SQL compiler.
+
+## 1. Lexical Rules
+
+- **Line comments:** `// ...` to end of line. (No `/* */` block comments.)
+- **Semicolons:** Statements conventionally end with `;` (the parser accepts adjacent statements without trailing semicolons where unambiguous).
+- **Identifiers:**
+  - Predicates, variables, rule labels: `[a-z][a-zA-Z0-9_]*` (lowercase initial, typically `snake_case`).
+  - Entity types: `[A-Z][a-zA-Z0-9_]*` (`PascalCase`), excluding reserved primitive spellings.
+- **Reserved keywords:** `if`, `and`, `or`, `not`, `true`, `false`.
+- **Contextual keywords:** `declare`, `const`, `let`, `test`, `assert`, `commit`, `delete`, `query`, `invariant`, `assume` (remain valid predicate names when followed by `(`).
+- **Reserved type spellings (rejected as entity types or aliases):**
+  - Canonical primitive types: `int`, `string`, `boolean`, `timestamptz`.
+  - Rejected aliases/entity names: `Int`, `Integer`, `integer`, `Number`, `number`, `String`, `Boolean`, `Bool`, `bool`.
+
+## 2. Terms, Literals, and Values
+
+| Category | Syntax | Notes |
+| --- | --- | --- |
+| **Typed identity** | `User:alice`, `Document:123`, `User:"alice@example.com"` | Pairs `PascalCase` entity type with string ID. Unquoted IDs allow identifier or integer tokens (including negative ints); quoted IDs use string escaping. `User:123`, `123`, and `"123"` are distinct. |
+| **String** | `"read"`, `"a\"b\\c"` | Double-quoted; supports `\"`, `\\` (and `\n`, `\r`, `\t` in rendered bundles). Raw unescaped newlines in strings are invalid. |
+| **Integer** | `0`, `42`, `-9223372036854775808` | Signed 64-bit integer (`i64`). No floating-point literals. |
+| **Boolean** | `true`, `false` | Distinct from `1`/`0` and `"true"`/`"false"`. |
+| **Timestamp** | `"2026-01-01T00:00:00Z"` (in `timestamptz` context) | UTC RFC 3339 timestamp with microsecond precision. |
+| **Variable** | `u`, `user: User`, `n: int`, `s: string`, `b: boolean`, `t: timestamptz` | Optional type qualifier constrains matches without coercing values. Qualifiers for the same variable must agree within a scope. |
+| **Wildcard** | `_`, `_: Document`, `_: int` | Whole predicate argument only. Each `_` matches independently; on mapped tables, requires a non-NULL column value. |
+| **Runtime variable** | `$now`, `$tenant_id` | Declared via `declare $name: type;` or `const $name = value;`. Outside rule unification. |
+
+## 3. File Directives
+
+Placed at root scope (no trailing `;`), each at most once:
+
+- `@database("postgres")` or `@database("sqlite")` — selects target SQL dialect.
+- `@profile("authorization")` or `@profile("general")` — selects validation and execution profile (mismatch with host profile is a validation error `profile-mismatch`).
+- `// @verdict:validate negation=fact_only|unrestricted strict_arity=warn|off mode=program|script` — optional comment directive; each option key may appear at most once.
+
+## 4. Declarations, Constants, and Database Mapping
+
+### Predicates and Arity
+- Every predicate has arity **1, 2, or 3**. Same name with different arity identifies a distinct predicate (`member/2` vs `member/3`).
+
+### Runtime variables and compile-time constants
+```verdict
+declare $now: int;
+declare $tenant_id: Tenant;
+const $min_level = 3;
+const $excluded = "private";
+```
+- `declare $name: type;` declares a request-time input (`int`, `string`, `boolean`, `timestamptz`, or `PascalCase` entity type). Missing bindings fail at query time if reachable.
+- `const $name = literal;` inlines a compile-time constant (`int`, `string`, `boolean`, `Type:id`). Passing a `const` name in runtime bindings is an error.
+
+### Table and context mappings
+```verdict
+@database("postgres")
+
+@table("workspace_members", user_id: "uuid", workspace_id: "uuid")
+declare member(User, Workspace);
+
+@table("app.documents", id: "uuid", workspace_id: "uuid", status: "text")
+@where(deleted_at == null and (visibility == null or visibility != $excluded))
+declare active_doc(Document, Workspace, "published");
+
+@context
+declare token_group(User, Group);
+```
+- `@table("table_name", col1: "sql_type", ...)` maps columns left-to-right to the `declare` arguments. Schema qualification uses `"schema.table"`; mixed-case or special column names use quotes (`"deleted-at": "timestamptz"`).
+- A concrete literal in a `@table`-mapped `declare` (e.g., `"published"`, `true`, `1`) filters that column by equality.
+- Multiple `@table(...)` declarations for the same predicate/arity union their rows.
+- `@context` marks a predicate supplied per request via `contextFacts` (evaluates empty when omitted). May be combined with `@table(...)` on the same predicate.
+- `@where(expr)` attaches a SQL row filter directly after `@table(...)`:
+  - Supports `col == null`, `col != null`, `col <op> literal|$const` (`==`, `!=`, `<`, `<=`, `>`, `>=`), `and` (higher precedence), `or`, parentheses, and quoted column names.
+  - Non-null comparisons exclude rows where `col IS NULL`. Runtime `$globals` are forbidden in `@where`.
+- Supported physical column types in `@table(...)`:
+
+| Physical type | PostgreSQL | SQLite | Compatible logical types |
+| --- | --- | --- | --- |
+| `"text"`, `"varchar"` | Yes | `"text"` Yes | Entity identity, `string` |
+| `"uuid"` | Yes | No | Entity identity, `string` |
+| `"integer"` | Yes | Yes | `int` |
+| `"bigint"` | Yes | No | `int` |
+| `"boolean"` | Yes | Yes | `boolean` |
+| `"timestamptz"` | Yes | No | `timestamptz` |
+| `"timestamptz:s"`, `"timestamptz:ms"` | Yes | No | `int` (Unix seconds / milliseconds mapped to PG `timestamptz`) |
+
+## 5. Rules, Static Facts, Operators, and Attributes
+
+### Rules and static facts
+```verdict
+// Static policy fact (concrete ground terms only; duplicates are errors)
+role_implies("admin", "editor");
+
+// Rule with optional label
+owner_read: allow(user: User, "read", doc: Document) if
+  is_owner(user, doc) and
+  not is_archived(doc);
+```
+- Multiple rules for the same predicate are additive (`or` alternatives); rule order never affects semantics.
+- Bodyless rules with variables are invalid.
+- Inline `test "..." { ... }`, `invariant "..." { ... }`, and `assume ...;` blocks (if present in a `.vd` file) are ignored during library/SQL compilation.
+
+### Operators and precedence (highest to lowest)
+1. Comparisons (non-associative): `=`, `!=`, `<`, `<=`, `>`, `>=` (also callable as `eq(a, b)`, `neq(a, b)`, `lt(a, b)`, `lte(a, b)`, `gt(a, b)`, `gte(a, b)`).
+2. Prefix `not`.
+3. `and`.
+4. `or`.
+Parentheses `( ... )` override grouping.
+
+- `=` unifies operands (can bind an unknown variable).
+- `!=`, `<`, `<=`, `>`, `>=` require bound operands. Ordering mismatched primitive types evaluates to `false`; ordering identities is invalid.
+
+### Dot attribute access
+In rule bodies, `var.attr` lowers to `has_attribute(var, "attr", fresh_var)`. Each occurrence creates an independent fresh variable; bind `age = user.age` when testing the same attribute value multiple times.
+
+## 6. Profiles and Negation
+
+- **`authorization` profile (default for programs):**
+  - `authorize` is reserved (cannot appear in rule heads, bodies, static facts, or `declare`).
+  - `allow` and `deny` are terminal (cannot appear in rule bodies).
+  - Synthesizes `authorize(actor, action, resource) if allow(actor, action, resource) and not deny(actor, action, resource)`.
+  - Default negation mode is `fact_only`: `not pred(...)` may only negate a base fact predicate with no derivation rules (double `not not` cancels; negated compounds/comparisons are rejected).
+- **`general` profile:**
+  - `allow`, `deny`, and `authorize` are ordinary user predicates.
+  - Default negation mode is `unrestricted` (must still be stratified—no recursion through negation).
