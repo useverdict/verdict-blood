@@ -17,19 +17,6 @@ priv fn sqlite_collation(physical: str) -> str {
     ""
 }
 
-// Match array offsets to preserve context tuples.
-priv fn sqlite_context(params: Vec<str>, types: Vec<str>) -> str {
-    let projections: Vec<str> = []
-    let sources: Vec<str> = []
-    for i in 0..params.len() {
-        let collate = sqlite_collation(native(types[i]))
-        projections.push("j$i.value$collate AS c$i")
-        let join = if i == 0 { "" } else { " ON j$i.key = j0.key" }
-        sources.push("json_each(${params[i]}) AS j$i$join")
-    }
-    "SELECT ${std.text.join(projections,", ")} FROM ${std.text.join(sources," JOIN ")}"
-}
-
 priv fn sqlite_json_value(t: Term) -> str {
     if t.typ == "int" || t.typ == "boolean" {
         return t.value.clone()
@@ -133,13 +120,9 @@ priv fn sqlite_compound_limit(count: u64) fails { Problem } {
     }
 }
 
-priv fn sqlite_walk(name: str, seeds: Vec<str>, steps: Vec<str>) -> str {
-    "$name AS (${std.text.join(seeds," UNION ")} UNION ${std.text.join(steps," UNION ")})"
-}
-
 // Keep the two independently bounded compounds separate across EXCEPT.
-priv fn sqlite_difference(allow: str, deny: str) -> str {
-    "SELECT * FROM ($allow) AS granted EXCEPT SELECT * FROM ($deny) AS denied"
+priv fn sqlite_difference(allow: str, deny: str, columns: str) -> str {
+    "SELECT $columns FROM ($allow) AS granted EXCEPT SELECT $columns FROM ($deny) AS denied"
 }
 
 priv fn sqlite_schema(mut m: Mapping, tables: Vec<Table>) fails { Problem } {

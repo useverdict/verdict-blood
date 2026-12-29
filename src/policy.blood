@@ -37,6 +37,7 @@ priv struct Mapping {
 }
 
 priv struct Policy {
+    schema: bool = false
     profile: str = "authorization"
     database: str = ""
     globals: Map<str, Term> = Map.new()

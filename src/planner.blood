@@ -11,17 +11,6 @@ priv fn component(graph: Map<str,Vec<str>>, root: str) -> Vec<str> {
     group
 }
 
-priv fn empty(source: Source, plan: Plan) -> str {
-    let cols: Vec<str> = []
-    for i in 0..source.physical.len() {
-        cols.push(if plan.sqlite { "NULL AS c$i" } else { "NULL::${source.physical[i]} AS c$i" })
-    }
-    if plan.proof {
-        cols.push(if plan.sqlite { "NULL AS steps" } else { "NULL::jsonb[] AS steps" })
-    }
-    "SELECT ${std.text.join(cols,", ")} WHERE FALSE"
-}
-
 // Slice the rule graph by known string arguments before finding cycles.
 priv struct Demand {
     relation: str
@@ -78,25 +67,94 @@ priv fn state(mut plan: Plan, policy: Policy, demand: Demand) -> str {
     id
 }
 
-priv fn alias(mut plan: Plan) -> str {
+priv fn alias(mut plan: Plan, relation: str) -> str {
     plan.serial += 1
-    "a${plan.serial}"
+    let label = relation.split("#")[0].split("/")[0]
+    "rel_${label}_${plan.serial}"
 }
 
-priv fn constrained(inputs: Vec<Field>) -> bool {
-    for v in inputs {
-        if !v.sql.is_empty() {
-            return true
+priv fn match_field(mut row: Branch, col: Field, value: Field, sqlite: bool) {
+    if value.sql.is_empty() || col.sql == value.sql {
+        return
+    }
+    let condition = predicate(col,"=",value,sqlite)
+    if !col.known.is_empty() && !value.known.is_empty() && col.typ == "string" && value.typ == "string" {
+        if col.known == value.known {
+            return
+        }
+        condition = "FALSE"
+    }
+    if !row.checks.contains(condition) {
+        row.checks.push(condition)
+    }
+}
+
+priv fn bind_row(mut row: Branch, inputs: Vec<Field>, sqlite: bool) {
+    for i in 0..inputs.len() {
+        match_field(mut row,row.fields[i],inputs[i],sqlite)
+    }
+}
+
+priv fn premise(mut plan: Plan, policy: Policy, a: Atom, vars: Map<str,Field>) -> Vec<Branch> fails { Problem } {
+    let source = plan.sources.get(a.name) ?? { fail .Invalid { message: "unknown source" } }
+    let inputs: Vec<Field> = []
+    let values: Vec<str> = []
+    for i in 0..a.args.len() {
+        let t = a.args[i]
+        let v = scalar(mut plan,policy,t,vars,source.physical[i])
+        v.wildcard = t.name == "_"
+        values.push(v.known.clone())
+        inputs.push(v)
+    }
+    let id = a.name.clone()
+    if !plan.working.contains(a.name) && !closure(plan.graph,a.name).contains(a.name) {
+        for value in values {
+            if !value.is_empty() {
+                id = state(mut plan,policy,Demand { relation: source.key.clone(),values: values })
+                break
+            }
         }
     }
-    false
+    relation(mut plan,policy,id,inputs)?
 }
 
-priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: Vec<Field>, group: Vec<str>, tag: str, working_alias: str) -> str fails { Problem } {
-    let vars: Map<str,Field> = Map.new()
-    let checks: Vec<str> = []
-    let sources: Vec<str> = []
-    let paths: Vec<str> = []
+priv struct Binding {
+    row: Branch = Branch {}
+    vars: Map<str,Field> = Map.new()
+    paths: Vec<str> = []
+}
+
+priv fn extend(mut binding: Binding, a: Atom, child: Branch, sqlite: bool) {
+    for source in child.sources {
+        binding.row.sources.push(source.clone())
+    }
+    for check in child.checks {
+        if !binding.row.checks.contains(check) {
+            binding.row.checks.push(check.clone())
+        }
+    }
+    if !child.steps.is_empty() {
+        binding.paths.push(child.steps.clone())
+    }
+    for i in 0..a.args.len() {
+        let t = a.args[i]
+        if variable(t) {
+            if binding.vars.lookup(t.name) is .Some(prior) {
+                // Only repeated positions within this atom need a new equality.
+                for j in 0..i {
+                    if a.args[j].name == t.name && prior.sql == child.fields[j].sql {
+                        match_field(mut binding.row,child.fields[i],prior,sqlite)
+                    }
+                }
+            } else {
+                binding.vars.insert(t.name.clone(),child.fields[i].clone())
+            }
+        }
+    }
+}
+
+priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: Vec<Field>) -> Vec<Branch> fails { Problem } {
+    let initial = Binding {}
     for i in 0..r.head.args.len() {
         let t = r.head.args[i]
         let v = inputs[i]
@@ -104,32 +162,34 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
             continue
         }
         if variable(t) {
-            if vars.lookup(t.name) is .Some(prior) {
-                checks.push(predicate(prior,"=",v,plan.sqlite))
+            if initial.vars.lookup(t.name) is .Some(prior) {
+                match_field(mut initial.row,prior,v,plan.sqlite)
             }
-            vars.insert(t.name.clone(),v.clone())
-        } else if t.name != "_" {
-            checks.push(predicate(scalar(mut plan,policy,t,vars,target.physical[i]),"=",v,plan.sqlite))
+            initial.vars.insert(t.name.clone(),v.clone())
+        } else if t.name != "_" && !(t.literal && t.typ == "string" && t.value == v.known) {
+            match_field(mut initial.row,scalar(mut plan,policy,t,initial.vars,target.physical[i]),v,plan.sqlite)
         }
     }
-    if plan.sqlite && !working_alias.is_empty() {
-        let walk = working_alias[4..working_alias.len()]
-        sources.push("$walk AS $working_alias")
-    }
+    let bindings: Vec<Binding> = [initial]
     let pending: Vec<u64> = []
     for i in 0..r.body.len() {
         if r.body[i].op.is_empty() && !r.body[i].neg {
             pending.push(i)
         }
     }
-    while !pending.is_empty() {
+    while !pending.is_empty() && !bindings.is_empty() {
         let best: u64 = 0
         let score: u64 = 0
         for j in 0..pending.len() {
             let a = r.body[pending[j]]
-            let rank: u64 = if group.contains(a.name) { 100 } else { 0 }
+            let rank: u64 = if plan.working.contains(a.name) { 100 } else { 0 }
+            if plan.sources.lookup(a.name) is .Some(node) {
+                if !node.rules.is_empty() && node.rules[0].body.is_empty() {
+                    rank += 10
+                }
+            }
             for t in a.args {
-                if t.literal || t.name.starts_with("$") || vars.contains(t.name) {
+                if t.literal || t.name.starts_with("$") || bindings[0].vars.contains(t.name) {
                     rank += 1
                 }
             }
@@ -142,11 +202,29 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
         pending.replace(best,pending[pending.len()-1]) ?? 0
         pending.pop() ?? 0
         let a = r.body[index]
-        let from = scan(mut plan,policy,a,mut vars,mut checks,group,working_alias,mut paths)?
-        if !from.is_empty() {
-            sources.push(from)
+        let next: Vec<Binding> = []
+        for binding in bindings {
+            for child in premise(mut plan,policy,a,binding.vars)? {
+                let item = binding.clone()
+                extend(mut item,a,child,plan.sqlite)
+                if !item.row.checks.contains("FALSE") {
+                    next.push(item)
+                }
+            }
         }
+        bindings = next
     }
+    let rows: Vec<Branch> = []
+    for binding in bindings {
+        rows.push(finish_rule(mut plan,policy,target,r,inputs,binding)?)
+    }
+    rows
+}
+
+priv fn finish_rule(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: Vec<Field>, binding: Binding) -> Branch fails { Problem } {
+    let vars = binding.vars.clone()
+    let row = binding.row.clone()
+    let paths = binding.paths
     loop {
         let before = vars.len()
         for a in r.body {
@@ -168,9 +246,9 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
     }
     for a in r.body {
         if a.neg {
-            let negative: Vec<str> = []
-            let from = scan(mut plan,policy,a,mut vars,mut negative,group,working_alias,mut paths)?
-            checks.push("NOT EXISTS (SELECT 1 FROM $from${where_sql(negative)} LIMIT 1)")
+            for child in premise(mut plan,policy,a,vars)? {
+                row.checks.push("NOT EXISTS (${select_sql(child,"1")})")
+            }
         } else if !a.op.is_empty() {
             let left = scalar(mut plan,policy,a.args[0],vars,"")
             let right = scalar(mut plan,policy,a.args[1],vars,left.physical)
@@ -178,19 +256,15 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
                 fail .Invalid { message: "identity ordering" }
             }
             if a.choices.is_empty() {
-                checks.push(predicate(left,a.op,right,plan.sqlite))
+                row.checks.push(predicate(left,a.op,right,plan.sqlite))
             } else {
                 let choices: Vec<str> = [predicate(left,a.op,right,plan.sqlite)]
                 for t in a.choices {
                     choices.push(predicate(left,a.op,scalar(mut plan,policy,t,vars,left.physical),plan.sqlite))
                 }
-                checks.push("(${std.text.join(choices," OR ")})")
+                row.checks.push("(${std.text.join(choices," OR ")})")
             }
         }
-    }
-    let projections: Vec<str> = []
-    if !tag.is_empty() {
-        projections.push("$tag AS branch")
     }
     let head: Vec<Field> = []
     for i in 0..r.head.args.len() {
@@ -203,11 +277,10 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
             v.sql = if plan.sqlite { "NULL" } else { "NULL::${target.physical[i]}" }
             v.physical = target.physical[i].clone()
         }
-        let physical = if plan.proof && target.types[i].is_empty() { v.physical.clone() } else { target.physical[i].clone() }
-        let value = project(v,physical,plan.sqlite)
-        projections.push("$value AS c$i")
+        row.fields.push(v.clone())
         if plan.proof {
-            v.sql = value
+            let physical = if target.types[i].is_empty() { v.physical.clone() } else { target.physical[i].clone() }
+            v.sql = project(v,physical,plan.sqlite)
             head.push(v)
         }
     }
@@ -217,68 +290,17 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
         if !path.is_empty() {
             if plan.sqlite {
                 for premise in paths {
-                    checks.push("NOT EXISTS (SELECT 1 FROM json_each($premise) WHERE value = $fact)")
+                    row.checks.push("NOT EXISTS (SELECT 1 FROM json_each($premise) WHERE value = $fact)")
                 }
             } else {
-                checks.push("NOT ($fact = ANY(${std.text.join(paths," || ")}))")
+                row.checks.push("NOT ($fact = ANY(${std.text.join(paths," || ")}))")
             }
         }
-        projections.push("${proof_append(path,fact,plan.sqlite)} AS steps")
+        row.steps = proof_append(path,fact,plan.sqlite)
     }
-    let from = if sources.is_empty() { "" } else { " FROM ${std.text.join(sources," CROSS JOIN ")}" }
-    "SELECT ${std.text.join(projections,", ")}$from${where_sql(checks)}"
+    row
 }
 
-priv fn scan(mut plan: Plan, policy: Policy, a: Atom, mut vars: Map<str,Field>, mut checks: Vec<str>, group: Vec<str>, working_alias: str, mut paths: Vec<str>) -> str fails { Problem } {
-    let source = plan.sources.get(a.name) ?? { fail .Invalid { message: "unknown source" } }
-    let working = group.contains(a.name)
-    let name = if working { working_alias.clone() } else { alias(mut plan) }
-    if plan.proof && !a.neg {
-        paths.push("$name.steps")
-    }
-    let inputs: Vec<Field> = []
-    for i in 0..a.args.len() {
-        let t = a.args[i]
-        let col = field(source,name,i)
-        let v = scalar(mut plan,policy,t,vars,col.physical)
-        if !v.sql.is_empty() {
-            checks.push(predicate(col,"=",v,plan.sqlite))
-        } else if variable(t) {
-            vars.insert(t.name.clone(),col)
-        }
-        v.wildcard = t.name == "_"
-        inputs.push(v)
-    }
-    if working {
-        if group.len() > 1 {
-            for i in 0..group.len() {
-                if group[i] == a.name {
-                    checks.push("$working_alias.branch = $i")
-                }
-            }
-        }
-        return ""
-    }
-    // SQLite FROM subqueries cannot capture sibling aliases.
-    if plan.sqlite {
-        for v in mut inputs {
-            if v.local {
-                v.sql = ""
-            }
-        }
-    }
-    let sql = relation(mut plan,policy,a.name,inputs)?
-    if !plan.sqlite && a.neg && !constrained(inputs) {
-        sql = "SELECT 1 FROM ($sql) AS witness LIMIT 1"
-    }
-    if plan.sqlite {
-        return "($sql) AS $name"
-    }
-    let barrier = if constrained(inputs) { " OFFSET 0" } else { "" }
-    "LATERAL ($sql$barrier) AS $name"
-}
-
-// Keep only inputs that every recursive step preserves.
 priv fn invariant(source: Source, group: Vec<str>, inputs: Vec<Field>) -> Vec<Field> {
     let result = inputs.clone()
     for r in source.rules {
@@ -306,113 +328,268 @@ priv fn recursive_inputs(r: Rule, group: Vec<str>) -> u64 {
     count
 }
 
-priv fn has_seed(policy: Policy, plan: Plan, group: Vec<str>) -> bool {
-    for id in group {
-        let node = plan.sources.get(id) ?? { continue }
-        for m in policy.mappings {
-            if key(m.head) == node.key {
-                return true
-            }
+priv fn base(mut plan: Plan, policy: Policy, source: Source, inputs: Vec<Field>) -> Vec<Branch> {
+    let rows: Vec<Branch> = []
+    for m in policy.mappings {
+        if key(m.head) != source.key {
+            continue
         }
-        for r in node.rules {
-            if recursive_inputs(r,group) == 0 {
-                return true
-            }
+        if m.context {
+            rows.push(context_row(mut plan,m))
+        }
+        if !m.table.is_empty() {
+            rows.push(mapping_row(mut plan,policy,m,inputs))
         }
     }
-    false
+    for row in mut rows {
+        bind_row(mut row,inputs,plan.sqlite)
+        if plan.proof {
+            row.steps = proof_append("",proof_fact(source.key,row.fields,plan.sqlite),plan.sqlite)
+        }
+    }
+    rows
 }
 
-priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) -> str fails { Problem } {
-    let source = plan.sources.get(id) ?? { fail .Invalid { message: "missing relation" } }
-    let recursive = closure(plan.graph,id).contains(id)
-    if plan.walks.lookup(id) is .Some(walk) {
-        return "SELECT * FROM $walk"
-    }
-    let group: Vec<str> = if recursive { component(plan.graph,id) } else { [id.clone()] }
-    // Specialization can remove every seed for a particular action.
-    if recursive && !has_seed(policy,plan,group) {
-        return empty(source,plan)
-    }
-    let seeds: Vec<str> = []
-    let steps: Vec<str> = []
-    let name = alias(mut plan)
-    let working_alias = "prev$name"
-    let local = false
-    for i in 0..group.len() {
-        let node = plan.sources.get(group[i]) ?? { fail .Invalid { message: "missing node" } }
-        let demand = if group.len() > 1 { Vec.filled(node.types.len(),Field {}) } else if recursive { invariant(node,group,inputs) } else { inputs }
-        for value in demand {
-            if value.local {
-                local = true
+priv fn seeds(mut plan: Plan, policy: Policy, node: Source, group: Vec<str>, inputs: Vec<Field>) -> Vec<Branch> fails { Problem } {
+    let rows = base(mut plan,policy,node,inputs)
+    for r in node.rules {
+        if recursive_inputs(r,group) == 0 {
+            for row in lower(mut plan,policy,node,r,inputs)? {
+                rows.push(row.clone())
             }
         }
-        let tag = if group.len() > 1 { "$i" } else { "" }
-        let branches = base(mut plan,policy,node,demand)
-        for sql in branches {
-            if plan.proof {
-                seeds.push(proof_base(node,sql,tag,plan.sqlite))
+    }
+    rows
+}
+
+priv fn walk_select(row: Branch, node: Source, tag: str, sqlite: bool, schema: bool) -> str {
+    let columns: Vec<str> = []
+    if !tag.is_empty() {
+        columns.push("$tag AS branch")
+    }
+    for i in 0..row.fields.len() {
+        let col = row.fields[i]
+        col.default_collation = !schema
+        columns.push("${project(col,node.physical[i],sqlite)} AS c$i")
+    }
+    if !row.steps.is_empty() {
+        columns.push("${row.steps} AS steps")
+    }
+    select_sql(row,std.text.join(columns,", "))
+}
+
+priv fn walk_row(node: Source, name: str, tag: str, proof: bool) -> Branch {
+    let row = Branch { sources: [name.clone()] }
+    for i in 0..node.types.len() {
+        row.fields.push(field(node,name,i))
+    }
+    if !tag.is_empty() {
+        row.checks.push("$name.branch = $tag")
+    }
+    if proof {
+        row.steps = "$name.steps"
+    }
+    row
+}
+
+// A linear edge with a single changing argument can be traversed in
+// either direction. Start at the requested endpoint and test the original
+// seeds against the reached vertices. Preserve all invariant arguments.
+priv fn reverse_slot(node: Source, id: str, inputs: Vec<Field>) -> u64 {
+    for input in inputs {
+        if input.sql.is_empty() || input.local {
+            return inputs.len()
+        }
+    }
+    let slot = inputs.len()
+    for r in node.rules {
+        for a in r.body {
+            if a.name != id {
                 continue
             }
-            seeds.push(if tag.is_empty() { sql.clone() } else { "SELECT $tag AS branch, b.* FROM ($sql) AS b" })
+            let changes: u64 = 0
+            for i in 0..inputs.len() {
+                let head = r.head.args[i]
+                let prior = a.args[i]
+                if !variable(head) || !variable(prior) || head.typ != prior.typ {
+                    return inputs.len()
+                }
+                if head.name != prior.name {
+                    if slot != inputs.len() && slot != i {
+                        return inputs.len()
+                    }
+                    changes += 1
+                    slot = i
+                }
+            }
+            if changes != 1 {
+                return inputs.len()
+            }
         }
-        for r in node.rules {
-            let count = recursive_inputs(r,group)
+    }
+    slot
+}
+
+priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) -> Vec<Branch> fails { Problem } {
+    let source = plan.sources.get(id) ?? { fail .Invalid { message: "missing relation" } }
+    if plan.working.lookup(id) is .Some(prior) {
+        let row = prior.clone()
+        bind_row(mut row,inputs,plan.sqlite)
+        return [row]
+    }
+    if !closure(plan.graph,id).contains(id) {
+        return seeds(mut plan,policy,source,[],inputs)?
+    }
+    let group = component(plan.graph,id)
+    let reverse = if !plan.proof && group.len() == 1 { reverse_slot(source,id,inputs) } else { inputs.len() }
+    if reverse < inputs.len() {
+        let seeded = false
+        for rule in source.rules {
+            if recursive_inputs(rule,group) == 0 {
+                seeded = true
+            }
+        }
+        for m in policy.mappings {
+            if key(m.head) == source.key {
+                seeded = true
+            }
+        }
+        if !seeded {
+            reverse = inputs.len()
+        }
+    }
+    let fixed = invariant(source,group,inputs)
+    let slots: Vec<str> = []
+    for i in 0..inputs.len() {
+        slots.push(if inputs[i].local || group.len() > 1 { "" } else if reverse < inputs.len() { inputs[i].sql.clone() } else { fixed[i].sql.clone() })
+    }
+    // Only invariant bindings belong to a forward walk. A reverse walk
+    // also depends on the bound endpoint used to seed it.
+    let cache_key = "$id:${std.json.encode(slots)}"
+    let name = plan.walks.get(cache_key) ?? ""
+    if name.is_empty() {
+        name = alias(mut plan,source.key)
+        build_walk(mut plan,policy,group,name,inputs,reverse)?
+        plan.walks.insert(cache_key,name.clone())
+    }
+    let walk = walk_row(source,name,if group.len() > 1 { "0" } else { "" },plan.proof)
+    for col in mut walk.fields {
+        col.default_collation = !policy.schema
+    }
+    if reverse < inputs.len() {
+        let goals = inputs.clone()
+        goals.replace(reverse,walk.fields[reverse].clone()) ?? Field {}
+        let rows = seeds(mut plan,policy,source,group,goals)?
+        for row in mut rows {
+            row.sources.push(name.clone())
+            row.fields.replace(reverse,inputs[reverse].clone()) ?? Field {}
+        }
+        return rows
+    }
+    for i in 0..inputs.len() {
+        if group.len() > 1 || fixed[i].sql.is_empty() || inputs[i].local {
+            match_field(mut walk,walk.fields[i],inputs[i],plan.sqlite)
+        }
+    }
+    [walk]
+}
+
+priv fn build_walk(mut plan: Plan, policy: Policy, group: Vec<str>, name: str, inputs: Vec<Field>, reverse: u64) fails { Problem } {
+    let id = group[0]
+    let start: Vec<str> = []
+    let steps: Vec<str> = []
+    let step_rows: Vec<Branch> = []
+    let step_nodes: Vec<Source> = []
+    let tags: Vec<str> = []
+    for i in 0..group.len() {
+        let node = plan.sources.get(group[i]) ?? { fail .Invalid { message: "missing node" } }
+        let tag = if group.len() > 1 { "$i" } else { "" }
+        // Keep the invariant constraint visible to the recursive planner.
+        // Its selectivity guides the choice of an indexed edge lookup.
+        plan.working.insert(group[i].clone(),walk_row(node,name,tag,plan.proof))
+    }
+    for i in 0..group.len() {
+        let node = plan.sources.get(group[i]) ?? { fail .Invalid { message: "missing node" } }
+        let tag = if group.len() > 1 { "$i" } else { "" }
+        let demand = if group.len() > 1 { Vec.filled(node.types.len(),Field {}) } else { invariant(node,group,inputs) }
+        for v in mut demand {
+            if v.local {
+                v.sql = ""
+            }
+        }
+        if reverse < inputs.len() {
+            let seed = Branch { fields: inputs.clone() }
+            start.push(walk_select(seed,node,tag,plan.sqlite,policy.schema))
+        } else {
+            for row in seeds(mut plan,policy,node,group,demand)? {
+                start.push(walk_select(row,node,tag,plan.sqlite,policy.schema))
+            }
+        }
+        for rule in node.rules {
+            let count = recursive_inputs(rule,group)
             if count > 1 {
                 fail .Invalid { message: "nonlinear recursion" }
             }
-            let previous = if count == 0 { "" } else { working_alias }
-            let sql = lower(mut plan,policy,node,r,demand,group,tag,previous)?
             if count == 0 {
-                seeds.push(sql)
-            } else {
-                steps.push(sql)
+                continue
             }
-        }
-    }
-    if seeds.is_empty() {
-        return empty(source,plan)
-    }
-    if plan.sqlite {
-        sqlite_compound_limit(seeds.len()+steps.len())?
-    }
-    if !recursive {
-        return std.text.join(seeds," UNION ALL ")
-    }
-    let condition = if group.len() > 1 { " WHERE branch = 0" } else { "" }
-    let cte = if plan.sqlite {
-        sqlite_walk(name,seeds,steps)
-    } else {
-        let seed = std.text.join(seeds," UNION ALL ")
-        let step = std.text.join(steps," UNION ALL ")
-        "$name AS ($seed UNION SELECT next_row.* FROM $name AS $working_alias CROSS JOIN LATERAL ($step) AS next_row)"
-    }
-    if local {
-        return "WITH RECURSIVE $cte SELECT * FROM $name$condition"
-    }
-    plan.ctes.push(cte)
-    plan.walks.insert(id.clone(),"$name$condition")
-    "SELECT * FROM $name$condition"
-}
-
-priv fn root(mut plan: Plan, policy: Policy, k: str, inputs: Vec<Field>, values: Vec<str>) -> str fails { Problem } {
-    let id = state(mut plan,policy,Demand { relation: k.clone(),values: values.clone() })
-    let source = plan.sources.get(id) ?? { fail .Invalid { message: "missing root" } }
-    let checks: Vec<str> = []
-    for i in 0..inputs.len() {
-        if !inputs[i].sql.is_empty() {
-            let col = field(source,"q",i)
-            if col.typ.is_empty() {
-                col.typ = inputs[i].typ.clone()
-                if plan.proof {
-                    col.physical = inputs[i].physical.clone()
+            let r = rule.clone()
+            if reverse < inputs.len() {
+                for a in mut r.body {
+                    if a.name == id {
+                        let term = a.args[reverse].clone()
+                        a.args.replace(reverse,r.head.args[reverse].clone()) ?? Term {}
+                        r.head.args.replace(reverse,term) ?? Term {}
+                    }
                 }
             }
-            checks.push(predicate(col,"=",inputs[i],plan.sqlite))
+            for row in lower(mut plan,policy,node,r,demand)? {
+                step_rows.push(row.clone())
+                step_nodes.push(node.clone())
+                tags.push(tag.clone())
+            }
         }
     }
-    let sql = relation(mut plan,policy,id,inputs)?
-    "SELECT * FROM ($sql) AS q${where_sql(checks)}"
+    for member in group {
+        plan.working.remove(member)
+    }
+    if start.is_empty() {
+        let node = plan.sources.get(id) ?? { fail .Invalid { message: "missing seed type" } }
+        let seed = Branch { checks: ["FALSE"] }
+        for cast in node.physical {
+            seed.fields.push(Field { physical: cast.clone(),sql: if plan.sqlite { "NULL" } else { "NULL::$cast" } })
+        }
+        if plan.proof {
+            seed.steps = if plan.sqlite { "NULL" } else { "NULL::jsonb[]" }
+        }
+        start.push(walk_select(seed,node,if group.len() > 1 { "0" } else { "" },plan.sqlite,policy.schema))
+    }
+    for i in 0..step_rows.len() {
+        let row = step_rows[i]
+        if !plan.sqlite && step_rows.len() > 1 {
+            row.sources = row.sources.filter { item => item != name }
+        }
+        steps.push(walk_select(row,step_nodes[i],tags[i],plan.sqlite,policy.schema))
+    }
+    if plan.sqlite {
+        sqlite_compound_limit(start.len()+steps.len())?
+    }
+    let separator = if plan.sqlite { " UNION " } else { "\nUNION\n" }
+    let sql = std.text.join(start,separator)
+    if !steps.is_empty() {
+        sql.push(separator)
+        if !plan.sqlite && steps.len() > 1 {
+            sql.push("SELECT next_row.* FROM $name CROSS JOIN LATERAL (\n${std.text.join(steps,"\nUNION ALL\n")}\n) AS next_row")
+        } else {
+            sql.push(std.text.join(steps,separator))
+        }
+    }
+    plan.ctes.push("$name AS (\n$sql\n)")
+}
+
+priv fn root(mut plan: Plan, policy: Policy, k: str, inputs: Vec<Field>, values: Vec<str>) -> Vec<Branch> fails { Problem } {
+    let id = state(mut plan,policy,Demand { relation: k.clone(),values: values.clone() })
+    relation(mut plan,policy,id,inputs)?
 }
 
 priv fn query(mut plan: Plan, policy: Policy, op: Operation, k: str, mut types: Vec<str>) -> str fails { Problem } {
@@ -434,58 +611,85 @@ priv fn query(mut plan: Plan, policy: Policy, op: Operation, k: str, mut types: 
         }
     }
     let tagged = compatible_names.len() > 1
+    let distinct = false
     for name in compatible_names {
         let relation_key = "$name/${op.args.len()}"
         let source = source_for(policy,relation_key)
         let inputs: Vec<Field> = []
         let values: Vec<str> = []
-        let fields: Vec<str> = []
-        let checks: Vec<str> = []
-        let free: Map<str,Field> = Map.new()
         let signature: Vec<str> = []
+        let free: Vec<str> = []
         for i in 0..op.args.len() {
             let arg = op.args[i]
-            let col = field(source,"q",i)
             let v = Field {}
-            let value = ""
             if arg.free.is_empty() {
                 let t = ground(arg.bound)
-                let cast = if col.physical == "integer" { "bigint" } else { col.physical.clone() }
+                let cast = if source.physical[i] == "integer" { "bigint" } else { source.physical[i].clone() }
                 v = Field { sql: parameter(mut plan,"q$i",cast),typ: t.typ.clone(),physical: cast }
                 if t.typ == "string" {
-                    value = t.value.clone()
+                    v.known = t.value.clone()
                 }
-            } else {
-                if free.lookup(arg.free) is .Some(prior) {
-                    checks.push(predicate(col,"=",prior,plan.sqlite))
+            } else if !free.contains(arg.free) {
+                signature.push(source.types[i].clone())
+                free.push(arg.free.clone())
+            }
+            values.push(v.known.clone())
+            inputs.push(v)
+        }
+        for result in root(mut plan,policy,relation_key,inputs,values)? {
+            let row = result.clone()
+            let fields: Vec<str> = []
+            let seen: Map<str,Field> = Map.new()
+            for i in 0..op.args.len() {
+                let arg = op.args[i]
+                if arg.free.is_empty() {
+                    continue
+                }
+                let col = row.fields[i]
+                if seen.lookup(arg.free) is .Some(prior) {
+                    match_field(mut row,col,prior,plan.sqlite)
+                    continue
+                }
+                let index = seen.len()
+                seen.insert(arg.free.clone(),col.clone())
+                if tagged {
+                    fields.push("'${col.typ}' AS t${index}_tag")
+                    let suffix = if plan.sqlite { "" } else { "::text" }
+                    fields.push("${col.sql}$suffix AS t${index}_value")
                 } else {
-                    let index = signature.len()
-                    if tagged {
-                        fields.push("'${col.typ}' AS t${index}_tag")
-                        let suffix = if plan.sqlite { "" } else { "::text" }
-                        fields.push("${col.sql}$suffix AS t${index}_value")
-                    } else {
-                        fields.push("${col.sql} AS v$index")
-                    }
-                    signature.push(col.typ.clone())
-                    free.insert(arg.free.clone(),col)
+                    fields.push("${project(col,source.physical[i],plan.sqlite)} AS v$index")
                 }
             }
-            inputs.push(v)
-            values.push(value)
+            let columns = if fields.is_empty() { "1 AS v0" } else { std.text.join(fields,", ") }
+            distinct = !fields.is_empty() && !row.sources.is_empty()
+            branches.push(select_sql(row,columns))
         }
-        let sql = root(mut plan,policy,relation_key,inputs,values)?
-        let columns = if fields.is_empty() { "1" } else { std.text.join(fields,", ") }
-        branches.push("SELECT DISTINCT $columns FROM ($sql) AS q${where_sql(checks)}")
         types = signature
     }
     if branches.is_empty() {
-        return "SELECT 1 WHERE FALSE"
+        return "SELECT 1 AS v0 WHERE FALSE"
     }
     if plan.sqlite {
         sqlite_compound_limit(branches.len())?
     }
-    std.text.join(branches," UNION ")
+    if branches.len() == 1 && distinct {
+        return "SELECT DISTINCT ${branches[0][7..branches[0].len()]}"
+    }
+    // SQLite's merge UNION can favor an output-order index over a join
+    // key. Keep branch scans independent and deduplicate the result once.
+    if plan.sqlite && branches.len() > 1 && !types.is_empty() {
+        let columns: Vec<str> = []
+        for i in 0..types.len() {
+            if tagged {
+                columns.push("t${i}_tag")
+                columns.push("t${i}_value")
+            } else {
+                columns.push("v$i")
+            }
+        }
+        return "SELECT DISTINCT ${std.text.join(columns,", ")}\nFROM (\n${std.text.join(branches,"\nUNION ALL\n")}\n) AS matches"
+    }
+    std.text.join(branches,"\nUNION\n")
 }
 
 priv fn decision(mut plan: Plan, policy: Policy, op: Operation, k: str, resource: str) -> str fails { Problem } {
@@ -527,18 +731,19 @@ priv fn decision(mut plan: Plan, policy: Policy, op: Operation, k: str, resource
             } else if i < 2 || op.kind == "authorize" {
                 sql = parameter(mut plan,origins[i],cast)
             }
-            inputs.push(Field { sql: sql,typ: wanted[i].clone(),physical: cast })
+            inputs.push(Field { sql: sql,typ: wanted[i].clone(),physical: cast,known: if i == 1 { op.action.clone() } else { "" } })
         }
-        let sql = root(mut plan,policy,relation_key,inputs,["",op.action.clone(),""])?
-        let output = if op.kind == "authorize" || (op.kind == "sql.exists" && !semi) { "1" } else { "a.c2" }
-        if !plan.sqlite && output == "a.c2" && plan.output_cast == "text" && source.physical[2] == "uuid" {
-            output = "a.c2::text"
+        for row in root(mut plan,policy,relation_key,inputs,["",op.action.clone(),""])? {
+            let output = "1"
+            if op.kind != "authorize" && (op.kind != "sql.exists" || semi) {
+                output = project(row.fields[2],plan.output_cast,plan.sqlite)
+            }
+            if semi && !op.pairs.is_empty() {
+                let actor_output = project(row.fields[0],plan.actor_cast,plan.sqlite)
+                output = "$actor_output AS actor_id, $output"
+            }
+            branches.push(select_sql(row,"$output AS v0"))
         }
-        if semi && !op.pairs.is_empty() {
-            let actor_output = if !plan.sqlite && source.physical[0] == "uuid" && plan.actor_cast == "text" { "a.c0::text" } else { "a.c0" }
-            output = "$actor_output AS actor_id, $output"
-        }
-        branches.push("SELECT $output AS v0 FROM ($sql) AS a")
     }
     if branches.is_empty() {
         return ""
@@ -546,7 +751,7 @@ priv fn decision(mut plan: Plan, policy: Policy, op: Operation, k: str, resource
     if plan.sqlite {
         sqlite_compound_limit(branches.len())?
     }
-    std.text.join(branches," UNION ALL ")
+    std.text.join(branches,"\nUNION ALL\n")
 }
 
 priv fn template(policy: Policy, op: Operation, resource: str, context: SqlContext) -> Template fails { Problem } {
@@ -567,7 +772,12 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
             let allow = query(mut plan,policy,op,"allow/3",mut types)?
             let denied: Vec<str> = []
             let deny = query(mut plan,policy,op,"deny/3",mut denied)?
-            sql = if plan.sqlite { sqlite_difference(allow,deny) } else { "$allow EXCEPT $deny" }
+            let cols: Vec<str> = []
+            for i in 0..types.len() {
+                cols.push("v$i")
+            }
+            let columns = if cols.is_empty() { "v0" } else { std.text.join(cols,", ") }
+            sql = if plan.sqlite { sqlite_difference(allow,deny,columns) } else { "$allow EXCEPT ($deny)" }
         } else {
             sql = query(mut plan,policy,op,k,mut types)?
         }
@@ -585,6 +795,20 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
                 }
             }
         }
+        // Wildcard denies have no resource storage type. Keep the native
+        // type of the grant projection when every grant uses UUIDs.
+        if !plan.sqlite && op.kind != "sql.exists" {
+            let native_output = ""
+            for name in policy.variants.get("allow/3") ?? [] {
+                let source = source_for(policy,"$name/3")
+                if source.types[2] == resource {
+                    native_output = merge_physical(native_output,source.physical[2],resource)
+                }
+            }
+            if native_output == "uuid" {
+                plan.output_cast = native_output
+            }
+        }
         let allow = decision(mut plan,policy,op,"allow/3",resource)?
         if !allow.is_empty() && one_of(["filter","sql.enumerate"],op.kind) {
             for r in policy.rules {
@@ -599,7 +823,7 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
         let deny = decision(mut plan,policy,op,"deny/3",resource)?
         sql = allow.clone()
         if !allow.is_empty() && !deny.is_empty() {
-            sql = if plan.sqlite { sqlite_difference(allow,deny) } else { "$allow EXCEPT $deny" }
+            sql = if plan.sqlite { sqlite_difference(allow,deny,if op.kind == "sql.exists" && !op.pairs.is_empty() && !op.correlated { "actor_id, v0" } else { "v0" }) } else { "$allow EXCEPT ($deny)" }
             if op.kind != "authorize" && op.kind != "sql.exists" {
                 for r in policy.rules {
                     if r.head.name.starts_with("deny#") && r.head.args.len() == 3 && r.head.args[2].name == "_" {
@@ -612,7 +836,7 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
         types.push(resource.clone())
         result = "values"
         if !plan.ctes.is_empty() {
-            sql = "WITH RECURSIVE ${std.text.join(plan.ctes,", ")} $sql"
+            sql = "WITH RECURSIVE ${std.text.join(plan.ctes,",\n")}\n$sql"
         }
         if op.kind == "authorize" {
             result = "boolean"
@@ -650,8 +874,9 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
         }
     }
     if op.kind == "query" && !plan.ctes.is_empty() {
-        sql = "WITH RECURSIVE ${std.text.join(plan.ctes,", ")} $sql"
+        sql = "WITH RECURSIVE ${std.text.join(plan.ctes,",\n")}\n$sql"
     }
+    sql = compact(mut plan,sql)
     if plan.sqlite {
         sqlite_limits(sql,context.startParameter,plan.origins.len())?
     }
@@ -750,7 +975,7 @@ priv fn paired(mut session: Session, req: Request) -> str fails { Problem } {
             params.push(param.clone())
         }
     }
-    let sql = std.text.join(expressions,", ")
+    let sql = std.text.join(expressions,",\n")
     if session.policy.database == "sqlite" {
         sqlite_limits(sql,req.sqlContext.startParameter,params.len())?
     }

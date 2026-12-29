@@ -70,16 +70,6 @@ priv fn proof_append(path: str, fact: str, sqlite: bool) -> str {
     "array_append($prior,$fact)"
 }
 
-priv fn proof_base(source: Source, sql: str, tag: str, sqlite: bool) -> str {
-    let fields: Vec<Field> = []
-    for i in 0..source.types.len() {
-        fields.push(field(source,"b",i))
-    }
-    let branch = if tag.is_empty() { "" } else { "$tag AS branch, " }
-    let fact = proof_fact(source.key,fields,sqlite)
-    "SELECT ${branch}b.*, ${proof_append("",fact,sqlite)} AS steps FROM ($sql) AS b"
-}
-
 // Share one bind per goal position across compatible alternatives.
 priv fn proof_variants(policy: Policy, op: Operation, name: str, mut casts: Vec<str>) -> Vec<str> {
     let arity = op.terms.len()
@@ -115,20 +105,24 @@ priv fn proof_goal(mut plan: Plan, policy: Policy, op: Operation, keys: Vec<str>
         for i in 0..op.terms.len() {
             let t = ground(op.terms[i])
             let cast = casts[i].clone()
-            inputs.push(Field { sql: parameter(mut plan,"q$i",cast),typ: t.typ.clone(),physical: cast })
+            inputs.push(Field { sql: parameter(mut plan,"q$i",cast),typ: t.typ.clone(),physical: cast,known: if t.typ == "string" { t.value.clone() } else { "" } })
             values.push(if t.typ == "string" { t.value.clone() } else { "" })
         }
-        let sql = root(mut plan,policy,k,inputs,values)?
-        let path = "goal.steps"
-        if authorize {
-            path = proof_append(path,proof_fact("authorize",inputs,plan.sqlite),plan.sqlite)
+        for row in root(mut plan,policy,k,inputs,values)? {
+            let path = row.steps.clone()
+            if authorize {
+                path = proof_append(path,proof_fact("authorize",inputs,plan.sqlite),plan.sqlite)
+            }
+            branches.push(select_sql(row,"$path AS steps"))
         }
-        branches.push("SELECT $path AS steps FROM ($sql) AS goal")
     }
     if plan.sqlite {
         sqlite_compound_limit(branches.len())?
     }
-    std.text.join(branches," UNION ALL ")
+    if branches.is_empty() {
+        return "SELECT NULL AS steps WHERE FALSE"
+    }
+    std.text.join(branches,"\nUNION ALL\n")
 }
 
 priv fn proof_template(policy: Policy, op: Operation, context: SqlContext) -> Template fails { Problem } {
@@ -154,10 +148,12 @@ priv fn proof_template(policy: Policy, op: Operation, context: SqlContext) -> Te
     if plan.sqlite {
         let best = "SELECT steps FROM ($goal) AS paths$guard ORDER BY json_array_length(steps), steps LIMIT 1"
         let sql = "${prefix}SELECT steps IS NOT NULL AS value, COALESCE(steps,'[]') AS steps FROM (SELECT ($best) AS steps) AS proof"
+        sql = compact(mut plan,sql)
         sqlite_limits(sql,context.startParameter,plan.origins.len())?
         return Template { sql: sql,origins: plan.origins,casts: plan.casts,types: [],result: "proof" }
     }
     let best = "SELECT steps FROM ($goal) AS paths$guard ORDER BY cardinality(steps), steps LIMIT 1"
     let sql = "${prefix}SELECT steps IS NOT NULL AS value, COALESCE(array_to_json(steps),'[]'::json) AS steps FROM (SELECT ($best) AS steps) AS proof"
+    sql = compact(mut plan,sql)
     Template { sql: sql,origins: plan.origins,casts: plan.casts,types: [],result: "proof" }
 }

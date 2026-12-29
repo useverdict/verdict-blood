@@ -119,6 +119,7 @@ priv struct Template {
 
 priv fn load(req: Request) -> Session fails { Problem } {
     let policy = parse(req.policyVd,req.profile)?
+    policy.schema = !req.tables.is_empty()
     if req.dialect == "sqlite" || policy.database == "sqlite" {
         policy.database = "sqlite"
     }
