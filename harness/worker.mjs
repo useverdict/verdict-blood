@@ -3,12 +3,14 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import pg from 'pg';
+import { appendFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
 const opt = (name, fallback) => { const i=args.indexOf(name); return i<0 ? fallback : args[i+1]; };
 const negative = args.includes('--negative-stdio');
 const dialect = opt('--dialect','pg');
 const compiler = opt('--compiler');
+const qualityLog = opt('--quality-log');
 if (!compiler || (!negative && (!args.includes('--stdio') || !['pg','sqlite'].includes(dialect)))) throw Error('expected --stdio --dialect pg|sqlite --compiler PATH, or --negative-stdio --compiler PATH');
 const child=spawn(compiler,[negative?'--negative-stdio':'--compile-stdio'],{stdio:['pipe','pipe','inherit']});
 const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
@@ -206,7 +208,15 @@ async function evaluate(bundle) {
       for(const operation of request.operations) {
         const sqlContext={startParameter:1,outerColumn:operation.pairs?`c.${quote(operation.resourceColumn)}`:'c.id',outerPhysicalType:'text',outerActorColumn:operation.pairs?`c.${quote(operation.actorColumn)}`:'c.actor_id',outerActorPhysicalType:'text'};
         const plan=await call({id:`${sessionId}:${serial++}`,op:'compile',sessionId,requestId:request.id,runtimeBindings:request.runtimeBindings,contextFacts:request.contextFacts,operation,...(operation.kind.startsWith('sql.')?{sqlContext}:{})});
-        operations.push({id:operation.id,...await execute(db,plan,operation)});
+        const output=await execute(db,plan,operation);
+        if(qualityLog && output.telemetry?.sql.length) {
+          const {id,kind,action,args}=operation;
+          const mode=operation.mode ?? (operation.correlated===false?'semi-join':undefined);
+          const sample={scenario:bundle.seed,request:request.id,id,kind,action,mode,
+            ground:kind==='query' && args.every(arg=>'bound' in arg),sql:plan.sql};
+          appendFileSync(qualityLog,JSON.stringify(sample)+'\n');
+        }
+        operations.push({id:operation.id,...output});
       }
       requests.push({id:request.id,operations});
     }

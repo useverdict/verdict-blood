@@ -238,6 +238,50 @@ Every candidate implementation is evaluated automatically by `node harness/score
 | **3. Physical query-plan gate** | `explain`: 100% `indexScanRatio` on observed scans over bound columns leading a declared B-tree index (`EXPLAIN (FORMAT JSON)` on PG 18; `EXPLAIN QUERY PLAN` on SQLite) | `@useverdict/conformance` `Gates` (`explain.ts`) |
 | **4. Efficiency & shape comparison** | `ShapeVector` (`recursiveCteCount`, `nonRecursiveCteCount`, `joinCount`, `unionBranchCount`, `maxSubqueryDepth`, `boxedTermOps`, `typedColTextCasts`, `indexScanRatio`), SQL bytes, DB execution ms, Blood `compileMicros`, and optional head-to-head diff vs `go-pgx` | `harness/score.mjs` |
 
+### 4.1 SQL Quality & Scalability Gates
+
+`harness/score.mjs` extends the fitness function with two suites enforcing emitted-SQL cleanliness and bounded PostgreSQL 18 execution under fan-out:
+
+- `--suite quality`: runs `scenarios` with SQL quality gates evaluated across all emitted SQL statements for the target `--dialect` (`pg` or `sqlite`), plus the PostgreSQL 18 fan-out suite when `--dialect pg`.
+- `--suite fanout`: runs the PostgreSQL 18 fan-out suite only (`--dialect pg` required; non-`pg` dialects are rejected).
+- `--json`: emits the raw JSON report (including quality metrics, gate verdicts, and fan-out plan metrics) to stdout.
+- **Exit status:** both suites exit non-zero on any semantic, conformance, SQL quality, or fan-out gate failure.
+
+The gates below govern observable compiler output and PostgreSQL 18 `EXPLAIN (ANALYZE, FORMAT JSON)` execution; internal IR structure, rewrite pass ordering, and formatting implementation remain compiler choices.
+
+#### SQL quality metrics and gates
+
+All metrics are computed **per emitted SQL statement**, excluding operations answered via `staticResult` (zero-SQL static decisions).
+
+| Metric / Gate | Scope | Threshold | Mode |
+| --- | --- | --- | --- |
+| **SQL UTF-8 byte length (mean & nearest-rank p95)** | All emitted SQL | Reported (mean and nearest-rank p95 bytes) | Informational |
+| **Mean subquery depth** | All emitted SQL (`ShapeVector.maxSubqueryDepth`) | `<= 2.2` | Gate |
+| **Targeted subquery depth** | `indexed-memberships` `query_0` and `query_1` (`ShapeVector.maxSubqueryDepth`) | `<= 1` each | Gate |
+| **Optimization fences** | `OFFSET 0` (PG) / `LIMIT -1` (SQLite) outside recursive CTEs and `sql.exists` semi-joins | `0` | Gate |
+| **Redundant `IS NOT NULL`** | Same `WHERE` clause combining `col = <bind>` with `col IS NOT NULL` | `0` | Gate |
+| **Specialized action literal comparisons** | Action literal comparisons remaining after action specialization (for example, `'read' = $N` or `'read' = ?N`) | `0` | Gate |
+| **Repeated outer bind filters** | Duplicate bind-filter predicates on an outer query | `0` | Gate |
+| **Pass-through wrappers** | `SELECT * FROM (` wrappers | `0` | Gate |
+| **Non-recursive `LATERAL`** | `LATERAL (` joins outside recursive forms | `0` | Gate |
+| **Boolean `DISTINCT` queries** | Boolean operations emitting `SELECT DISTINCT 1 FROM (` instead of `EXISTS (...)` | `0` | Gate |
+| **Multiline formatting** | Emitted SQL statements with length `> 80` characters | `100%` multiline | Gate |
+| **Table alias hygiene** | `AS a<N>`, `AS preva<N>`, or `AS q` on raw physical tables | `0` | Gate |
+
+#### PostgreSQL 18 fan-out gate (`--suite fanout`)
+
+Both workloads run on PostgreSQL 18 against B-tree-indexed tables that have been populated and `ANALYZE`d before query execution.
+
+| Workload | Indexed graph shape | Checked operations & exact results | Plan row budget |
+| --- | --- | --- | --- |
+| **Folder hierarchy** | 5,000 indexed folder edges (`root -> 500 -> 4500`); `sub_1` has two leaf children | `alice` on `root`: authorize `leaf_1` -> `true`, authorize `orphan` -> `false`; `bob` on `sub_1`: enumerate -> exact set of `3` | Sum of `Actual Rows` (counted once per plan node) `<= 50` per operation |
+| **Group membership (`all_hands`)** | `all_hands` group with 5,000 members, including subgroup `eng` containing `alice` | Authorize `alice` on `handbook` -> `true`; authorize `alice` on `secret` -> `false` | Sum of `Actual Rows` (counted once per plan node) `<= 50` per operation |
+
+Every fan-out operation must satisfy both invariants simultaneously:
+
+1. Return the exact expected authorization or enumeration result.
+2. Keep the sum of `Actual Rows` across the `EXPLAIN (ANALYZE, FORMAT JSON)` plan tree (counting each plan node once) at or below `50`.
+
 ## 5. Vertical Milestones
 
 | Milestone | Scope | Exit gate |
@@ -247,6 +291,7 @@ Every candidate implementation is evaluated automatically by `node harness/score
 | **M2: Mapped PG & native plans** | `@table`, `@where`, `NULL` exclusion, multi-table & `@context` (`unnest`), `uuid`/`int4`/`int8`/`bool`/`text`, native columns + B-tree `EXPLAIN` | `scenarios --dialect pg` + `level2 --dialect pg --seeds 200` pass semantics, `native`, and `explain` gates |
 | **M3: Full PG parity & hardening** | `sql.exists` (`correlated` + `semi-join` + 2-col), `sql.enumerate`, `filter` order/multiplicity, `timestamptz`/`timestamptz:s`/`ms`, `prove`, hot cache rebinding, `negative` fuzzing | Full `scenarios`, `level2`, and `negative --seeds 500` green; zero CST/EXPLAIN gate failures |
 | **M4: Mapped SQLite** | `@database("sqlite")`, `?N`, `json_each`, `COLLATE BINARY`, SARGable `EXPLAIN QUERY PLAN` | `scenarios --dialect sqlite` + `level2 --dialect sqlite --seeds 200` green with `explain` gate |
+| **M5: SQL quality & fan-out gates** | Emitted-SQL structural/readability hygiene, subquery depth and predicate cleanup across PostgreSQL and SQLite, and bounded PostgreSQL 18 fan-out execution | `score.mjs --suite quality --dialect pg` (scenarios, SQL quality gates, and PG 18 fan-out) and `score.mjs --suite quality --dialect sqlite` (scenarios and SQL quality gates) both exit `0` |
 
 ## Appendix (Non-Normative): Known Database Traps
 

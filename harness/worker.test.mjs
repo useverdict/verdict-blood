@@ -70,3 +70,81 @@ for await (const line of createInterface({input:process.stdin})) {
     for(const x of ops) { assert.equal(x.telemetry.sql.length,1); assert.ok(x.telemetry.explain.length); assert.equal(typeof x.telemetry.explain[0].detail,'string'); }
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
+
+test('quality accepts flat lookups and ignores quoted text and recursive fences', async () => {
+  const { analyzeSql } = await import('./quality.mjs');
+  const sql = `SELECT EXISTS (
+    SELECT 1 FROM memberships AS memberships
+    WHERE memberships.actor = $1::text AND memberships.folder IS NOT NULL
+  ) AS allowed /* OFFSET 0 AS a1 */`;
+  const clean = analyzeSql(sql, {kind:'authorize', dialect:'pg'});
+  assert.ok(Object.values(clean).every(value => value === 0));
+  const recursive = analyzeSql("WITH RECURSIVE walk AS (SELECT 1 LIMIT -1) SELECT * FROM walk", {dialect:'sqlite'});
+  assert.equal(recursive.leafFences, 0);
+});
+
+test('quality counts nested filters, fences and opaque aliases by scope', async () => {
+  const { analyzeSql } = await import('./quality.mjs');
+  const sql = `SELECT DISTINCT 1 FROM (SELECT * FROM (SELECT a0.id AS v0 FROM docs AS a0 WHERE a0.id IS NOT NULL AND a0.id = ?1 AND 'read' = ?2 LIMIT -1) AS preva0 WHERE preva0.v0 = ?1) AS q`;
+  const counts = analyzeSql(sql, {kind:'authorize', action:'read', dialect:'sqlite'});
+  assert.deepEqual(counts, {
+    leafFences:1, redundantPredicates:3, wrapperSelects:1, nonRecursiveLaterals:0,
+    unprunedBooleans:1, opaqueAliases:2, unformatted:1
+  });
+});
+
+test('quality measures UTF-8 bytes and enforces both depth limits', async () => {
+  const { depthAndBytes } = await import('./quality.mjs');
+  const samples = ['query_0','query_1'].map((id,i) => ({
+    scenario:'indexed-memberships', id, sql:i ? 'é' : 'abc', maxSubqueryDepth:i+2
+  }));
+  assert.deepEqual(depthAndBytes(samples), {
+    meanSqlBytes:2.5, p95SqlBytes:3, meanSubqueryDepth:2.5, query_0:2, query_1:3, pass:false
+  });
+});
+
+test('quality follows projected binds and distinguishes separate slots', async () => {
+  const { analyzeSql } = await import('./quality.mjs');
+  const sql = `SELECT * FROM (
+    SELECT $1::text AS c0, t.other AS c1 FROM things AS t
+    WHERE t.id COLLATE "C" = $1::text AND t.other IS NOT NULL
+  ) AS q WHERE q.c0 = $1 AND q.c1 = $1 AND E'read' COLLATE "C" = $2::text`;
+  assert.equal(analyzeSql(sql,{dialect:'pg',action:'read'}).redundantPredicates,2);
+});
+
+test('only the semi-join wrapper exempts its planner fence', async () => {
+  const { analyzeSql } = await import('./quality.mjs');
+  const sql = 'EXISTS (SELECT 1 FROM (SELECT * FROM (SELECT id FROM docs LIMIT -1) AS d LIMIT -1) AS permitted)';
+  assert.equal(analyzeSql(sql,{dialect:'sqlite',kind:'sql.exists',mode:'semi-join'}).leafFences,1);
+  assert.equal(analyzeSql(sql,{dialect:'sqlite',kind:'sql.exists',mode:'correlated'}).leafFences,2);
+});
+
+test('fanout sums Actual Rows once per node, including fractional averages', async () => {
+  const { actualRows } = await import('./quality.mjs');
+  assert.equal(actualRows({'Actual Rows':1,Plans:[{'Actual Rows':2.5,'Actual Loops':10}]}),3.5);
+});
+
+test('quality counts PG fences and aliases outside recursive CTEs', async () => {
+  const { analyzeSql } = await import('./quality.mjs');
+  const sql = `WITH RECURSIVE walk AS (
+    SELECT child FROM parents AS preva2 OFFSET 0
+  )
+  SELECT * FROM walk AS q JOIN LATERAL (
+    SELECT id FROM docs AS q OFFSET 0
+  ) AS docs ON true`;
+  const result = analyzeSql(sql,{dialect:'pg'});
+  assert.equal(result.leafFences,1);
+  assert.equal(result.nonRecursiveLaterals,0);
+  assert.equal(result.opaqueAliases,2);
+  assert.equal(analyzeSql('SELECT * FROM docs JOIN LATERAL (SELECT 1) AS allowed ON true',
+    {dialect:'pg'}).nonRecursiveLaterals,1);
+});
+
+test('quality keeps same-named columns and sibling predicates independent', async () => {
+  const { analyzeSql } = await import('./quality.mjs');
+  const sql = `SELECT a.id FROM actors AS a JOIN docs AS d ON a.id = d.owner
+    WHERE a.id = $1 AND d.id IS NOT NULL AND EXISTS (
+      SELECT 1 FROM docs WHERE id IS NOT NULL
+    ) AND 'read' = 'read'`;
+  assert.equal(analyzeSql(sql,{dialect:'pg',action:'read'}).redundantPredicates,1);
+});
