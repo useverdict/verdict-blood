@@ -59,13 +59,22 @@ node harness/score.mjs --suite level1 --dialect pg --seeds 200
 node harness/score.mjs --suite negative --seeds 500
 ```
 
-## SQL Quality & Fan-Out Gates (Phase 5a)
+## SQL Quality, Compactness & Fan-Out Gates (Phases 5a & 6a)
 
-`--suite quality` evaluates every emitted SQL statement (excluding `staticResult` zero-SQL responses) from `scenarios` against the SQL quality gates defined in [`SPEC.md`](../SPEC.md#41-sql-quality--scalability-gates), and also runs the PostgreSQL 18 fan-out suite when `--dialect pg` is selected. `--suite fanout` runs only the PostgreSQL 18 fan-out suite and requires `--dialect pg`.
+`--suite quality` evaluates every emitted SQL statement across the 19 scenarios (`123` emitted SQL statements per dialect, excluding `staticResult` zero-SQL responses) against the Tier 1 SQL quality and Tier 2 compactness gates defined in [`SPEC.md`](../SPEC.md#41-sql-quality--scalability-gates), and also runs the PostgreSQL 18 fan-out suite when `--dialect pg` is selected. `--suite fanout` runs only the PostgreSQL 18 fan-out suite and requires `--dialect pg`.
 
-- **Informational metrics:** UTF-8 SQL byte length (mean and nearest-rank p95).
-- **Hard SQL quality gates:** mean `ShapeVector.maxSubqueryDepth <= 2.2` and `indexed-memberships` `query_0`/`query_1 <= 1`; zero `OFFSET 0` (PG) / `LIMIT -1` (SQLite) outside recursive CTEs and `sql.exists` semi-joins; zero redundant same-`WHERE` `col = <bind>` with `IS NOT NULL`, specialized action literal comparisons, or repeated outer bind filters; zero `SELECT * FROM (` wrappers, non-recursive `LATERAL (`, or boolean `SELECT DISTINCT 1 FROM (` queries; `100%` multiline formatting above 80 characters; zero `AS a<N>`, `AS preva<N>`, or `AS q` aliases on raw tables.
-- **PostgreSQL 18 fan-out gates:** runs against indexed, `ANALYZE`d tables for the 5,000-edge folder hierarchy (`root -> 500 -> 4500`, `sub_1` with two leaves) and the 5,000-member `all_hands` group (`eng` containing `alice`). Every operation must return its exact expected result with `sum(Actual Rows)` (counted once per plan node) `<= 50`.
+- **Informational metrics:** UTF-8 SQL byte length (`mean`) and `UNION`/`UNION ALL` separator count (`mean`).
+- **Tier 1 SQL quality gates:** mean `ShapeVector.maxSubqueryDepth <= 2.2` and `indexed-memberships` `query_0`/`query_1 <= 1`; zero `OFFSET 0` (PG) / `LIMIT -1` (SQLite) outside recursive CTEs and `sql.exists` semi-joins; zero redundant same-`WHERE` `col = <bind>` with `IS NOT NULL`, specialized action literal comparisons, or repeated outer bind filters; zero `SELECT * FROM (` wrappers, non-recursive `LATERAL (`, or boolean `SELECT DISTINCT 1 FROM (` queries; `100%` multiline formatting above 80 characters; zero `AS a<N>`, `AS preva<N>`, or `AS q` aliases on raw tables.
+- **Tier 2 compactness gates:**
+  - `compactnessBytes`: nearest-rank UTF-8 byte length `p95 <= 8000` and `max <= 12000`.
+  - `unionBranches`: `max <= 10` `UNION` and `UNION ALL` separators per emitted SQL statement (`mean` informational).
+  - `repeatedTableRefs`: `<= 4` references per physical table per statement in `FROM`/`JOIN` clauses, excluding CTEs (reports `scenario`, `op`, and `table`).
+- **PostgreSQL 18 fan-out gates:** runs against indexed, `ANALYZE`d tables for:
+  - the 5,000-edge folder hierarchy (`root -> 500 -> 4500`, `sub_1` with two leaves),
+  - the 5,000-member `all_hands` group (`eng` containing `alice`), and
+  - Case D (`multi-branch-lineage-point-check`): 5,000 active users and 5,000 items in `org_1`, 500 suspended users (excluding `alice`), `root` + self item lineage, and 5,000 rows each in `item_shares`, `team_roles`, and `team_shares`; active, unsuspended `alice` in `org_1` checking `view` via direct `viewer`/`editor` share (`editor` on `anc_1` -> `target_1`: `true`), team `member`/`lead` role with `viewer`/`editor` team share (`lead` in `team_1` with `viewer` share on `anc_2` -> `target_2`: `true`), and unshared item (`false`).
+
+  Every fan-out check must return its exact expected result with `sum(Actual Rows)` (counted once per plan node) `<= 50`.
 
 ### M4 baseline
 
@@ -96,6 +105,28 @@ The existing `bin/verdict-blood` at `a1b248c` (SHA-256 `4a64eeec4ad551e156329d04
 | folder-small-enumerate | Folder | leaf_1, leaf_2, sub_1 | 14.84 | Pass |
 | group-popular-doc-point-check | handbook | true | 15 | Pass |
 | group-popular-doc-point-check | secret | false | 11.5 | Pass |
+
+### M5 baseline (Phase 6a)
+
+The compiler built from `040ff00` passed all 19 scenarios and all Tier 1 gates on both dialects. Both quality runs exited 1 because all three Tier 2 gates failed. PostgreSQL 18 ran with `PGOPTIONS="-c jit=off"`. All eight fan-out checks passed.
+
+| Metric | Target | PostgreSQL | SQLite |
+| --- | ---: | ---: | ---: |
+| Statements | Info | 123 | 123 |
+| meanSqlBytes | Info | 2158.967479674797 | 2277.5447154471544 |
+| p95SqlBytes | ≤ 8000 | 21710 | 23980 |
+| maxSqlBytes | ≤ 12000 | 27830 | 26444 |
+| meanUnionBranches | Info | 2.5203252032520327 | 2.5284552845528454 |
+| maxUnionBranches | ≤ 10 | 26 | 26 |
+| maxRepeatedTableRefs | ≤ 4 | 39 | 39 |
+
+Both dialects reached 39 references to `items` in `item-role-lineage` operation `authorize_0`.
+
+| Case D resource | Expected | Actual | Sum of Actual Rows | Gate (≤ 50) |
+| --- | --- | --- | ---: | --- |
+| target_1 | true | true | 10 | Pass |
+| target_2 | true | true | 17 | Pass |
+| unshared | false | false | 13 | Pass |
 
 ## PostgreSQL Configuration
 

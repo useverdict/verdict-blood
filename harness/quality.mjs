@@ -157,6 +157,61 @@ export function analyzeSql(sql, {dialect, kind, ground, action, mode} = {}) {
   return counts;
 }
 
+function compactness(samples, p95SqlBytes) {
+  const maxSqlBytes = Math.max(0,...samples.map(s => Buffer.byteLength(s.sql)));
+  const repeatedTableRefs = {maxRepeatedTableRefs:0};
+  let maxUnionBranches = 0;
+  let totalUnions = 0;
+  for (const sample of samples) {
+    const tables = new Map();
+    let unions = 0;
+    function visit(tokens, inherited) {
+      const ctes = new Set(inherited);
+      if (tokens[0] === 'with') {
+        let i = tokens[1] === 'recursive' ? 2 : 1;
+        while (i < tokens.length) {
+          const alias = name(tokens[i++]);
+          if (Array.isArray(tokens[i])) i++;
+          if (tokens[i++] !== 'as') break;
+          ctes.add(alias);
+          if (tokens[i] === 'not') i++;
+          if (tokens[i] === 'materialized') i++;
+          i++;
+          if (tokens[i++] !== ',') break;
+        }
+      }
+      for (let i=0; i<tokens.length; i++) {
+        const token = tokens[i];
+        if (Array.isArray(token)) visit(token,ctes);
+        if (token === 'union') unions++;
+        if (token !== 'from' && token !== 'join') continue;
+        let j = i+1;
+        if (tokens[j] === 'lateral' || tokens[j] === 'only') j++;
+        let table = name(tokens[j]);
+        if (!table || Array.isArray(tokens[j+1])) continue;
+        while (tokens[j+1] === '.') {
+          table += '.' + name(tokens[j+2]);
+          j += 2;
+        }
+        if (ctes.has(table)) continue;
+        const count = (tables.get(table) ?? 0) + 1;
+        tables.set(table,count);
+        if (count > repeatedTableRefs.maxRepeatedTableRefs) {
+          Object.assign(repeatedTableRefs,{maxRepeatedTableRefs:count,scenario:sample.scenario,op:sample.id,table});
+        }
+      }
+    }
+    visit(groups(sample.sql),[]);
+    totalUnions += unions;
+    maxUnionBranches = Math.max(maxUnionBranches,unions);
+  }
+  return {
+    compactnessBytes:{p95SqlBytes,maxSqlBytes,pass:p95SqlBytes<=8000 && maxSqlBytes<=12000},
+    unionBranches:{maxUnionBranches,meanUnionBranches:totalUnions/samples.length,pass:maxUnionBranches<=10},
+    repeatedTableRefs:{...repeatedTableRefs,pass:repeatedTableRefs.maxRepeatedTableRefs<=4}
+  };
+}
+
 export function analyzeQuality(samples, dialect) {
   const depth = depthAndBytes(samples);
   const totals = {};
@@ -170,6 +225,7 @@ export function analyzeQuality(samples, dialect) {
   const {leafFences,redundantPredicates,wrapperSelects,nonRecursiveLaterals,unprunedBooleans,opaqueAliases,unformatted} = totals;
   const gates = {
     depthAndBytes:depth,
+    ...compactness(samples,depth.p95SqlBytes),
     leafFences:{leafFences,pass:leafFences===0},
     redundantPredicates:{redundantPredicates,pass:redundantPredicates===0},
     flatJoinsAndPruning:{wrapperSelects,nonRecursiveLaterals,unprunedBooleans,
@@ -199,6 +255,67 @@ declare share(Group, Document);
 belongs(u, g) if member(u, g);
 belongs(u, g) if belongs(u, inner) and subgroup(inner, g);
 allow(u, "read", d) if belongs(u, g) and share(g, d);`;
+
+const lineagePolicy = `@database("postgres")
+declare $org_id: Organization;
+@table("active_users", user_id: "uuid")
+declare is_active(User);
+@table("suspended_users", user_id: "uuid")
+declare is_suspended(User);
+@table("items", id: "uuid", organization_id: "uuid")
+declare belongs_to(Item, Organization);
+@table("item_lineage", descendant_id: "uuid", ancestor_id: "uuid")
+declare is_within(Item, Item);
+@table("item_shares", user_id: "uuid", role: "text", item_id: "uuid")
+declare user_share(User, string, Item);
+@table("team_roles", user_id: "uuid", role: "text", team_id: "uuid")
+declare has_team_role(User, string, Team);
+@table("team_shares", team_id: "uuid", role: "text", item_id: "uuid")
+declare shared_with_team(Team, string, Item);
+allow(u: User, "view", i: Item) if
+  is_active(u) and not is_suspended(u) and belongs_to(i, $org_id) and is_within(i, anc) and
+  ((user_share(u, r, anc) and (r = "viewer" or r = "editor")) or
+   (has_team_role(u, tr, t) and (tr = "member" or tr = "lead") and
+    shared_with_team(t, sr, anc) and (sr = "viewer" or sr = "editor")));`;
+
+// Each entity type has its own UUID prefix. Items 1–3 are roots and 4–6 are their targets.
+const uuid = (prefix,n) => prefix+'0000000-0000-0000-0000-'+String(n).padStart(12,'0');
+const alice = uuid(1,1);
+const org = uuid(2,1);
+const lineageFixture = `
+CREATE TABLE active_users(user_id uuid PRIMARY KEY);
+CREATE TABLE suspended_users(user_id uuid PRIMARY KEY);
+CREATE TABLE items(id uuid PRIMARY KEY, organization_id uuid NOT NULL);
+CREATE INDEX ON items(organization_id,id);
+CREATE TABLE item_lineage(descendant_id uuid NOT NULL, ancestor_id uuid NOT NULL);
+CREATE INDEX ON item_lineage(descendant_id,ancestor_id);
+CREATE INDEX ON item_lineage(ancestor_id,descendant_id);
+CREATE TABLE item_shares(user_id uuid NOT NULL, role text NOT NULL, item_id uuid NOT NULL);
+CREATE INDEX ON item_shares(user_id,role,item_id);
+CREATE INDEX ON item_shares(item_id,user_id);
+CREATE TABLE team_roles(user_id uuid NOT NULL, role text NOT NULL, team_id uuid NOT NULL);
+CREATE INDEX ON team_roles(user_id,role,team_id);
+CREATE TABLE team_shares(team_id uuid NOT NULL, role text NOT NULL, item_id uuid NOT NULL);
+CREATE INDEX ON team_shares(team_id,role,item_id);
+
+CREATE TEMP TABLE ids AS
+SELECT n, ('10000000-0000-0000-0000-' || lpad(n::text,12,'0'))::uuid AS user_id,
+          ('30000000-0000-0000-0000-' || lpad(n::text,12,'0'))::uuid AS item_id,
+          ('40000000-0000-0000-0000-' || lpad(n::text,12,'0'))::uuid AS team_id
+FROM generate_series(1,5000) n;
+INSERT INTO active_users SELECT user_id FROM ids;
+INSERT INTO suspended_users SELECT user_id FROM ids WHERE n BETWEEN 2 AND 501;
+INSERT INTO items SELECT item_id, '${org}' FROM ids;
+INSERT INTO item_lineage SELECT item_id, item_id FROM ids;
+INSERT INTO item_lineage
+SELECT item_id, CASE n WHEN 4 THEN '${uuid(3,1)}'::uuid WHEN 5 THEN '${uuid(3,2)}'::uuid
+                      ELSE '${uuid(3,3)}'::uuid END
+FROM ids WHERE n > 3;
+INSERT INTO item_shares SELECT user_id, 'editor', item_id FROM ids;
+INSERT INTO team_roles SELECT user_id, 'lead', team_id FROM ids;
+INSERT INTO team_shares
+SELECT team_id, 'viewer', CASE WHEN n=1 THEN '${uuid(3,2)}'::uuid ELSE item_id END FROM ids;
+ANALYZE active_users, suspended_users, items, item_lineage, item_shares, team_roles, team_shares;`;
 
 const fixture = `
 CREATE TABLE parents(child text PRIMARY KEY, parent text);
@@ -256,9 +373,9 @@ export async function runFanoutBenchmark({compilerPath, postgresUrl}) {
       return result;
     }
     const checks = [];
-    async function measure(sessionId, workload, operation, expected) {
+    async function measure(sessionId, workload, operation, expected, runtimeBindings={}, resource=operation.resource?.id ?? 'Folder') {
       const plan = await call({op:'compile',sessionId,requestId:workload,
-        runtimeBindings:{},contextFacts:[],operation:{id:String(serial),...operation}});
+        runtimeBindings,contextFacts:[],operation:{id:String(serial),...operation}});
       if (!plan.sql) throw Error('Fanout requires SQL for '+workload);
       const params = plan.params.map(param => param.value);
       const {rows} = await client.query(plan.sql,params);
@@ -271,7 +388,7 @@ export async function runFanoutBenchmark({compilerPath, postgresUrl}) {
       const semantic = JSON.stringify(actual) === JSON.stringify(expected) &&
         (operation.kind === 'authorize' ? plan.resultKind === 'boolean' :
           plan.resultKind === 'values' && plan.resultTypes?.[0] === 'Folder');
-      checks.push({workload,resource:operation.resource?.id ?? 'Folder',expected,actual,semantic,
+      checks.push({workload,resource,expected,actual,semantic,
         actualRows:total,pass:semantic && total <= 50});
     }
     const load = (sessionId,policyVd) => call({op:'load',sessionId,policyVd,dialect:'postgres',profile:'authorization'});
@@ -284,6 +401,14 @@ export async function runFanoutBenchmark({compilerPath, postgresUrl}) {
     await load('groups',groupPolicy);
     await measure('groups','group-popular-doc-point-check',authorize('Document','handbook'),true);
     await measure('groups','group-popular-doc-point-check',authorize('Document','secret'),false);
+    await client.query(lineageFixture);
+    await load('lineage',lineagePolicy);
+    const bindings = {org_id:identity('Organization',org)};
+    for (const [resource,n,expected] of [['target_1',4,true],['target_2',5,true],['unshared',6,false]]) {
+      await measure('lineage','multi-branch-lineage-point-check',{
+        kind:'authorize',actor:identity('User',alice),action:'view',resource:identity('Item',uuid(3,n))
+      },expected,bindings,resource);
+    }
     return {checks,pass:checks.every(check => check.pass)};
   } finally {
     child?.stdin.end();

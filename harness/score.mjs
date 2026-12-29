@@ -61,7 +61,14 @@ function printGates(report) {
     const d=q.depthAndBytes;
     add('Statements',q.statements,'info');
     add('meanSqlBytes',d.meanSqlBytes,'info');
-    add('p95SqlBytes',d.p95SqlBytes,'info');
+    const {p95SqlBytes,maxSqlBytes}=q.compactnessBytes;
+    add('p95SqlBytes',p95SqlBytes,'<= 8000',p95SqlBytes<=8000);
+    add('maxSqlBytes',maxSqlBytes,'<= 12000',maxSqlBytes<=12000);
+    add('meanUnionBranches',q.unionBranches.meanUnionBranches,'info');
+    add('maxUnionBranches',q.unionBranches.maxUnionBranches,'<= 10',q.unionBranches.pass);
+    const refs=q.repeatedTableRefs;
+    add('maxRepeatedTableRefs',refs.maxRepeatedTableRefs,'<= 4',refs.pass);
+    if(refs.table) add('Peak table references',[refs.scenario,refs.op,refs.table].join(' / '),'info');
     add('meanSubqueryDepth',d.meanSubqueryDepth,'<= 2.2',d.meanSubqueryDepth<=2.2);
     for(const id of ['query_0','query_1']) add('indexed-memberships '+id,d[id],'<= 1',d[id]<=1);
     for(const group of [q.leafFences,q.redundantPredicates,q.flatJoinsAndPruning,q.readability]) {

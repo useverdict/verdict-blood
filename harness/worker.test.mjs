@@ -148,3 +148,33 @@ test('quality keeps same-named columns and sibling predicates independent', asyn
     ) AND 'read' = 'read'`;
   assert.equal(analyzeSql(sql,{dialect:'pg',action:'read'}).redundantPredicates,1);
 });
+
+test('compactness counts physical references and separators per statement', async () => {
+  const { analyzeQuality } = await import('./quality.mjs');
+  const sql = `WITH RECURSIVE walk(id) AS (
+    SELECT id FROM docs UNION SELECT id FROM walk
+  )
+  SELECT 'UNION ALL FROM docs' FROM walk JOIN "docs" d ON true
+  UNION ALL SELECT id FROM docs JOIN docs e ON true /* UNION FROM docs */`;
+  const samples = ['query_0','query_1'].map(id => ({
+    scenario:'indexed-memberships', id, sql, maxSubqueryDepth:1
+  }));
+  const quality = analyzeQuality(samples,'pg');
+  assert.equal(quality.compactnessBytes.pass,true);
+  assert.deepEqual(quality.unionBranches,{maxUnionBranches:2,meanUnionBranches:2,pass:true});
+  assert.equal(quality.repeatedTableRefs.maxRepeatedTableRefs,4);
+  assert.equal(quality.repeatedTableRefs.pass,true);
+});
+
+test('compactness rejects bloated unions and identifies the peak table', async () => {
+  const { analyzeQuality } = await import('./quality.mjs');
+  const sql = Array(12).fill("SELECT '" + 'é'.repeat(500) + "' FROM docs").join('\nUNION ALL\n');
+  const quality = analyzeQuality([{scenario:'lineage',id:'query_2',sql,maxSubqueryDepth:1}],'sqlite');
+  const bytes = Buffer.byteLength(sql);
+  assert.deepEqual(quality.compactnessBytes,{p95SqlBytes:bytes,maxSqlBytes:bytes,pass:false});
+  assert.deepEqual(quality.unionBranches,{maxUnionBranches:11,meanUnionBranches:11,pass:false});
+  assert.deepEqual(quality.repeatedTableRefs,{
+    maxRepeatedTableRefs:12,scenario:'lineage',op:'query_2',table:'docs',pass:false
+  });
+  assert.equal(quality.pass,false);
+});

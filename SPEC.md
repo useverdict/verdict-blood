@@ -251,11 +251,13 @@ The gates below govern observable compiler output and PostgreSQL 18 `EXPLAIN (AN
 
 #### SQL quality metrics and gates
 
-All metrics are computed **per emitted SQL statement**, excluding operations answered via `staticResult` (zero-SQL static decisions).
+All metrics are computed **per emitted SQL statement** across the 19 scenarios (`123` emitted SQL statements per dialect), excluding operations answered via `staticResult` (zero-SQL static decisions).
+
+**Tier 1 — Structural hygiene and formatting gates**
 
 | Metric / Gate | Scope | Threshold | Mode |
 | --- | --- | --- | --- |
-| **SQL UTF-8 byte length (mean & nearest-rank p95)** | All emitted SQL | Reported (mean and nearest-rank p95 bytes) | Informational |
+| **SQL UTF-8 byte length (mean)** | All emitted SQL | Reported (mean bytes) | Informational |
 | **Mean subquery depth** | All emitted SQL (`ShapeVector.maxSubqueryDepth`) | `<= 2.2` | Gate |
 | **Targeted subquery depth** | `indexed-memberships` `query_0` and `query_1` (`ShapeVector.maxSubqueryDepth`) | `<= 1` each | Gate |
 | **Optimization fences** | `OFFSET 0` (PG) / `LIMIT -1` (SQLite) outside recursive CTEs and `sql.exists` semi-joins | `0` | Gate |
@@ -268,14 +270,23 @@ All metrics are computed **per emitted SQL statement**, excluding operations ans
 | **Multiline formatting** | Emitted SQL statements with length `> 80` characters | `100%` multiline | Gate |
 | **Table alias hygiene** | `AS a<N>`, `AS preva<N>`, or `AS q` on raw physical tables | `0` | Gate |
 
+**Tier 2 — Compactness gates**
+
+| Metric / Gate | Scope | Threshold | Mode |
+| --- | --- | --- | --- |
+| **`compactnessBytes`** | Nearest-rank UTF-8 byte length across all emitted SQL statements (`19` scenarios / `123` statements per dialect) | `p95 <= 8000`, `max <= 12000` | Gate |
+| **`unionBranches`** | Count of `UNION` and `UNION ALL` separators per emitted SQL statement | `max <= 10` (`mean` reported as informational) | Gate |
+| **`repeatedTableRefs`** | References to any single physical table per emitted SQL statement in `FROM`/`JOIN` clauses, excluding CTEs (reports `scenario`, `op`, and `table`) | `<= 4` per physical table per statement | Gate |
+
 #### PostgreSQL 18 fan-out gate (`--suite fanout`)
 
-Both workloads run on PostgreSQL 18 against B-tree-indexed tables that have been populated and `ANALYZE`d before query execution.
+All fan-out workloads run on PostgreSQL 18 against B-tree-indexed tables that have been populated and `ANALYZE`d before query execution.
 
 | Workload | Indexed graph shape | Checked operations & exact results | Plan row budget |
 | --- | --- | --- | --- |
 | **Folder hierarchy** | 5,000 indexed folder edges (`root -> 500 -> 4500`); `sub_1` has two leaf children | `alice` on `root`: authorize `leaf_1` -> `true`, authorize `orphan` -> `false`; `bob` on `sub_1`: enumerate -> exact set of `3` | Sum of `Actual Rows` (counted once per plan node) `<= 50` per operation |
 | **Group membership (`all_hands`)** | `all_hands` group with 5,000 members, including subgroup `eng` containing `alice` | Authorize `alice` on `handbook` -> `true`; authorize `alice` on `secret` -> `false` | Sum of `Actual Rows` (counted once per plan node) `<= 50` per operation |
+| **Case D: Multi-branch lineage point check (`multi-branch-lineage-point-check`)** | 5,000 active users and 5,000 items in `org_1`; 500 suspended users (excluding `alice`); `root` + self item lineage; 5,000 rows each in `item_shares`, `team_roles`, and `team_shares` | Active, unsuspended `alice` in `org_1` checking `view` via direct `viewer`/`editor` share (`editor` on `anc_1` -> `target_1`: `true`), team `member`/`lead` role with `viewer`/`editor` team share (`lead` in `team_1` with `viewer` share on `anc_2` -> `target_2`: `true`), and unshared item (`false`) | Sum of `Actual Rows` (counted once per plan node) `<= 50` per check |
 
 Every fan-out operation must satisfy both invariants simultaneously:
 
@@ -291,7 +302,8 @@ Every fan-out operation must satisfy both invariants simultaneously:
 | **M2: Mapped PG & native plans** | `@table`, `@where`, `NULL` exclusion, multi-table & `@context` (`unnest`), `uuid`/`int4`/`int8`/`bool`/`text`, native columns + B-tree `EXPLAIN` | `scenarios --dialect pg` + `level2 --dialect pg --seeds 200` pass semantics, `native`, and `explain` gates |
 | **M3: Full PG parity & hardening** | `sql.exists` (`correlated` + `semi-join` + 2-col), `sql.enumerate`, `filter` order/multiplicity, `timestamptz`/`timestamptz:s`/`ms`, `prove`, hot cache rebinding, `negative` fuzzing | Full `scenarios`, `level2`, and `negative --seeds 500` green; zero CST/EXPLAIN gate failures |
 | **M4: Mapped SQLite** | `@database("sqlite")`, `?N`, `json_each`, `COLLATE BINARY`, SARGable `EXPLAIN QUERY PLAN` | `scenarios --dialect sqlite` + `level2 --dialect sqlite --seeds 200` green with `explain` gate |
-| **M5: SQL quality & fan-out gates** | Emitted-SQL structural/readability hygiene, subquery depth and predicate cleanup across PostgreSQL and SQLite, and bounded PostgreSQL 18 fan-out execution | `score.mjs --suite quality --dialect pg` (scenarios, SQL quality gates, and PG 18 fan-out) and `score.mjs --suite quality --dialect sqlite` (scenarios and SQL quality gates) both exit `0` |
+| **M5: SQL quality & fan-out gates** | Emitted-SQL structural/readability hygiene, subquery depth and predicate cleanup across PostgreSQL and SQLite, and bounded PostgreSQL 18 fan-out execution | `score.mjs --suite quality --dialect pg` (scenarios, Tier 1 SQL quality gates, and PG 18 fan-out cases A–C) and `score.mjs --suite quality --dialect sqlite` (scenarios and Tier 1 SQL quality gates) both exit `0` at M5 |
+| **M6: SQL compactness & multi-branch fan-out** | Tier 2 SQL compactness (`compactnessBytes`, `unionBranches`, `repeatedTableRefs`) across PostgreSQL and SQLite and Case D (`multi-branch-lineage-point-check`) bounded PG 18 execution, while preserving all prior gates | All conformance, Tier 1 SQL quality, Tier 2 compactness, and PG 18 fan-out gates (including Case D) pass: `score.mjs --suite quality --dialect pg` and `score.mjs --suite quality --dialect sqlite` both exit `0` |
 
 ## Appendix (Non-Normative): Known Database Traps
 
