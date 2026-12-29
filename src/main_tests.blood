@@ -15,7 +15,7 @@ test "compiler tracks sessions and rejects invalid operations" {
         run(false) ?? ()
         let output = std.sys.Stdio.Capture.stdout_text() ?? ""
         assert output.contains("UNKNOWN_SESSION")
-        assert output.contains("prove-unsupported")
+        assert output.contains("COMPILE_ERROR")
         assert output.contains("\"id\":\"4\",\"ok\":true")
         assert output.contains("UNKNOWN_OP")
         assert output.contains("INVALID_JSON")
@@ -82,4 +82,32 @@ test "authorization query uses deny dominance" {
     let op = Operation { kind: "query",predicate: "authorize",args: [Argument { free: "u" },Argument { free: "a" },Argument { free: "d" }] }
     let result = compile(mut session,Request { operation: op })?
     assert result.contains(" EXCEPT ")
+}
+
+test "prove returns a grounded path and rejects cycles" {
+    let session = load(Request { policyVd: "edge(1,2); edge(2,1); path(x,y) if edge(x,y); path(x,z) if path(x,y) and edge(y,z);" })?
+    let op = Operation { kind: "prove",relation: "path",terms: [Ground { kind: "int",value: .Str("1") },Ground { kind: "int",value: .Str("2") }] }
+    let result = compile(mut session,Request { operation: op })?
+    assert result.contains("resultKind\":\"proof")
+    assert result.contains("ANY(")
+    assert result.contains("ORDER BY cardinality")
+}
+
+test "prove returns an empty witness for an absent predicate" {
+    let session = load(Request { policyVd: "p(1);" })?
+    let op = Operation { kind: "prove",predicate: "missing",terms: [Ground { kind: "int",value: .Str("1") }] }
+    let result = compile(mut session,Request { operation: op })?
+    assert result.contains("\"value\":false,\"steps\":[]")
+}
+
+test "prove authorization excludes denied goals" {
+    let session = load(Request { policyVd: "allow(User:a, \"read\", Doc:d); deny(User:a, \"read\", Doc:d);" })?
+    let op = Operation { kind: "prove",predicate: "authorize",terms: [
+        Ground { kind: "identity",entityType: "User",id: "a" },
+        Ground { kind: "string",value: .Str("read") },
+        Ground { kind: "identity",entityType: "Doc",id: "d" }
+    ] }
+    let result = compile(mut session,Request { operation: op })?
+    assert result.contains("NOT EXISTS")
+    assert result.contains("'authorize'")
 }

@@ -47,6 +47,7 @@ priv struct Source {
 }
 
 priv struct Plan {
+    proof: bool = false
     context: SqlContext
     graph: Map<str,Vec<str>> = Map.new()
     serial: u64 = 0

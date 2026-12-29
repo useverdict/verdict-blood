@@ -145,7 +145,13 @@ async function execute(db, plan, operation) {
   const rows=await db.exec(sql,params);
   const explain=await explainPlan(db,sql,params);
   let result;
-  if(plan.resultKind==='boolean') { const v=rows[0] && Object.values(rows[0])[0]; result={kind:'boolean',value:!!v && v!=='f' && v!=='false'}; }
+  if(plan.resultKind==='proof') {
+    const row=rows[0];
+    const value=Boolean(row?.value);
+    const steps=typeof row?.steps==='string'?JSON.parse(row.steps):row?.steps;
+    result={kind:'proof',value,steps:value?steps:[]};
+  }
+  else if(plan.resultKind==='boolean') { const v=rows[0] && Object.values(rows[0])[0]; result={kind:'boolean',value:!!v && v!=='f' && v!=='false'}; }
   else if(plan.resultKind==='tuples') { const n=plan.resultTypes?.length ?? operation.args?.filter(a=>'free' in a).length ?? 0; result={kind:'tuples',tuples:sortedUnique(rows.map(r=>Array.from({length:n},(_,i)=>decode(r,i,plan.resultTypes))))}; }
   else if(plan.resultKind==='predicate') {
     const pairs=operation.pairs;

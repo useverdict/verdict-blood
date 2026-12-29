@@ -36,8 +36,8 @@ const worker=[process.execPath,resolve(root,'harness/worker.mjs'),values.suite==
 const cmd=[resolve(values['conformance-cli']),values.suite,'--worker',`blood=${worker}`,'--json'];
 if(values.suite!=='negative') cmd.push('--dialect',values.dialect,'--require-telemetry');
 if(values.suite!=='scenarios') cmd.push('--seeds',values.seeds);
-// M2 permits one scenario containing the deferred proof operation.
-const manifestDir=values.suite==='scenarios'?mkdtempSync(resolve(tmpdir(),'blood-score-')):null;
+// SQLite still defers proof compilation.
+const manifestDir=values.suite==='scenarios' && values.dialect==='sqlite'?mkdtempSync(resolve(tmpdir(),'blood-score-')):null;
 if(manifestDir) {
   const manifest=resolve(manifestDir,'manifest.json');
   writeFileSync(manifest,JSON.stringify({targets:[{target:'blood',dialect:values.dialect,skipped:1}]}));

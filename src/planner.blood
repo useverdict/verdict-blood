@@ -11,10 +11,13 @@ priv fn component(graph: Map<str,Vec<str>>, root: str) -> Vec<str> {
     group
 }
 
-priv fn empty(source: Source) -> str {
+priv fn empty(source: Source, proof: bool) -> str {
     let cols: Vec<str> = []
     for i in 0..source.physical.len() {
         cols.push("NULL::${source.physical[i]} AS c$i")
+    }
+    if proof {
+        cols.push("NULL::jsonb[] AS steps")
     }
     "SELECT ${std.text.join(cols,", ")} WHERE FALSE"
 }
@@ -93,6 +96,7 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
     let vars: Map<str,Field> = Map.new()
     let checks: Vec<str> = []
     let sources: Vec<str> = []
+    let paths: Vec<str> = []
     for i in 0..r.head.args.len() {
         let t = r.head.args[i]
         let v = inputs[i]
@@ -134,7 +138,7 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
         pending.replace(best,pending[pending.len()-1]) ?? 0
         pending.pop() ?? 0
         let a = r.body[index]
-        let from = scan(mut plan,policy,a,mut vars,mut checks,group,working_alias)?
+        let from = scan(mut plan,policy,a,mut vars,mut checks,group,working_alias,mut paths)?
         if !from.is_empty() {
             sources.push(from)
         }
@@ -161,7 +165,7 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
     for a in r.body {
         if a.neg {
             let negative: Vec<str> = []
-            let from = scan(mut plan,policy,a,mut vars,mut negative,group,working_alias)?
+            let from = scan(mut plan,policy,a,mut vars,mut negative,group,working_alias,mut paths)?
             checks.push("NOT EXISTS (SELECT 1 FROM $from${where_sql(negative)} LIMIT 1)")
         } else if !a.op.is_empty() {
             let left = scalar(mut plan,policy,a.args[0],vars,"")
@@ -184,6 +188,7 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
     if !tag.is_empty() {
         projections.push("$tag AS branch")
     }
+    let head: Vec<Field> = []
     for i in 0..r.head.args.len() {
         let t = r.head.args[i]
         let v = scalar(mut plan,policy,t,vars,target.physical[i])
@@ -194,16 +199,33 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
             v.sql = "NULL::${target.physical[i]}"
             v.physical = target.physical[i].clone()
         }
-        projections.push("${project(v,target.physical[i])} AS c$i")
+        let physical = if plan.proof && target.types[i].is_empty() { v.physical.clone() } else { target.physical[i].clone() }
+        let value = project(v,physical)
+        projections.push("$value AS c$i")
+        if plan.proof {
+            v.sql = value
+            head.push(v)
+        }
+    }
+    if plan.proof {
+        let fact = proof_fact(target.key,head)
+        let path = std.text.join(paths," || ")
+        if !path.is_empty() {
+            checks.push("NOT ($fact = ANY($path))")
+        }
+        projections.push("${proof_append(proof_path(paths),fact)} AS steps")
     }
     let from = if sources.is_empty() { "" } else { " FROM ${std.text.join(sources," CROSS JOIN ")}" }
     "SELECT ${std.text.join(projections,", ")}$from${where_sql(checks)}"
 }
 
-priv fn scan(mut plan: Plan, policy: Policy, a: Atom, mut vars: Map<str,Field>, mut checks: Vec<str>, group: Vec<str>, working_alias: str) -> str fails { Problem } {
+priv fn scan(mut plan: Plan, policy: Policy, a: Atom, mut vars: Map<str,Field>, mut checks: Vec<str>, group: Vec<str>, working_alias: str, mut paths: Vec<str>) -> str fails { Problem } {
     let source = plan.sources.get(a.name) ?? { fail .Invalid { message: "unknown source" } }
     let working = group.contains(a.name)
     let name = if working { working_alias.clone() } else { alias(mut plan) }
+    if plan.proof && !a.neg {
+        paths.push("$name.steps")
+    }
     let inputs: Vec<Field> = []
     for i in 0..a.args.len() {
         let t = a.args[i]
@@ -275,6 +297,10 @@ priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) ->
         let tag = if group.len() > 1 { "$i" } else { "" }
         let branches = base(mut plan,policy,node,demand)
         for sql in branches {
+            if plan.proof {
+                seeds.push(proof_base(node,sql,tag))
+                continue
+            }
             seeds.push(if tag.is_empty() { sql.clone() } else { "SELECT $tag AS branch, b.* FROM ($sql) AS b" })
         }
         for r in node.rules {
@@ -296,7 +322,7 @@ priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) ->
         }
     }
     if seeds.is_empty() {
-        return empty(source)
+        return empty(source,plan.proof)
     }
     let seed = std.text.join(seeds," UNION ALL ")
     if !recursive {
@@ -322,6 +348,9 @@ priv fn root(mut plan: Plan, policy: Policy, k: str, inputs: Vec<Field>, values:
             let col = field(source,"q",i)
             if col.typ.is_empty() {
                 col.typ = inputs[i].typ.clone()
+                if plan.proof {
+                    col.physical = inputs[i].physical.clone()
+                }
             }
             checks.push(predicate(col,"=",inputs[i]))
         }
@@ -462,6 +491,9 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
     let types: Vec<str> = []
     let result = "tuples"
     let sql = ""
+    if op.kind == "prove" {
+        return proof_template(policy,op,context)?
+    }
     if op.kind == "query" {
         let pred = if op.predicate.is_empty() { op.relation.clone() } else { op.predicate.clone() }
         let k = "$pred/${op.args.len()}"
@@ -552,6 +584,13 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
 
 priv fn shape(op: Operation, resource: str, context: SqlContext) -> str {
     let parts: Vec<str> = [op.kind.clone(),op.predicate.clone(),op.relation.clone(),ground(op.actor).typ,op.action.clone(),resource.clone(),std.json.encode(context),"${op.pairs.len()}","${op.correlated}"]
+    for term in op.terms {
+        let t = ground(term)
+        parts.push(t.typ.clone())
+        if t.typ == "string" {
+            parts.push(t.value.clone())
+        }
+    }
     for a in op.args {
         parts.push(a.free.clone())
         parts.push(a.typeName.clone())
@@ -578,6 +617,9 @@ priv fn binding(req: Request, policy: Policy, origin: str) -> Term fails { Probl
     }
     if origin.starts_with("q") {
         let index = std.num.parse_u64(origin[1..origin.len()]) ?? 0
+        if op.kind == "prove" {
+            return ground(op.terms[index])
+        }
         return ground(op.args[index].bound)
     }
     let g = req.runtimeBindings.get(origin[1..origin.len()]) ?? { fail .Invalid { message: "unassigned $origin" } }
@@ -648,9 +690,11 @@ priv fn compile(mut session: Session, req: Request) -> str fails { Problem } {
         return paired(mut session,req)?
     }
     if op.kind == "prove" {
-        return "{\"id\":$id,\"ok\":true,\"unsupported\":true,\"reason\":\"prove-unsupported\"}"
+        if op.terms.is_empty() || op.terms.len() > 3 || (op.predicate.is_empty() && op.relation.is_empty()) {
+            fail .Invalid { message: "invalid proof goal" }
+        }
     }
-    if !one_of(["query","authorize","filter","enumerate","sql.exists","sql.enumerate"],op.kind) {
+    if !one_of(["prove","query","authorize","filter","enumerate","sql.exists","sql.enumerate"],op.kind) {
         fail .Invalid { message: "unknown operation" }
     }
     for name in req.runtimeBindings.keys_view() {
@@ -729,6 +773,9 @@ priv fn compile(mut session: Session, req: Request) -> str fails { Problem } {
 }
 
 priv fn empty_result(result: str) -> str {
+    if result == "proof" {
+        return "{\"kind\":\"proof\",\"value\":false,\"steps\":[]}"
+    }
     if result == "boolean" {
         return "{\"kind\":\"boolean\",\"value\":false}"
     }

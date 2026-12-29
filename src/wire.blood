@@ -47,6 +47,7 @@ priv struct Operation {
     mode: str = ""
     candidateDomain: Vec<Ground> = []
     args: Vec<Argument> = []
+    terms: Vec<Ground> = []
 }
 
 @derive(std.Json)
