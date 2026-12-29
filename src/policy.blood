@@ -30,6 +30,9 @@ priv struct Mapping {
     columns: Vec<str> = []
     physical: Vec<str> = []
     context: bool = false
+    indexed: Vec<str> = []
+    filter_types: Map<str,str> = Map.new()
+    join_key: u64 = 0
     filters: Vec<Vec<Atom>> = []
 }
 

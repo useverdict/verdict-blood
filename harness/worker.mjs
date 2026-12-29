@@ -25,9 +25,15 @@ async function call(request) {
 const quote = s => '"'+String(s).replaceAll('"','""')+'"';
 const tableName = s => String(s).split('.').map(quote).join('.');
 const raw = v => v == null ? null : v.kind==='identity'?v.id:v.kind==='timestamptz'?v.iso:v.value;
-const bind = p => { let v=p.value; if (dialect==='sqlite') { if(Array.isArray(v)) return JSON.stringify(v); if(p.kind==='bool') return v?1:0; if(p.kind==='int8' || p.kind==='int4') return BigInt(v); } return v; };
+function bind({kind, value}) {
+  if (dialect !== 'sqlite') return value;
+  if (kind === 'bool') return value ? 1 : 0;
+  if (kind === 'json') return value;
+  if (kind === 'int8' || kind === 'int4') return BigInt(value);
+  return value;
+}
 const physical = (type, d) => {
-  if (d==='sqlite') return /^(integer|bigint|boolean)$/.test(type)?'INTEGER':'TEXT';
+  if (d==='sqlite') return /^(integer|bigint|boolean)$/.test(type)?'INTEGER':'TEXT COLLATE BINARY';
   if (type==='text'||type==='varchar') return `${type} COLLATE "C"`;
   return ({'timestamptz:s':'timestamptz','timestamptz:ms':'timestamptz'})[type] ?? type;
 };
@@ -64,7 +70,11 @@ async function database(bundle) {
       await exec(`CREATE TABLE ${tableName(t.tableName)} (${t.columns.map(c=>`${quote(c.name)} ${physical(c.sqlType,dialect)}${c.nullable?'':' NOT NULL'}`).join(', ')})`);
       for(const idx of t.indexes??[]) await exec(`CREATE INDEX ${quote(idx.name)} ON ${tableName(t.tableName)} (${idx.columns.map(quote).join(', ')})`);
       for(const row of t.rows??[]) {
-        const vals=t.columns.map(c=> {let v=cell(row[c.name],c.sqlType); return dialect==='sqlite' && typeof v==='boolean' ? Number(v):v;});
+        const vals=t.columns.map(c=> {
+          const value=cell(row[c.name],c.sqlType);
+          if (dialect==='sqlite' && row[c.name]?.kind==='int') return BigInt(value);
+          return dialect==='sqlite' && typeof value==='boolean' ? Number(value) : value;
+        });
         await exec(`INSERT INTO ${tableName(t.tableName)} VALUES (${vals.map((_,i)=>dialect==='pg'?`$${i+1}`:'?').join(', ')})`,vals);
       }
     }
@@ -118,6 +128,15 @@ const literal = v => {
   if(v.kind==='int') { if(!/^-?\d+$/.test(String(x))) throw Error('invalid integer candidate'); return String(x); }
   return "'"+String(x).replaceAll("'","''")+"'";
 };
+function hostDomain(candidates, cols) {
+  if (dialect==='sqlite') {
+    // VALUES has no compound SELECT limit. Name its columns for correlation.
+    const rows=candidates.map(pair=>`(${pair.map(literal).join(', ')})`);
+    const fields=cols.map((col,i)=>`column${i+1} AS ${quote(col)}`);
+    return `SELECT ${fields.join(', ')} FROM (VALUES ${rows.join(', ')})`;
+  }
+  return candidates.map(pair=>`SELECT ${pair.map((v,i)=>`${literal(v)} AS ${quote(cols[i])}`).join(', ')}`).join(' UNION ALL ');
+}
 async function explainPlan(db, sql, params) {
   if(dialect==='sqlite') return db.exec('EXPLAIN QUERY PLAN '+sql,params);
   // Small fixtures often fit on one page. Test indexability only during replay.
@@ -138,7 +157,7 @@ async function execute(db, plan, operation) {
     const candidates=pairs??(operation.candidateDomain??[]).filter(v=>!plan.resultTypes?.length || valueType(v)===plan.resultTypes[0]).map(x=>[x]);
     if(!candidates.length) return {result:{kind:'values',values:[]},telemetry:{compileMicros:plan.compileMicros,sql:[],paramCount:0}};
     const cols=pairs?[operation.actorColumn,operation.resourceColumn]:['id'];
-    const domain=candidates.map((p,i)=>`SELECT ${p.map((v,j)=>`${literal(v)} AS ${quote(cols[j])}`).join(', ')}`).join(' UNION ALL ');
+    const domain=hostDomain(candidates,cols);
     const fields=cols.map(c=>`c.${quote(c)}`).join(', ');
     sql=pairs?`SELECT ${fields}, ${sql} FROM (${domain}) AS c`:`SELECT ${fields} FROM (${domain}) AS c WHERE ${sql}`;
   }
@@ -147,9 +166,11 @@ async function execute(db, plan, operation) {
   let result;
   if(plan.resultKind==='proof') {
     const row=rows[0];
-    const value=Boolean(row?.value);
-    const steps=typeof row?.steps==='string'?JSON.parse(row.steps):row?.steps;
-    result={kind:'proof',value,steps:value?steps:[]};
+    if (!row) throw Error('missing proof result');
+    const value=Boolean(row.value);
+    const steps=dialect==='sqlite' ? JSON.parse(row.steps) : row.steps;
+    if (!Array.isArray(steps) || value !== (steps.length > 0)) throw Error('invalid proof witness');
+    result={kind:'proof',value,steps};
   }
   else if(plan.resultKind==='boolean') { const v=rows[0] && Object.values(rows[0])[0]; result={kind:'boolean',value:!!v && v!=='f' && v!=='false'}; }
   else if(plan.resultKind==='tuples') { const n=plan.resultTypes?.length ?? operation.args?.filter(a=>'free' in a).length ?? 0; result={kind:'tuples',tuples:sortedUnique(rows.map(r=>Array.from({length:n},(_,i)=>decode(r,i,plan.resultTypes))))}; }

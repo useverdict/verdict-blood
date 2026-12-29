@@ -11,13 +11,13 @@ priv fn component(graph: Map<str,Vec<str>>, root: str) -> Vec<str> {
     group
 }
 
-priv fn empty(source: Source, proof: bool) -> str {
+priv fn empty(source: Source, plan: Plan) -> str {
     let cols: Vec<str> = []
     for i in 0..source.physical.len() {
-        cols.push("NULL::${source.physical[i]} AS c$i")
+        cols.push(if plan.sqlite { "NULL AS c$i" } else { "NULL::${source.physical[i]} AS c$i" })
     }
-    if proof {
-        cols.push("NULL::jsonb[] AS steps")
+    if plan.proof {
+        cols.push(if plan.sqlite { "NULL AS steps" } else { "NULL::jsonb[] AS steps" })
     }
     "SELECT ${std.text.join(cols,", ")} WHERE FALSE"
 }
@@ -105,12 +105,16 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
         }
         if variable(t) {
             if vars.lookup(t.name) is .Some(prior) {
-                checks.push(predicate(prior,"=",v))
+                checks.push(predicate(prior,"=",v,plan.sqlite))
             }
             vars.insert(t.name.clone(),v.clone())
         } else if t.name != "_" {
-            checks.push(predicate(scalar(mut plan,policy,t,vars,target.physical[i]),"=",v))
+            checks.push(predicate(scalar(mut plan,policy,t,vars,target.physical[i]),"=",v,plan.sqlite))
         }
+    }
+    if plan.sqlite && !working_alias.is_empty() {
+        let walk = working_alias[4..working_alias.len()]
+        sources.push("$walk AS $working_alias")
     }
     let pending: Vec<u64> = []
     for i in 0..r.body.len() {
@@ -174,11 +178,11 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
                 fail .Invalid { message: "identity ordering" }
             }
             if a.choices.is_empty() {
-                checks.push(predicate(left,a.op,right))
+                checks.push(predicate(left,a.op,right,plan.sqlite))
             } else {
-                let choices: Vec<str> = [predicate(left,a.op,right)]
+                let choices: Vec<str> = [predicate(left,a.op,right,plan.sqlite)]
                 for t in a.choices {
-                    choices.push(predicate(left,a.op,scalar(mut plan,policy,t,vars,left.physical)))
+                    choices.push(predicate(left,a.op,scalar(mut plan,policy,t,vars,left.physical),plan.sqlite))
                 }
                 checks.push("(${std.text.join(choices," OR ")})")
             }
@@ -196,11 +200,11 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
             v = inputs[i].clone()
         }
         if v.sql.is_empty() {
-            v.sql = "NULL::${target.physical[i]}"
+            v.sql = if plan.sqlite { "NULL" } else { "NULL::${target.physical[i]}" }
             v.physical = target.physical[i].clone()
         }
         let physical = if plan.proof && target.types[i].is_empty() { v.physical.clone() } else { target.physical[i].clone() }
-        let value = project(v,physical)
+        let value = project(v,physical,plan.sqlite)
         projections.push("$value AS c$i")
         if plan.proof {
             v.sql = value
@@ -208,12 +212,18 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
         }
     }
     if plan.proof {
-        let fact = proof_fact(target.key,head)
-        let path = std.text.join(paths," || ")
+        let fact = proof_fact(target.key,head,plan.sqlite)
+        let path = if plan.sqlite { sqlite_proof_path(paths)? } else { proof_path(paths) }
         if !path.is_empty() {
-            checks.push("NOT ($fact = ANY($path))")
+            if plan.sqlite {
+                for premise in paths {
+                    checks.push("NOT EXISTS (SELECT 1 FROM json_each($premise) WHERE value = $fact)")
+                }
+            } else {
+                checks.push("NOT ($fact = ANY(${std.text.join(paths," || ")}))")
+            }
         }
-        projections.push("${proof_append(proof_path(paths),fact)} AS steps")
+        projections.push("${proof_append(path,fact,plan.sqlite)} AS steps")
     }
     let from = if sources.is_empty() { "" } else { " FROM ${std.text.join(sources," CROSS JOIN ")}" }
     "SELECT ${std.text.join(projections,", ")}$from${where_sql(checks)}"
@@ -232,10 +242,11 @@ priv fn scan(mut plan: Plan, policy: Policy, a: Atom, mut vars: Map<str,Field>, 
         let col = field(source,name,i)
         let v = scalar(mut plan,policy,t,vars,col.physical)
         if !v.sql.is_empty() {
-            checks.push(predicate(col,"=",v))
+            checks.push(predicate(col,"=",v,plan.sqlite))
         } else if variable(t) {
             vars.insert(t.name.clone(),col)
         }
+        v.wildcard = t.name == "_"
         inputs.push(v)
     }
     if working {
@@ -248,9 +259,20 @@ priv fn scan(mut plan: Plan, policy: Policy, a: Atom, mut vars: Map<str,Field>, 
         }
         return ""
     }
+    // SQLite FROM subqueries cannot capture sibling aliases.
+    if plan.sqlite {
+        for v in mut inputs {
+            if v.local {
+                v.sql = ""
+            }
+        }
+    }
     let sql = relation(mut plan,policy,a.name,inputs)?
-    if a.neg && !constrained(inputs) {
+    if !plan.sqlite && a.neg && !constrained(inputs) {
         sql = "SELECT 1 FROM ($sql) AS witness LIMIT 1"
+    }
+    if plan.sqlite {
+        return "($sql) AS $name"
     }
     let barrier = if constrained(inputs) { " OFFSET 0" } else { "" }
     "LATERAL ($sql$barrier) AS $name"
@@ -274,6 +296,33 @@ priv fn invariant(source: Source, group: Vec<str>, inputs: Vec<Field>) -> Vec<Fi
     result
 }
 
+priv fn recursive_inputs(r: Rule, group: Vec<str>) -> u64 {
+    let count: u64 = 0
+    for a in r.body {
+        if a.op.is_empty() && group.contains(a.name) {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn has_seed(policy: Policy, plan: Plan, group: Vec<str>) -> bool {
+    for id in group {
+        let node = plan.sources.get(id) ?? { continue }
+        for m in policy.mappings {
+            if key(m.head) == node.key {
+                return true
+            }
+        }
+        for r in node.rules {
+            if recursive_inputs(r,group) == 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) -> str fails { Problem } {
     let source = plan.sources.get(id) ?? { fail .Invalid { message: "missing relation" } }
     let recursive = closure(plan.graph,id).contains(id)
@@ -281,6 +330,10 @@ priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) ->
         return "SELECT * FROM $walk"
     }
     let group: Vec<str> = if recursive { component(plan.graph,id) } else { [id.clone()] }
+    // Specialization can remove every seed for a particular action.
+    if recursive && !has_seed(policy,plan,group) {
+        return empty(source,plan)
+    }
     let seeds: Vec<str> = []
     let steps: Vec<str> = []
     let name = alias(mut plan)
@@ -290,7 +343,7 @@ priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) ->
         let node = plan.sources.get(group[i]) ?? { fail .Invalid { message: "missing node" } }
         let demand = if group.len() > 1 { Vec.filled(node.types.len(),Field {}) } else if recursive { invariant(node,group,inputs) } else { inputs }
         for value in demand {
-            if value.sql.starts_with("a") || value.sql.starts_with("prev") {
+            if value.local {
                 local = true
             }
         }
@@ -298,22 +351,18 @@ priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) ->
         let branches = base(mut plan,policy,node,demand)
         for sql in branches {
             if plan.proof {
-                seeds.push(proof_base(node,sql,tag))
+                seeds.push(proof_base(node,sql,tag,plan.sqlite))
                 continue
             }
             seeds.push(if tag.is_empty() { sql.clone() } else { "SELECT $tag AS branch, b.* FROM ($sql) AS b" })
         }
         for r in node.rules {
-            let count: u64 = 0
-            for a in r.body {
-                if a.op.is_empty() && group.contains(a.name) {
-                    count += 1
-                }
-            }
+            let count = recursive_inputs(r,group)
             if count > 1 {
                 fail .Invalid { message: "nonlinear recursion" }
             }
-            let sql = lower(mut plan,policy,node,r,demand,group,tag,working_alias)?
+            let previous = if count == 0 { "" } else { working_alias }
+            let sql = lower(mut plan,policy,node,r,demand,group,tag,previous)?
             if count == 0 {
                 seeds.push(sql)
             } else {
@@ -322,15 +371,22 @@ priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) ->
         }
     }
     if seeds.is_empty() {
-        return empty(source,plan.proof)
+        return empty(source,plan)
     }
-    let seed = std.text.join(seeds," UNION ALL ")
+    if plan.sqlite {
+        sqlite_compound_limit(seeds.len()+steps.len())?
+    }
     if !recursive {
-        return seed
+        return std.text.join(seeds," UNION ALL ")
     }
-    let step = std.text.join(steps," UNION ALL ")
     let condition = if group.len() > 1 { " WHERE branch = 0" } else { "" }
-    let cte = "$name AS ($seed UNION SELECT next_row.* FROM $name AS $working_alias CROSS JOIN LATERAL ($step) AS next_row)"
+    let cte = if plan.sqlite {
+        sqlite_walk(name,seeds,steps)
+    } else {
+        let seed = std.text.join(seeds," UNION ALL ")
+        let step = std.text.join(steps," UNION ALL ")
+        "$name AS ($seed UNION SELECT next_row.* FROM $name AS $working_alias CROSS JOIN LATERAL ($step) AS next_row)"
+    }
     if local {
         return "WITH RECURSIVE $cte SELECT * FROM $name$condition"
     }
@@ -352,7 +408,7 @@ priv fn root(mut plan: Plan, policy: Policy, k: str, inputs: Vec<Field>, values:
                     col.physical = inputs[i].physical.clone()
                 }
             }
-            checks.push(predicate(col,"=",inputs[i]))
+            checks.push(predicate(col,"=",inputs[i],plan.sqlite))
         }
     }
     let sql = relation(mut plan,policy,id,inputs)?
@@ -401,12 +457,13 @@ priv fn query(mut plan: Plan, policy: Policy, op: Operation, k: str, mut types: 
                 }
             } else {
                 if free.lookup(arg.free) is .Some(prior) {
-                    checks.push(predicate(col,"=",prior))
+                    checks.push(predicate(col,"=",prior,plan.sqlite))
                 } else {
                     let index = signature.len()
                     if tagged {
                         fields.push("'${col.typ}' AS t${index}_tag")
-                        fields.push("${col.sql}::text AS t${index}_value")
+                        let suffix = if plan.sqlite { "" } else { "::text" }
+                        fields.push("${col.sql}$suffix AS t${index}_value")
                     } else {
                         fields.push("${col.sql} AS v$index")
                     }
@@ -424,6 +481,9 @@ priv fn query(mut plan: Plan, policy: Policy, op: Operation, k: str, mut types: 
     }
     if branches.is_empty() {
         return "SELECT 1 WHERE FALSE"
+    }
+    if plan.sqlite {
+        sqlite_compound_limit(branches.len())?
     }
     std.text.join(branches," UNION ")
 }
@@ -471,11 +531,11 @@ priv fn decision(mut plan: Plan, policy: Policy, op: Operation, k: str, resource
         }
         let sql = root(mut plan,policy,relation_key,inputs,["",op.action.clone(),""])?
         let output = if op.kind == "authorize" || (op.kind == "sql.exists" && !semi) { "1" } else { "a.c2" }
-        if output == "a.c2" && plan.output_cast == "text" && source.physical[2] == "uuid" {
+        if !plan.sqlite && output == "a.c2" && plan.output_cast == "text" && source.physical[2] == "uuid" {
             output = "a.c2::text"
         }
         if semi && !op.pairs.is_empty() {
-            let actor_output = if source.physical[0] == "uuid" && plan.actor_cast == "text" { "a.c0::text" } else { "a.c0" }
+            let actor_output = if !plan.sqlite && source.physical[0] == "uuid" && plan.actor_cast == "text" { "a.c0::text" } else { "a.c0" }
             output = "$actor_output AS actor_id, $output"
         }
         branches.push("SELECT $output AS v0 FROM ($sql) AS a")
@@ -483,11 +543,17 @@ priv fn decision(mut plan: Plan, policy: Policy, op: Operation, k: str, resource
     if branches.is_empty() {
         return ""
     }
+    if plan.sqlite {
+        sqlite_compound_limit(branches.len())?
+    }
     std.text.join(branches," UNION ALL ")
 }
 
 priv fn template(policy: Policy, op: Operation, resource: str, context: SqlContext) -> Template fails { Problem } {
-    let plan = Plan { context: context.clone() }
+    let plan = Plan { sqlite: policy.database == "sqlite",context: context.clone() }
+    if plan.sqlite {
+        sqlite_limits("",context.startParameter,0)?
+    }
     let types: Vec<str> = []
     let result = "tuples"
     let sql = ""
@@ -501,7 +567,7 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
             let allow = query(mut plan,policy,op,"allow/3",mut types)?
             let denied: Vec<str> = []
             let deny = query(mut plan,policy,op,"deny/3",mut denied)?
-            sql = "$allow EXCEPT $deny"
+            sql = if plan.sqlite { sqlite_difference(allow,deny) } else { "$allow EXCEPT $deny" }
         } else {
             sql = query(mut plan,policy,op,k,mut types)?
         }
@@ -524,7 +590,8 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
             for r in policy.rules {
                 if r.head.name.starts_with("allow#") && r.head.args.len() == 3 && r.head.args[2].name == "_" {
                     let slot = parameter(mut plan,"domain","${plan.output_cast}[]")
-                    allow = "SELECT candidates.v0 FROM unnest($slot) AS candidates(v0) WHERE EXISTS (SELECT 1 FROM ($allow) AS permitted WHERE permitted.v0 IS NULL OR permitted.v0 = candidates.v0)"
+                    let candidates = if plan.sqlite { "(SELECT value AS v0 FROM json_each($slot)) AS candidates" } else { "unnest($slot) AS candidates(v0)" }
+                    allow = "SELECT candidates.v0 FROM $candidates WHERE EXISTS (SELECT 1 FROM ($allow) AS permitted WHERE permitted.v0 IS NULL OR permitted.v0 = candidates.v0)"
                     break
                 }
             }
@@ -532,7 +599,7 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
         let deny = decision(mut plan,policy,op,"deny/3",resource)?
         sql = allow.clone()
         if !allow.is_empty() && !deny.is_empty() {
-            sql = "$allow EXCEPT $deny"
+            sql = if plan.sqlite { sqlite_difference(allow,deny) } else { "$allow EXCEPT $deny" }
             if op.kind != "authorize" && op.kind != "sql.exists" {
                 for r in policy.rules {
                     if r.head.name.starts_with("deny#") && r.head.args.len() == 3 && r.head.args[2].name == "_" {
@@ -554,6 +621,8 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
             result = "predicate"
             if op.correlated {
                 sql = "EXISTS ($sql)"
+            } else if plan.sqlite {
+                sql = sqlite_membership(sql,context,!op.pairs.is_empty())
             } else {
                 let outer = context.outerColumn.clone()
                 if plan.output_cast == "uuid" && context.outerPhysicalType == "text" {
@@ -568,9 +637,13 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
                 }
                 sql = "COALESCE($outer IN ($sql), FALSE)"
             }
-        } else if op.kind == "sql.enumerate" {
+        } else if op.kind == "sql.enumerate" || (plan.sqlite && op.kind == "filter" && !op.candidates.is_empty()) {
             let slot = parameter(mut plan,"domain","${plan.output_cast}[]")
-            sql = "SELECT d.v0 FROM ($sql) AS d WHERE d.v0 = ANY($slot)"
+            sql = if plan.sqlite {
+                sqlite_domain(sql,slot)
+            } else {
+                "SELECT d.v0 FROM ($sql) AS d WHERE d.v0 = ANY($slot)"
+            }
         }
         if allow.is_empty() {
             return Template { sql: "",origins: [],casts: [],types: types,result: result }
@@ -579,11 +652,15 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
     if op.kind == "query" && !plan.ctes.is_empty() {
         sql = "WITH RECURSIVE ${std.text.join(plan.ctes,", ")} $sql"
     }
+    if plan.sqlite {
+        sqlite_limits(sql,context.startParameter,plan.origins.len())?
+    }
     Template { sql: sql,origins: plan.origins,casts: plan.casts,types: types,result: result }
 }
 
 priv fn shape(op: Operation, resource: str, context: SqlContext) -> str {
     let parts: Vec<str> = [op.kind.clone(),op.predicate.clone(),op.relation.clone(),ground(op.actor).typ,op.action.clone(),resource.clone(),std.json.encode(context),"${op.pairs.len()}","${op.correlated}"]
+    parts.push("${op.candidates.is_empty()}")
     for term in op.terms {
         let t = ground(term)
         parts.push(t.typ.clone())
@@ -631,14 +708,14 @@ priv fn binding(req: Request, policy: Policy, origin: str) -> Term fails { Probl
     t
 }
 
-priv fn array_binding(req: Request, origin: str, resource: str, cast: str) -> str {
+priv fn array_binding(req: Request, origin: str, resource: str, cast: str, sqlite: bool) -> str {
     let values: Vec<str> = []
     if origin == "domain" {
         let domain = if req.operation.kind == "filter" { req.operation.candidates.clone() } else { req.operation.candidateDomain.clone() }
         for g in domain {
             let t = ground(g)
             if t.typ == resource && (cast != "uuid[]" || valid_uuid(t.value)) {
-                values.push(std.json.encode(t.value))
+                values.push(if sqlite { sqlite_json_value(t) } else { std.json.encode(t.value) })
             }
         }
     } else {
@@ -647,7 +724,7 @@ priv fn array_binding(req: Request, origin: str, resource: str, cast: str) -> st
         for fact in req.contextFacts {
             if "@${fact.predicate}/${fact.terms.len()}" == parts[0] {
                 let t = ground(fact.terms[index])
-                values.push(if t.typ == "boolean" { t.value.clone() } else { std.json.encode(t.value) })
+                values.push(if sqlite { sqlite_json_value(t) } else if t.typ == "boolean" { t.value.clone() } else { std.json.encode(t.value) })
             }
         }
     }
@@ -674,6 +751,9 @@ priv fn paired(mut session: Session, req: Request) -> str fails { Problem } {
         }
     }
     let sql = std.text.join(expressions,", ")
+    if session.policy.database == "sqlite" {
+        sqlite_limits(sql,req.sqlContext.startParameter,params.len())?
+    }
     "{\"id\":${std.json.encode(req.id)},\"ok\":true,\"resultKind\":\"predicate\",\"sql\":${std.json.encode(sql)},\"params\":${std.json.encode(params)}}"
 }
 
@@ -702,6 +782,9 @@ priv fn compile(mut session: Session, req: Request) -> str fails { Problem } {
         if g.name.is_empty() {
             fail .Invalid { message: "cannot bind constant" }
         }
+    }
+    if !op.pairs.is_empty() && op.actor.kind.is_empty() && op.pairs[0].len() == 2 {
+        op.actor = op.pairs[0][0].clone()
     }
     let resource = op.resourceType.clone()
     if op.kind == "authorize" {
@@ -759,7 +842,12 @@ priv fn compile(mut session: Session, req: Request) -> str fails { Problem } {
         }
         let value = ""
         if cast.ends_with("[]") {
-            value = array_binding(req,origin,resource,cast)
+            let sqlite = session.policy.database == "sqlite"
+            value = array_binding(req,origin,resource,cast,sqlite)
+            if sqlite {
+                kind = "json"
+                value = std.json.encode(value)
+            }
         } else {
             let t = binding(req,session.policy,origin)?
             if cast == "uuid" && !valid_uuid(t.value) {

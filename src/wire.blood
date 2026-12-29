@@ -64,7 +64,13 @@ priv struct Column {
 }
 
 @derive(std.Json)
+priv struct Index {
+    columns: Vec<str> = []
+}
+
+@derive(std.Json)
 priv struct Table {
+    indexes: Vec<Index> = []
     tableName: str = ""
     columns: Vec<Column> = []
 }
@@ -114,7 +120,7 @@ priv struct Template {
 priv fn load(req: Request) -> Session fails { Problem } {
     let policy = parse(req.policyVd,req.profile)?
     if req.dialect == "sqlite" || policy.database == "sqlite" {
-        fail .Invalid { message: "PostgreSQL required" }
+        policy.database = "sqlite"
     }
     for m in mut policy.mappings {
         let contextual = req.contextPredicates.contains(m.head.name)
@@ -128,6 +134,14 @@ priv fn load(req: Request) -> Session fails { Problem } {
         }
     }
     specialize(mut policy)?
+    if policy.database == "sqlite" {
+        for m in mut policy.mappings {
+            sqlite_schema(mut m,req.tables)?
+            if !m.indexed.is_empty() {
+                m.join_key = sqlite_join_key(policy.rules,key(m.head))
+            }
+        }
+    }
     infer_storage(mut policy)
     Session { policy: policy }
 }

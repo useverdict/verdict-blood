@@ -1,0 +1,198 @@
+namespace verdict_blood
+
+priv fn sqlite_literal(t: Term) -> str {
+    if t.typ == "boolean" {
+        return if t.value == "true" { "1" } else { "0" }
+    }
+    if t.typ == "int" {
+        return t.value.clone()
+    }
+    "'${t.value.replace("'","''")}'"
+}
+
+priv fn sqlite_collation(physical: str) -> str {
+    if one_of(["text","varchar","uuid","timestamptz"],physical) {
+        return " COLLATE BINARY"
+    }
+    ""
+}
+
+// Match array offsets to preserve context tuples.
+priv fn sqlite_context(params: Vec<str>, types: Vec<str>) -> str {
+    let projections: Vec<str> = []
+    let sources: Vec<str> = []
+    for i in 0..params.len() {
+        let collate = sqlite_collation(native(types[i]))
+        projections.push("j$i.value$collate AS c$i")
+        let join = if i == 0 { "" } else { " ON j$i.key = j0.key" }
+        sources.push("json_each(${params[i]}) AS j$i$join")
+    }
+    "SELECT ${std.text.join(projections,", ")} FROM ${std.text.join(sources," JOIN ")}"
+}
+
+priv fn sqlite_json_value(t: Term) -> str {
+    if t.typ == "int" || t.typ == "boolean" {
+        return t.value.clone()
+    }
+    std.json.encode(t.value)
+}
+
+priv fn sqlite_limits(sql: str, start: u64, count: u64) fails { Problem } {
+    if start == 0 || start > 32766 || count > 32767-start || sql.len() > 1000000000 {
+        fail .Invalid { message: "SQLite statement limit exceeded" }
+    }
+}
+
+// SQLite can discard IS NOT NULL on a declared non-null key. Use the
+// inclusive lower bound of its storage domain for an unbound index range.
+priv fn sqlite_non_null(col: str, physical: str) -> str {
+    if sqlite_collation(physical).is_empty() {
+        return "$col >= -9223372036854775808"
+    }
+    "$col COLLATE BINARY >= ''"
+}
+
+// When a seed has no lookup value, prefer the index used by a later join
+// on the same relation, including the edge lookup in a recursive step.
+priv fn sqlite_join_key(rules: Vec<Rule>, relation: str) -> u64 {
+    let preferred: u64 = 0
+    let found = false
+    for r in rules {
+        let recursive = false
+        for b in r.body {
+            if b.op.is_empty() && key(b) == key(r.head) {
+                recursive = true
+            }
+        }
+        for a in r.body {
+            if a.op != "" || key(a) != relation {
+                continue
+            }
+            for i in 0..a.args.len() {
+                let t = a.args[i]
+                if !variable(t) {
+                    continue
+                }
+                let uses: u64 = 0
+                for b in r.body {
+                    for arg in b.args {
+                        if arg.name == t.name {
+                            uses += 1
+                        }
+                    }
+                }
+                if uses > 1 {
+                    if recursive {
+                        return i
+                    }
+                    if !found {
+                        preferred = i
+                        found = true
+                    }
+                }
+            }
+        }
+    }
+    preferred
+}
+
+priv fn sqlite_range_key(m: Mapping, inputs: Vec<Field>) -> str {
+    let fallback = ""
+    let preferred = ""
+    let joined = ""
+    for i in 0..m.columns.len() {
+        let col = m.columns[i]
+        if !m.indexed.contains(col) {
+            continue
+        }
+        if !inputs[i].sql.is_empty() || m.head.args[i].literal {
+            return ""
+        }
+        if fallback.is_empty() {
+            fallback = col.clone()
+        }
+        if inputs[i].local && joined.is_empty() {
+            joined = col.clone()
+        }
+        if !inputs[i].wildcard && (preferred.is_empty() || i == m.join_key) {
+            preferred = col.clone()
+        }
+    }
+    if !joined.is_empty() {
+        return joined
+    }
+    if !preferred.is_empty() {
+        return preferred
+    }
+    fallback
+}
+
+priv fn sqlite_compound_limit(count: u64) fails { Problem } {
+    if count > 500 {
+        fail .Invalid { message: "SQLite compound SELECT limit exceeded" }
+    }
+}
+
+priv fn sqlite_walk(name: str, seeds: Vec<str>, steps: Vec<str>) -> str {
+    "$name AS (${std.text.join(seeds," UNION ")} UNION ${std.text.join(steps," UNION ")})"
+}
+
+// Keep the two independently bounded compounds separate across EXCEPT.
+priv fn sqlite_difference(allow: str, deny: str) -> str {
+    "SELECT * FROM ($allow) AS granted EXCEPT SELECT * FROM ($deny) AS denied"
+}
+
+priv fn sqlite_schema(mut m: Mapping, tables: Vec<Table>) fails { Problem } {
+    for table in tables {
+        if table.tableName != m.table {
+            continue
+        }
+        for index in table.indexes {
+            if !index.columns.is_empty() {
+                m.indexed.push(index.columns[0].clone())
+            }
+        }
+        for col in table.columns {
+            let typ = match col.sqlType {
+                "integer" => "int"
+                "bigint" => "int"
+                "boolean" => "boolean"
+                "text" => "string"
+                "varchar" => "string"
+                _ => ""
+            }
+            if !typ.is_empty() {
+                m.filter_types.insert(col.name.clone(),typ)
+            }
+        }
+    }
+    for i in 0..m.columns.len() {
+        let typ = m.filter_types.get(m.columns[i]) ?? ""
+        let logical = m.head.args[i].typ
+        if !typ.is_empty() && typ != logical && !(typ == "string" && entity(logical)) {
+            fail .Invalid { message: "incompatible SQLite column ${m.columns[i]}" }
+        }
+    }
+}
+
+// Compare logical types before SQLite can apply the column's affinity.
+priv fn sqlite_filter(m: Mapping, name: str, col: str, op: str, value: Field) -> str {
+    let typ = m.filter_types.get(name) ?? value.typ.clone()
+    if typ != value.typ {
+        return if op == "!=" { "$col IS NOT NULL" } else { "FALSE" }
+    }
+    "$col${sqlite_collation(value.physical)} $op ${value.sql}"
+}
+
+priv fn sqlite_membership(sql: str, context: SqlContext, paired: bool) -> str {
+    let check = "permitted.v0 = ${context.outerColumn}"
+    if paired {
+        check.push(" AND permitted.actor_id = ${context.outerActorColumn}")
+    }
+    // Keep the semi-join input independent of the host row.
+    "EXISTS (SELECT 1 FROM ($sql LIMIT -1) AS permitted WHERE $check)"
+}
+
+priv fn sqlite_domain(sql: str, slot: str) -> str {
+    "SELECT d.v0 FROM ($sql) AS d WHERE EXISTS (SELECT 1 FROM json_each($slot) AS domain WHERE domain.value = d.v0)"
+}

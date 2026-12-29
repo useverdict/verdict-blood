@@ -13,7 +13,10 @@ priv fn quote(s: str) -> str {
     "\"${s.replace("\"","\"\"")}\""
 }
 
-priv fn literal(t: Term) -> str {
+priv fn literal(t: Term, sqlite: bool) -> str {
+    if sqlite {
+        return sqlite_literal(t)
+    }
     if t.typ == "boolean" {
         return t.value.clone()
     }
@@ -24,7 +27,10 @@ priv fn literal(t: Term) -> str {
     "E'$escaped'"
 }
 
-priv fn collation(physical: str) -> str {
+priv fn collation(physical: str, sqlite: bool) -> str {
+    if sqlite {
+        return sqlite_collation(physical)
+    }
     if physical == "text" || physical == "varchar" {
         return " COLLATE \"C\""
     }
@@ -35,6 +41,8 @@ priv struct Field {
     sql: str = ""
     typ: str = ""
     physical: str = ""
+    local: bool = false
+    wildcard: bool = false
     epoch: str = ""
     scale: str = ""
 }
@@ -47,6 +55,7 @@ priv struct Source {
 }
 
 priv struct Plan {
+    sqlite: bool = false
     proof: bool = false
     context: SqlContext
     graph: Map<str,Vec<str>> = Map.new()
@@ -60,15 +69,23 @@ priv struct Plan {
     casts: Vec<str> = []
 }
 
+priv fn placeholder(plan: Plan, index: u64, physical: str) -> str {
+    let n = index+plan.context.startParameter
+    if plan.sqlite {
+        return "?$n"
+    }
+    "$$$n::$physical"
+}
+
 priv fn parameter(mut plan: Plan, origin: str, physical: str) -> str {
     for i in 0..plan.origins.len() {
         if plan.origins[i] == origin && plan.casts[i] == physical {
-            return "$$${i+plan.context.startParameter}::$physical"
+            return placeholder(plan,i,physical)
         }
     }
     plan.origins.push(origin.clone())
     plan.casts.push(physical.clone())
-    "$$${plan.origins.len()+plan.context.startParameter-1}::$physical"
+    placeholder(plan,plan.origins.len()-1,physical)
 }
 
 priv fn scalar(mut plan: Plan, policy: Policy, t: Term, vars: Map<str,Field>, physical: str) -> Field {
@@ -77,8 +94,8 @@ priv fn scalar(mut plan: Plan, policy: Policy, t: Term, vars: Map<str,Field>, ph
     }
     let value = if t.name.starts_with("$") { policy.globals.get(t.name) ?? Term {} } else { t.clone() }
     let cast = if physical.is_empty() || physical == "integer" { native(value.typ) } else { physical.clone() }
-    let sql = if value.name.is_empty() { literal(value) } else { parameter(mut plan,value.name,cast) }
-    if cast == "uuid" && value.name.is_empty() {
+    let sql = if value.name.is_empty() { literal(value,plan.sqlite) } else { parameter(mut plan,value.name,cast) }
+    if !plan.sqlite && cast == "uuid" && value.name.is_empty() {
         if !valid_uuid(value.value) {
             sql = "NULL::uuid"
         } else {
@@ -88,9 +105,12 @@ priv fn scalar(mut plan: Plan, policy: Policy, t: Term, vars: Map<str,Field>, ph
     Field { sql: sql,typ: value.typ.clone(),physical: cast }
 }
 
-priv fn predicate(left: Field, op: str, right: Field) -> str {
+priv fn predicate(left: Field, op: str, right: Field, sqlite: bool) -> str {
     if left.typ != right.typ {
         return if op == "!=" { "TRUE" } else { "FALSE" }
+    }
+    if sqlite {
+        return "${left.sql}${sqlite_collation(left.physical)} $op ${right.sql}"
     }
     if !left.epoch.is_empty() && right.physical == "bigint" {
         return epoch_compare(left,op,right)
@@ -111,7 +131,7 @@ priv fn predicate(left: Field, op: str, right: Field) -> str {
     if left.physical == "text" && right.physical == "uuid" {
         return "${left.sql} COLLATE \"C\" $op ${right.sql}::text"
     }
-    let collate = collation(left.physical)
+    let collate = collation(left.physical,false)
     "${left.sql}$collate $op ${right.sql}"
 }
 
@@ -126,7 +146,10 @@ priv fn safe_uuid(sql: str) -> str {
     "CASE WHEN $sql ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN $sql::uuid END"
 }
 
-priv fn project(v: Field, cast: str) -> str {
+priv fn project(v: Field, cast: str, sqlite: bool) -> str {
+    if sqlite {
+        return "${v.sql}${sqlite_collation(cast)}"
+    }
     if cast == "uuid" && v.physical == "text" {
         return safe_uuid(v.sql)
     }
@@ -134,7 +157,7 @@ priv fn project(v: Field, cast: str) -> str {
         return "${v.sql}::text COLLATE \"C\""
     }
     let suffix = if cast == v.physical { "" } else { "::$cast" }
-    "${v.sql}$suffix${collation(cast)}"
+    "${v.sql}$suffix${collation(cast,false)}"
 }
 
 priv fn mapping_sql(mut plan: Plan, policy: Policy, m: Mapping, source: Source, inputs: Vec<Field>) -> str {
@@ -144,25 +167,30 @@ priv fn mapping_sql(mut plan: Plan, policy: Policy, m: Mapping, source: Source, 
     for part in m.table.split(".") {
         names.push(quote(part))
     }
+    let range_key = if plan.sqlite { sqlite_range_key(m,inputs) } else { "" }
     for i in 0..m.columns.len() {
         let col = quote(m.columns[i])
         let t = m.head.args[i]
         let physical = m.physical[i]
         let v = Field { sql: col.clone(),typ: t.typ.clone(),physical: physical.clone() }
-        if physical.starts_with("timestamptz:") {
+        if !plan.sqlite && physical.starts_with("timestamptz:") {
             let scale = if physical.ends_with(":ms") { "1000" } else { "1" }
             v.epoch = col.clone()
             v.scale = scale.clone()
             v.sql = "(extract(epoch FROM $col) * $scale)::bigint"
             v.physical = "bigint"
         }
-        projections.push("${project(v,source.physical[i])} AS c$i")
+        projections.push("${project(v,source.physical[i],plan.sqlite)} AS c$i")
         if !inputs[i].sql.is_empty() {
-            checks.push(predicate(v,"=",inputs[i]))
+            checks.push(predicate(v,"=",inputs[i],plan.sqlite))
         }
-        checks.push("$col IS NOT NULL")
+        if range_key == m.columns[i] {
+            checks.push(sqlite_non_null(col,physical))
+        } else {
+            checks.push("$col IS NOT NULL")
+        }
         if t.literal {
-            checks.push("$col${collation(m.physical[i])} = ${literal(t)}")
+            checks.push("$col${collation(m.physical[i],plan.sqlite)} = ${literal(t,plan.sqlite)}")
         }
     }
     let alternatives: Vec<str> = []
@@ -176,7 +204,11 @@ priv fn mapping_sql(mut plan: Plan, policy: Policy, m: Mapping, source: Source, 
             } else {
                 let op = if a.op == "==" { "=" } else { a.op.clone() }
                 let v = scalar(mut plan,policy,t,Map.new(),"")
-                conditions.push("$col $op ${v.sql}")
+                if plan.sqlite {
+                    conditions.push(sqlite_filter(m,a.name,col,op,v))
+                } else {
+                    conditions.push("$col $op ${v.sql}")
+                }
             }
         }
         alternatives.push(std.text.join(conditions," AND "))
@@ -192,7 +224,7 @@ priv fn mapping_sql(mut plan: Plan, policy: Policy, m: Mapping, source: Source, 
             keyed = true
         }
     }
-    if !keyed && m.columns.len() > 1 {
+    if !plan.sqlite && !keyed && m.columns.len() > 1 {
         return "$sql ORDER BY ${quote(m.columns[0])}"
     }
     sql
@@ -213,7 +245,11 @@ priv fn base(mut plan: Plan, policy: Policy, source: Source, inputs: Vec<Field>)
                 params.push(parameter(mut plan,"@$name/${m.head.args.len()}:$i","${cast}[]"))
                 cols.push("c$i")
             }
-            branches.push("SELECT ${std.text.join(cols,", ")} FROM unnest(${std.text.join(params,", ")}) AS ctx(${std.text.join(cols,", ")})")
+            if plan.sqlite {
+                branches.push(sqlite_context(params,source.types))
+            } else {
+                branches.push("SELECT ${std.text.join(cols,", ")} FROM unnest(${std.text.join(params,", ")}) AS ctx(${std.text.join(cols,", ")})")
+            }
         }
         if !m.table.is_empty() {
             branches.push(mapping_sql(mut plan,policy,m,source,inputs))
@@ -246,7 +282,7 @@ priv fn source_for(policy: Policy, k: str) -> Source {
 }
 
 priv fn field(source: Source, alias: str, i: u64) -> Field {
-    Field { sql: "$alias.c$i",typ: source.types[i].clone(),physical: source.physical[i].clone() }
+    Field { local: true,sql: "$alias.c$i",typ: source.types[i].clone(),physical: source.physical[i].clone() }
 }
 
 priv fn where_sql(checks: Vec<str>) -> str {

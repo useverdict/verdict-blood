@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
@@ -36,15 +35,7 @@ const worker=[process.execPath,resolve(root,'harness/worker.mjs'),values.suite==
 const cmd=[resolve(values['conformance-cli']),values.suite,'--worker',`blood=${worker}`,'--json'];
 if(values.suite!=='negative') cmd.push('--dialect',values.dialect,'--require-telemetry');
 if(values.suite!=='scenarios') cmd.push('--seeds',values.seeds);
-// SQLite still defers proof compilation.
-const manifestDir=values.suite==='scenarios' && values.dialect==='sqlite'?mkdtempSync(resolve(tmpdir(),'blood-score-')):null;
-if(manifestDir) {
-  const manifest=resolve(manifestDir,'manifest.json');
-  writeFileSync(manifest,JSON.stringify({targets:[{target:'blood',dialect:values.dialect,skipped:1}]}));
-  cmd.push('--manifest',manifest);
-}
 const run=spawnSync(process.execPath,cmd,{cwd:root,encoding:'utf8',maxBuffer:32*1024*1024});
-if(manifestDir) rmSync(manifestDir,{recursive:true});
 if(run.error) throw run.error;
 let report;
 try {report=JSON.parse(run.stdout);} catch {process.stderr.write(run.stderr||run.stdout||'No conformance report\n');process.exit(run.status||1);}

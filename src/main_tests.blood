@@ -84,6 +84,60 @@ test "authorization query uses deny dominance" {
     assert result.contains(" EXCEPT ")
 }
 
+test "SQLite mapped queries use numbered binds and binary collation per session" {
+    let source = "@table(\"docs\", id: \"text\") declare doc(Document);"
+    let op = Operation { kind: "query",predicate: "doc",args: [Argument { bound: Ground { kind: "identity",entityType: "Document",id: "a" } }] }
+    for request in [Request { dialect: "sqlite",policyVd: source.clone() },Request { policyVd: "@database(\"sqlite\") $source" }] {
+        let session = load(request)?
+        let result = compile(mut session,Request { operation: op.clone() })?
+        assert result.contains("?1")
+        assert result.contains("COLLATE BINARY")
+        assert !result.contains("::")
+    }
+    let pg = load(Request { dialect: "postgres",policyVd: source })?
+    let result = compile(mut pg,Request { operation: op })?
+    assert result.contains("$$1::text")
+}
+
+test "SQLite context tuples preserve logical types and exact integers" {
+    let session = load(Request { dialect: "sqlite",policyVd: "@context declare p(int,boolean,string);" })?
+    let op = Operation { kind: "query",predicate: "p",args: [Argument { free: "n" },Argument { free: "b" },Argument { free: "s" }] }
+    let fact = ContextFact { predicate: "p",terms: [
+        Ground { kind: "int",value: std.json.Value.parse("\"9223372036854775807\"")? },
+        Ground { kind: "bool",value: std.json.Value.parse("true")? },
+        Ground { kind: "string",value: std.json.Value.parse("\"1\"")? }
+    ] }
+    let req = Request { operation: op,contextFacts: [fact],sqlContext: SqlContext { startParameter: 32764 } }
+    let result = compile(mut session,req)?
+    assert result.contains("json_each(?32766)")
+    assert result.contains("j1.key = j0.key")
+    assert result.contains("\"kind\":\"json\",\"value\":\"[9223372036854775807]\"")
+    assert result.contains("\"value\":\"[true]\"")
+    assert result.contains("[\\\"1\\\"]")
+    req.sqlContext.startParameter = 32765
+    let overflow = try compile(mut session,req)
+    assert overflow.is_err()
+}
+
+test "SQLite recursive steps reference the working table directly" {
+    let session = load(Request { dialect: "sqlite",policyVd: "declare edge(int,int); path(x,y) if edge(x,y); path(x,z) if path(x,y) and edge(y,z);" })?
+    let op = Operation { kind: "query",predicate: "path",args: [Argument { free: "x" },Argument { free: "y" }] }
+    let result = compile(mut session,Request { operation: op })?
+    assert result.contains("WITH RECURSIVE")
+    assert result.contains(" UNION ")
+    assert !result.contains("LATERAL")
+    assert !result.contains("OFFSET 0")
+    assert !result.contains("::")
+}
+
+test "SQLite rejects cross-type comparisons before column affinity" {
+    let table = Table { tableName: "docs",columns: [Column { name: "id",sqlType: "text" },Column { name: "flag",sqlType: "boolean" }] }
+    let session = load(Request { dialect: "sqlite",tables: [table],policyVd: "@table(\"docs\", id: \"text\") @where(flag == 1) declare doc(Document);" })?
+    let op = Operation { kind: "query",predicate: "doc",args: [Argument { free: "d" }] }
+    let result = compile(mut session,Request { operation: op })?
+    assert result.contains("AND (FALSE)")
+}
+
 test "prove returns a grounded path and rejects cycles" {
     let session = load(Request { policyVd: "edge(1,2); edge(2,1); path(x,y) if edge(x,y); path(x,z) if path(x,y) and edge(y,z);" })?
     let op = Operation { kind: "prove",relation: "path",terms: [Ground { kind: "int",value: .Str("1") },Ground { kind: "int",value: .Str("2") }] }
@@ -110,4 +164,15 @@ test "prove authorization excludes denied goals" {
     let result = compile(mut session,Request { operation: op })?
     assert result.contains("NOT EXISTS")
     assert result.contains("'authorize'")
+}
+
+test "SQLite prove selects the shortest cycle-free witness" {
+    let session = load(Request { dialect: "sqlite",policyVd: "edge(1,2); edge(2,1); path(x,y) if edge(x,y); path(x,z) if path(x,y) and edge(y,z);" })?
+    let op = Operation { kind: "prove",relation: "path",terms: [Ground { kind: "int",value: .Str("1") },Ground { kind: "int",value: .Str("2") }] }
+    let result = compile(mut session,Request { operation: op })?
+    assert result.contains("NOT EXISTS (SELECT 1 FROM json_each(")
+    assert result.contains("ORDER BY json_array_length(steps), steps LIMIT 1")
+    assert result.contains("json_object(")
+    assert !result.contains("::")
+    assert !result.contains("LATERAL")
 }

@@ -1,12 +1,14 @@
 namespace verdict_blood
 
 // Keep native columns for joins. Only the witness carries logical type tags.
-priv fn proof_fact(k: str, fields: Vec<Field>) -> str {
+priv fn proof_fact(k: str, fields: Vec<Field>, sqlite: bool) -> str {
     let name = k.split("#")[0].split("/")[0]
     let terms: Vec<str> = []
     for v in fields {
         let sql = v.sql
-        if entity(v.typ) {
+        if sqlite {
+            terms.push(sqlite_proof_term(v))
+        } else if entity(v.typ) {
             terms.push("jsonb_build_object('kind','identity','entityType','${v.typ}','id',$sql)")
         } else if v.typ == "boolean" {
             terms.push("jsonb_build_object('kind','bool','value',$sql)")
@@ -16,10 +18,39 @@ priv fn proof_fact(k: str, fields: Vec<Field>) -> str {
             terms.push("jsonb_build_object('kind','${v.typ}','value',format('%s',$sql))")
         }
     }
+    if sqlite {
+        return "json_object('predicate','$name','terms',json_array(${std.text.join(terms,", ")}))"
+    }
     "jsonb_build_object('predicate','$name','terms',jsonb_build_array(${std.text.join(terms,", ")}))"
 }
 
 // Shared premises appear once, at their first derivation.
+priv fn sqlite_proof_term(v: Field) -> str {
+    let sql = v.sql
+    if entity(v.typ) {
+        return "json_object('kind','identity','entityType','${v.typ}','id',$sql)"
+    }
+    if v.typ == "boolean" {
+        return "json_object('kind','bool','value',json(CASE WHEN $sql THEN 'true' ELSE 'false' END))"
+    }
+    let value = if v.typ == "int" { "printf('%lld',$sql)" } else { sql.clone() }
+    "json_object('kind','${v.typ}','value',$value)"
+}
+
+// Preserve premise order across independent branches and keep each fact once.
+priv fn sqlite_proof_path(paths: Vec<str>) -> str fails { Problem } {
+    if paths.len() < 2 {
+        return std.text.join(paths,"")
+    }
+    sqlite_compound_limit(paths.len())?
+    let branches: Vec<str> = []
+    for i in 0..paths.len() {
+        branches.push("SELECT value AS step, printf('%010d:%010d',$i,key) AS position FROM json_each(${paths[i]})")
+    }
+    let history = std.text.join(branches," UNION ALL ")
+    "(SELECT json_group_array(json(step)) FROM (SELECT step FROM ($history) AS history GROUP BY step ORDER BY min(position)) AS ordered)"
+}
+
 priv fn proof_path(paths: Vec<str>) -> str {
     let path = std.text.join(paths," || ")
     if paths.len() < 2 {
@@ -28,19 +59,25 @@ priv fn proof_path(paths: Vec<str>) -> str {
     "ARRAY(SELECT step FROM unnest($path) WITH ORDINALITY AS history(step, position) GROUP BY step ORDER BY min(position))"
 }
 
-priv fn proof_append(path: str, fact: str) -> str {
+priv fn proof_append(path: str, fact: str, sqlite: bool) -> str {
+    if sqlite {
+        if path.is_empty() {
+            return "json_array($fact)"
+        }
+        return "json_insert($path,'$[#]',$fact)"
+    }
     let prior = if path.is_empty() { "NULL::jsonb[]" } else { path.clone() }
     "array_append($prior,$fact)"
 }
 
-priv fn proof_base(source: Source, sql: str, tag: str) -> str {
+priv fn proof_base(source: Source, sql: str, tag: str, sqlite: bool) -> str {
     let fields: Vec<Field> = []
     for i in 0..source.types.len() {
         fields.push(field(source,"b",i))
     }
     let branch = if tag.is_empty() { "" } else { "$tag AS branch, " }
-    let fact = proof_fact(source.key,fields)
-    "SELECT ${branch}b.*, ${proof_append("",fact)} AS steps FROM ($sql) AS b"
+    let fact = proof_fact(source.key,fields,sqlite)
+    "SELECT ${branch}b.*, ${proof_append("",fact,sqlite)} AS steps FROM ($sql) AS b"
 }
 
 // Share one bind per goal position across compatible alternatives.
@@ -84,15 +121,21 @@ priv fn proof_goal(mut plan: Plan, policy: Policy, op: Operation, keys: Vec<str>
         let sql = root(mut plan,policy,k,inputs,values)?
         let path = "goal.steps"
         if authorize {
-            path = proof_append(path,proof_fact("authorize",inputs))
+            path = proof_append(path,proof_fact("authorize",inputs,plan.sqlite),plan.sqlite)
         }
         branches.push("SELECT $path AS steps FROM ($sql) AS goal")
+    }
+    if plan.sqlite {
+        sqlite_compound_limit(branches.len())?
     }
     std.text.join(branches," UNION ALL ")
 }
 
 priv fn proof_template(policy: Policy, op: Operation, context: SqlContext) -> Template fails { Problem } {
-    let plan = Plan { context: context.clone(),proof: true }
+    let plan = Plan { context: context.clone(),proof: true,sqlite: policy.database == "sqlite" }
+    if plan.sqlite {
+        sqlite_limits("",context.startParameter,0)?
+    }
     let name = if op.predicate.is_empty() { op.relation.clone() } else { op.predicate.clone() }
     let authorization = name == "authorize" && policy.profile == "authorization" && op.terms.len() == 3
     let casts = Vec.filled(op.terms.len(),"")
@@ -108,6 +151,12 @@ priv fn proof_template(policy: Policy, op: Operation, context: SqlContext) -> Te
         guard = " WHERE NOT EXISTS ($denied)"
     }
     let prefix = if plan.ctes.is_empty() { "" } else { "WITH RECURSIVE ${std.text.join(plan.ctes,", ")} " }
+    if plan.sqlite {
+        let best = "SELECT steps FROM ($goal) AS paths$guard ORDER BY json_array_length(steps), steps LIMIT 1"
+        let sql = "${prefix}SELECT steps IS NOT NULL AS value, COALESCE(steps,'[]') AS steps FROM (SELECT ($best) AS steps) AS proof"
+        sqlite_limits(sql,context.startParameter,plan.origins.len())?
+        return Template { sql: sql,origins: plan.origins,casts: plan.casts,types: [],result: "proof" }
+    }
     let best = "SELECT steps FROM ($goal) AS paths$guard ORDER BY cardinality(steps), steps LIMIT 1"
     let sql = "${prefix}SELECT steps IS NOT NULL AS value, COALESCE(array_to_json(steps),'[]'::json) AS steps FROM (SELECT ($best) AS steps) AS proof"
     Template { sql: sql,origins: plan.origins,casts: plan.casts,types: [],result: "proof" }
