@@ -6,6 +6,7 @@ priv struct Ground {
     entityType: str = ""
     id: str = ""
     iso: str = ""
+    epochMicros: str = ""
     value: std.json.Value = .Null
 }
 
@@ -17,6 +18,20 @@ priv struct Argument {
 }
 
 @derive(std.Json)
+priv struct Fragment {
+    action: str = ""
+}
+
+@derive(std.Json)
+priv struct SqlContext {
+    startParameter: u64 = 1
+    outerColumn: str = "c.id"
+    outerActorColumn: str = "c.actor_id"
+    outerPhysicalType: str = "text"
+    outerActorPhysicalType: str = "text"
+}
+
+@derive(std.Json)
 priv struct Operation {
     kind: str = ""
     actor: Ground = Ground {}
@@ -25,6 +40,11 @@ priv struct Operation {
     resourceType: str = ""
     predicate: str = ""
     relation: str = ""
+    candidates: Vec<Ground> = []
+    pairs: Vec<Vec<Ground>> = []
+    fragments: Vec<Fragment> = []
+    correlated: bool = false
+    mode: str = ""
     candidateDomain: Vec<Ground> = []
     args: Vec<Argument> = []
 }
@@ -57,6 +77,7 @@ priv struct Request {
     profile: str = ""
     dialect: str = ""
     tables: Vec<Table> = []
+    sqlContext: SqlContext = SqlContext {}
     operation: Operation = Operation {}
     runtimeBindings: Map<str,Ground> = Map.new()
     contextPredicates: Vec<str> = []
@@ -105,6 +126,7 @@ priv fn load(req: Request) -> Session fails { Problem } {
             m.context = contextual
         }
     }
+    specialize(mut policy)?
     infer_storage(mut policy)
     Session { policy: policy }
 }

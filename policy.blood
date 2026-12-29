@@ -16,6 +16,7 @@ priv struct Atom {
     args: Vec<Term>
     neg: bool = false
     op: str = ""
+    choices: Vec<Term> = []
 }
 
 priv struct Rule {
@@ -41,7 +42,7 @@ priv struct Policy {
     graph: Map<str, Vec<str>> = Map.new()
     types: Map<str, Vec<str>> = Map.new()
     storage: Map<str, Vec<str>> = Map.new()
-    mixed: Set<str> = Set.new()
+    variants: Map<str,Vec<str>> = Map.new()
 }
 
 priv fn key(a: Atom) -> str {
@@ -460,7 +461,7 @@ priv fn parse(source: str, profile: str) -> Policy fails { Problem } {
             }
             if accept(mut p,"if") {
                 let clauses = condition(mut p,false,0)?
-                for clause in clauses {
+                for clause in combine_choices(clauses) {
                     policy.rules.push(Rule { head: head.clone(),body: clause.clone() })
                 }
             } else {
@@ -483,4 +484,37 @@ priv fn parse(source: str, profile: str) -> Policy fails { Problem } {
     }
     validate(mut policy)?
     policy
+}
+
+// Factor literal disjunctions before expanding joins or recursive walks.
+priv fn combine_choices(clauses: Vec<Vec<Atom>>) -> Vec<Vec<Atom>> {
+    let result: Vec<Vec<Atom>> = []
+    let positions: Map<str,u64> = Map.new()
+    for clause in clauses {
+        let last = clause[clause.len()-1]
+        if last.op != "=" || !variable(last.args[0]) || !last.args[1].literal {
+            result.push(clause.clone())
+            continue
+        }
+        let parts: Vec<str> = []
+        for a in clause {
+            parts.push("${a.name}:${a.op}:${a.neg}")
+            for t in a.args {
+                parts.push("${t.name}:${t.typ}:${std.json.encode(t.value)}")
+            }
+        }
+        parts.pop() ?? ""
+        let id = std.json.encode(parts)
+        if positions.lookup(id) is .Some(index) {
+            let prior = result[index].clone()
+            let atom = prior[prior.len()-1].clone()
+            atom.choices.push(last.args[1].clone())
+            prior.replace(prior.len()-1,atom) ?? { continue }
+            result.replace(index,prior) ?? { continue }
+        } else {
+            positions.insert(id,result.len())
+            result.push(clause.clone())
+        }
+    }
+    result
 }

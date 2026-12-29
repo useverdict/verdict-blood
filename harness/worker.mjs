@@ -28,14 +28,30 @@ const raw = v => v == null ? null : v.kind==='identity'?v.id:v.kind==='timestamp
 const bind = p => { let v=p.value; if (dialect==='sqlite') { if(Array.isArray(v)) return JSON.stringify(v); if(p.kind==='bool') return v?1:0; if(p.kind==='int8' || p.kind==='int4') return BigInt(v); } return v; };
 const physical = (type, d) => {
   if (d==='sqlite') return /^(integer|bigint|boolean)$/.test(type)?'INTEGER':'TEXT';
+  if (type==='text'||type==='varchar') return `${type} COLLATE "C"`;
   return ({'timestamptz:s':'timestamptz','timestamptz:ms':'timestamptz'})[type] ?? type;
 };
 const typeFor = t => t==='int'?'bigint':(t==='bool'||t==='boolean')?'boolean':t==='timestamptz'?'timestamptz':'text';
 const canonicalTables = b => b.declarations.predicates.filter(p=>p.kind==='fact').map(p=>({tableName:p.name,columns:p.argTypes.map((t,i)=>({name:`c${i}`,sqlType:typeFor(t),nullable:false})),rows:(b.groundFacts??[]).filter(f=>f.predicate===p.name).map(f=>Object.fromEntries(f.terms.map((v,i)=>[`c${i}`,v])))}));
+function timestamp(micros) {
+  const us=BigInt(micros);
+  const seconds=(us-(us%1000000n+1000000n)%1000000n)/1000000n;
+  const base=new Date(Number(seconds)*1000).toISOString().slice(0,19);
+  const fraction=String(us-seconds*1000000n).padStart(6,'0');
+  return {kind:'timestamptz',epochMicros:String(us),iso:base+(fraction!=='000000'?'.'+fraction:'')+'Z'};
+}
+function cell(v,type) {
+  if(v==null) return null;
+  if(type==='timestamptz:s'||type==='timestamptz:ms') {
+    return timestamp(BigInt(v.value)*(type.endsWith(':s')?1000000n:1000n)).iso;
+  }
+  if(v.kind==='timestamptz' && v.epochMicros!=null) return timestamp(v.epochMicros).iso;
+  return raw(v);
+}
 async function database(bundle) {
   let db, client, schema;
   if(dialect==='sqlite') db=new DatabaseSync(':memory:');
-  else { client=new pg.Client({connectionString:opt('--postgres-url',process.env.VERDICT_PG_TEST_URL)}); await client.connect(); schema=`fuzz_blood_${process.pid}_${Math.random().toString(36).slice(2,10)}`; await client.query(`CREATE SCHEMA ${quote(schema)}`); await client.query(`SET search_path TO ${quote(schema)}`); }
+  else { client=new pg.Client({types:{getTypeParser:oid=>oid===1184?String:pg.types.getTypeParser(oid)},connectionString:opt('--postgres-url',process.env.VERDICT_PG_TEST_URL)}); await client.connect(); schema=`fuzz_blood_${process.pid}_${Math.random().toString(36).slice(2,10)}`; await client.query(`CREATE SCHEMA ${quote(schema)}`); await client.query(`SET search_path TO ${quote(schema)}`); }
   const exec=async (sql,params=[])=>{
     if(client) return (await client.query(sql,params)).rows;
     const stmt=db.prepare(sql); stmt.setReadBigInts(true);
@@ -43,11 +59,12 @@ async function database(bundle) {
   };
   const tables=(bundle.physicalTables?.length ? bundle.physicalTables : canonicalTables(bundle));
   try {
+    if(client) await exec("SET TIME ZONE 'UTC'");
     for(const t of tables) {
       await exec(`CREATE TABLE ${tableName(t.tableName)} (${t.columns.map(c=>`${quote(c.name)} ${physical(c.sqlType,dialect)}${c.nullable?'':' NOT NULL'}`).join(', ')})`);
       for(const idx of t.indexes??[]) await exec(`CREATE INDEX ${quote(idx.name)} ON ${tableName(t.tableName)} (${idx.columns.map(quote).join(', ')})`);
       for(const row of t.rows??[]) {
-        const vals=t.columns.map(c=> {let v=raw(row[c.name]); return dialect==='sqlite' && typeof v==='boolean' ? Number(v):v;});
+        const vals=t.columns.map(c=> {let v=cell(row[c.name],c.sqlType); return dialect==='sqlite' && typeof v==='boolean' ? Number(v):v;});
         await exec(`INSERT INTO ${tableName(t.tableName)} VALUES (${vals.map((_,i)=>dialect==='pg'?`$${i+1}`:'?').join(', ')})`,vals);
       }
     }
@@ -82,7 +99,11 @@ function ground(value,type,tag) {
   if(type==='int' || type==='integer' || type==='bigint') return {kind:'int',value:String(value)};
   if(type==='bool' || type==='boolean') return {kind:'bool',value:value===true || value===1 || value===1n || value==='true'};
   if(type==='string' || type==='text') return {kind:'string',value:String(value)};
-  if(type==='timestamptz') { const iso=new Date(value).toISOString(); return {kind:'timestamptz',epochMicros:String(BigInt(new Date(value).getTime())*1000n),iso}; }
+  if(type==='timestamptz') {
+    const fraction=String(value).match(/\.(\d+)/)?.[1]??'';
+    const whole=String(value).replace(/\.\d+/,'');
+    return timestamp(BigInt(new Date(whole).getTime())*1000n+BigInt(fraction.padEnd(6,'0')));
+  }
   if(!type) throw Error('missing result type');
   return {kind:'identity',entityType:type,id:String(value)};
 }
@@ -97,27 +118,43 @@ const literal = v => {
   if(v.kind==='int') { if(!/^-?\d+$/.test(String(x))) throw Error('invalid integer candidate'); return String(x); }
   return "'"+String(x).replaceAll("'","''")+"'";
 };
+async function explainPlan(db, sql, params) {
+  if(dialect==='sqlite') return db.exec('EXPLAIN QUERY PLAN '+sql,params);
+  // Small fixtures often fit on one page. Test indexability only during replay.
+  await db.exec('BEGIN');
+  try {
+    await db.exec('SET LOCAL enable_seqscan = off');
+    return await db.exec('EXPLAIN (FORMAT JSON, COSTS OFF) '+sql,params);
+  } finally {
+    await db.exec('ROLLBACK');
+  }
+}
 async function execute(db, plan, operation) {
-  if(plan.staticResult) return {result:plan.staticResult,telemetry:{sql:[],paramCount:0}};
+  if(plan.staticResult) return {result:plan.staticResult,telemetry:{compileMicros:plan.compileMicros,sql:[],paramCount:0}};
   if(plan.unsupported) return {result:{kind:'unsupported',reason:plan.reason}};
   let sql=plan.sql; const params=(plan.params??[]).map(bind);
   if(plan.resultKind==='predicate') {
     const pairs=operation.pairs;
     const candidates=pairs??(operation.candidateDomain??[]).filter(v=>!plan.resultTypes?.length || valueType(v)===plan.resultTypes[0]).map(x=>[x]);
-    if(!candidates.length) return {result:{kind:'values',values:[]},telemetry:{sql:[],paramCount:0}};
-    const cols=pairs?['actor_id','id']:['id'];
+    if(!candidates.length) return {result:{kind:'values',values:[]},telemetry:{compileMicros:plan.compileMicros,sql:[],paramCount:0}};
+    const cols=pairs?[operation.actorColumn,operation.resourceColumn]:['id'];
     const domain=candidates.map((p,i)=>`SELECT ${p.map((v,j)=>`${literal(v)} AS ${quote(cols[j])}`).join(', ')}`).join(' UNION ALL ');
-    sql=`SELECT ${cols.map(c=>`c.${quote(c)}`).join(', ')} FROM (${domain}) AS c WHERE ${sql}`;
+    const fields=cols.map(c=>`c.${quote(c)}`).join(', ');
+    sql=pairs?`SELECT ${fields}, ${sql} FROM (${domain}) AS c`:`SELECT ${fields} FROM (${domain}) AS c WHERE ${sql}`;
   }
   const rows=await db.exec(sql,params);
-  const explain=await db.exec((dialect==='pg'?'EXPLAIN (FORMAT JSON) ':'EXPLAIN QUERY PLAN ')+sql,params);
+  const explain=await explainPlan(db,sql,params);
   let result;
   if(plan.resultKind==='boolean') { const v=rows[0] && Object.values(rows[0])[0]; result={kind:'boolean',value:!!v && v!=='f' && v!=='false'}; }
   else if(plan.resultKind==='tuples') { const n=plan.resultTypes?.length ?? operation.args?.filter(a=>'free' in a).length ?? 0; result={kind:'tuples',tuples:sortedUnique(rows.map(r=>Array.from({length:n},(_,i)=>decode(r,i,plan.resultTypes))))}; }
   else if(plan.resultKind==='predicate') {
     const pairs=operation.pairs;
-    const types=pairs?[valueType(pairs[0][0]),valueType(pairs[0][1])]:[plan.resultTypes?.[0] ?? valueType((operation.candidateDomain??[])[0])];
-    const vals=rows.map(r=>pairs?colsDecode(r,types):ground(r.id,types[0]));
+    const types=plan.resultTypes;
+    const vals=rows.map(r=>pairs?[
+      ground(r[operation.actorColumn],valueType(pairs[0][0])),
+      ground(r[operation.resourceColumn],valueType(pairs[0][1])),
+      ...Object.values(r).slice(2).map(v=>ground(v,'boolean'))
+    ]:ground(r.id,types[0]));
     result=pairs?{kind:'tuples',tuples:sortedUnique(vals)}:{kind:'values',values:sortedUnique(vals)};
   } else {
     let values;
@@ -130,9 +167,8 @@ async function execute(db, plan, operation) {
     }
     result={kind:'values',values};
   }
-  return {result,telemetry:{sql:[sql],paramCount:params.length,explain:dialect==='pg'?explain[0]['QUERY PLAN']:explain.map(r=>({detail:r.detail}))}};
+  return {result,telemetry:{compileMicros:plan.compileMicros,sql:[sql],paramCount:params.length,explain:dialect==='pg'?explain[0]['QUERY PLAN']:explain.map(r=>({detail:r.detail}))}};
 }
-function colsDecode(row,types) {return [ground(row.actor_id,types[0]),ground(row.id,types[1])];}
 async function evaluate(bundle) {
   const db=await database(bundle); const sessionId=`s${serial++}`; let loaded=false;
   try {
@@ -141,7 +177,7 @@ async function evaluate(bundle) {
     for(const request of bundle.requests) {
       const operations=[];
       for(const operation of request.operations) {
-        const sqlContext={startParameter:1,outerColumn:'c.id',outerPhysicalType:'text',outerActorColumn:'c.actor_id',outerActorPhysicalType:'text'};
+        const sqlContext={startParameter:1,outerColumn:operation.pairs?`c.${quote(operation.resourceColumn)}`:'c.id',outerPhysicalType:'text',outerActorColumn:operation.pairs?`c.${quote(operation.actorColumn)}`:'c.actor_id',outerActorPhysicalType:'text'};
         const plan=await call({id:`${sessionId}:${serial++}`,op:'compile',sessionId,requestId:request.id,runtimeBindings:request.runtimeBindings,contextFacts:request.contextFacts,operation,...(operation.kind.startsWith('sql.')?{sqlContext}:{})});
         operations.push({id:operation.id,...await execute(db,plan,operation)});
       }

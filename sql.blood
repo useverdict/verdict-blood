@@ -35,19 +35,26 @@ priv struct Field {
     sql: str = ""
     typ: str = ""
     physical: str = ""
+    epoch: str = ""
+    scale: str = ""
 }
 
 priv struct Source {
-    sql: str
     types: Vec<str>
     physical: Vec<str>
-    tag: str = ""
+    key: str = ""
+    rules: Vec<Rule> = []
 }
 
 priv struct Plan {
-    operation: Operation
+    context: SqlContext
+    graph: Map<str,Vec<str>> = Map.new()
+    serial: u64 = 0
     sources: Map<str,Source> = Map.new()
     ctes: Vec<str> = []
+    walks: Map<str,str> = Map.new()
+    output_cast: str = ""
+    actor_cast: str = ""
     origins: Vec<str> = []
     casts: Vec<str> = []
 }
@@ -55,12 +62,12 @@ priv struct Plan {
 priv fn parameter(mut plan: Plan, origin: str, physical: str) -> str {
     for i in 0..plan.origins.len() {
         if plan.origins[i] == origin && plan.casts[i] == physical {
-            return "$$${i+1}::$physical"
+            return "$$${i+plan.context.startParameter}::$physical"
         }
     }
     plan.origins.push(origin.clone())
     plan.casts.push(physical.clone())
-    "$$${plan.origins.len()}::$physical"
+    "$$${plan.origins.len()+plan.context.startParameter-1}::$physical"
 }
 
 priv fn scalar(mut plan: Plan, policy: Policy, t: Term, vars: Map<str,Field>, physical: str) -> Field {
@@ -68,11 +75,13 @@ priv fn scalar(mut plan: Plan, policy: Policy, t: Term, vars: Map<str,Field>, ph
         return vars.get(t.name) ?? Field {}
     }
     let value = if t.name.starts_with("$") { policy.globals.get(t.name) ?? Term {} } else { t.clone() }
-    let cast = if physical.is_empty() { native(value.typ) } else { physical.clone() }
+    let cast = if physical.is_empty() || physical == "integer" { native(value.typ) } else { physical.clone() }
     let sql = if value.name.is_empty() { literal(value) } else { parameter(mut plan,value.name,cast) }
     if cast == "uuid" && value.name.is_empty() {
         if !valid_uuid(value.value) {
             sql = "NULL::uuid"
+        } else {
+            sql.push("::uuid")
         }
     }
     Field { sql: sql,typ: value.typ.clone(),physical: cast }
@@ -82,11 +91,52 @@ priv fn predicate(left: Field, op: str, right: Field) -> str {
     if left.typ != right.typ {
         return if op == "!=" { "TRUE" } else { "FALSE" }
     }
+    if !left.epoch.is_empty() && right.physical == "bigint" {
+        return epoch_compare(left,op,right)
+    }
+    if !right.epoch.is_empty() && left.physical == "bigint" {
+        let reverse = match op {
+            "<" => ">"
+            ">" => "<"
+            "<=" => ">="
+            ">=" => "<="
+            _ => op.clone()
+        }
+        return epoch_compare(right,reverse,left)
+    }
+    if left.physical == "uuid" && right.physical == "text" {
+        return "${left.sql} $op ${safe_uuid(right.sql)}"
+    }
+    if left.physical == "text" && right.physical == "uuid" {
+        return "${left.sql} COLLATE \"C\" $op ${right.sql}::text"
+    }
     let collate = collation(left.physical)
     "${left.sql}$collate $op ${right.sql}"
 }
 
-priv fn mapping_sql(mut plan: Plan, policy: Policy, m: Mapping) -> str {
+// Clamp before conversion so out-of-range int64 inputs cannot raise a timestamp error.
+priv fn epoch_compare(column: Field, op: str, input: Field) -> str {
+    let seconds = "(${input.sql}::numeric / ${column.scale})"
+    let bound = "to_timestamp(LEAST(253402300800, GREATEST(-62135596801, $seconds)))"
+    "${column.epoch} $op $bound"
+}
+
+priv fn safe_uuid(sql: str) -> str {
+    "CASE WHEN $sql ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN $sql::uuid END"
+}
+
+priv fn project(v: Field, cast: str) -> str {
+    if cast == "uuid" && v.physical == "text" {
+        return safe_uuid(v.sql)
+    }
+    if cast == "text" && v.physical == "text" && v.sql.starts_with("E'") {
+        return "${v.sql}::text COLLATE \"C\""
+    }
+    let suffix = if cast == v.physical { "" } else { "::$cast" }
+    "${v.sql}$suffix${collation(cast)}"
+}
+
+priv fn mapping_sql(mut plan: Plan, policy: Policy, m: Mapping, source: Source, inputs: Vec<Field>) -> str {
     let projections: Vec<str> = []
     let checks: Vec<str> = []
     let names: Vec<str> = []
@@ -96,7 +146,19 @@ priv fn mapping_sql(mut plan: Plan, policy: Policy, m: Mapping) -> str {
     for i in 0..m.columns.len() {
         let col = quote(m.columns[i])
         let t = m.head.args[i]
-        projections.push("$col${collation(m.physical[i])} AS c$i")
+        let physical = m.physical[i]
+        let v = Field { sql: col.clone(),typ: t.typ.clone(),physical: physical.clone() }
+        if physical.starts_with("timestamptz:") {
+            let scale = if physical.ends_with(":ms") { "1000" } else { "1" }
+            v.epoch = col.clone()
+            v.scale = scale.clone()
+            v.sql = "(extract(epoch FROM $col) * $scale)::bigint"
+            v.physical = "bigint"
+        }
+        projections.push("${project(v,source.physical[i])} AS c$i")
+        if !inputs[i].sql.is_empty() {
+            checks.push(predicate(v,"=",inputs[i]))
+        }
         checks.push("$col IS NOT NULL")
         if t.literal {
             checks.push("$col${collation(m.physical[i])} = ${literal(t)}")
@@ -121,13 +183,24 @@ priv fn mapping_sql(mut plan: Plan, policy: Policy, m: Mapping) -> str {
     if !alternatives.is_empty() {
         checks.push("(${std.text.join(alternatives," OR ")})")
     }
-    "SELECT ${std.text.join(projections,", ")} FROM ${std.text.join(names,".")} WHERE ${std.text.join(checks," AND ")}"
+    let sql = "SELECT ${std.text.join(projections,", ")} FROM ${std.text.join(names,".")} WHERE ${std.text.join(checks," AND ")}"
+    // Stream unconstrained seeds in key order for downstream joins and deduplication.
+    let keyed = false
+    for i in 0..inputs.len() {
+        if !inputs[i].sql.is_empty() && m.physical[i] != "boolean" {
+            keyed = true
+        }
+    }
+    if !keyed && m.columns.len() > 1 {
+        return "$sql ORDER BY ${quote(m.columns[0])}"
+    }
+    sql
 }
 
-priv fn base(mut plan: Plan, policy: Policy, k: str) -> Vec<str> {
+priv fn base(mut plan: Plan, policy: Policy, source: Source, inputs: Vec<Field>) -> Vec<str> {
     let branches: Vec<str> = []
     for m in policy.mappings {
-        if key(m.head) != k {
+        if key(m.head) != source.key {
             continue
         }
         if m.context {
@@ -135,19 +208,27 @@ priv fn base(mut plan: Plan, policy: Policy, k: str) -> Vec<str> {
             let cols: Vec<str> = []
             for i in 0..m.head.args.len() {
                 let cast = native(m.head.args[i].typ)
-                params.push(parameter(mut plan,"@$k:$i","${cast}[]"))
+                let name = m.head.name.split("#")[0]
+                params.push(parameter(mut plan,"@$name/${m.head.args.len()}:$i","${cast}[]"))
                 cols.push("c$i")
             }
             branches.push("SELECT ${std.text.join(cols,", ")} FROM unnest(${std.text.join(params,", ")}) AS ctx(${std.text.join(cols,", ")})")
         }
         if !m.table.is_empty() {
-            branches.push(mapping_sql(mut plan,policy,m))
+            branches.push(mapping_sql(mut plan,policy,m,source,inputs))
+        }
+    }
+    if branches.len() > 1 {
+        for sql in mut branches {
+            if sql.contains(" ORDER BY ") {
+                sql = "($sql)"
+            }
         }
     }
     branches
 }
 
-priv fn source_for(policy: Policy, k: str, sql: str) -> Source {
+priv fn source_for(policy: Policy, k: str) -> Source {
     let types = policy.types.get(k) ?? []
     let casts: Vec<str> = []
     for t in types {
@@ -160,35 +241,11 @@ priv fn source_for(policy: Policy, k: str, sql: str) -> Source {
             }
         }
     }
-    Source { sql: sql.clone(), types: types, physical: casts }
+    Source { key: k.clone(),types: types,physical: casts }
 }
 
 priv fn field(source: Source, alias: str, i: u64) -> Field {
     Field { sql: "$alias.c$i",typ: source.types[i].clone(),physical: source.physical[i].clone() }
-}
-
-priv fn scan(mut plan: Plan, policy: Policy, a: Atom, alias: str, mut vars: Map<str,Field>, mut checks: Vec<str>) -> str {
-    let source = plan.sources.get(key(a)) ?? Source { sql: "",types: [],physical: [] }
-    if !source.tag.is_empty() {
-        checks.push("$alias.branch = ${source.tag}")
-    }
-    for i in 0..a.args.len() {
-        let t = a.args[i]
-        let column = field(source,alias,i)
-        if !t.typ.is_empty() && t.typ != column.typ {
-            checks.push("FALSE")
-        }
-        if t.name == "_" {
-            continue
-        }
-        if variable(t) && !vars.contains(t.name) {
-            vars.insert(t.name.clone(),column)
-        } else {
-            let v = scalar(mut plan,policy,t,vars,column.physical)
-            checks.push(predicate(column,"=",v))
-        }
-    }
-    "${source.sql} AS $alias"
 }
 
 priv fn where_sql(checks: Vec<str>) -> str {
@@ -198,91 +255,7 @@ priv fn where_sql(checks: Vec<str>) -> str {
     " WHERE ${std.text.join(checks," AND ")}"
 }
 
-priv fn lower(mut plan: Plan, policy: Policy, r: Rule, tag: str, working: str) -> str fails { Problem } {
-    let vars: Map<str,Field> = Map.new()
-    let checks: Vec<str> = []
-    let sources: Vec<str> = []
-    for i in 0..r.body.len() {
-        let a = r.body[i]
-        if a.op.is_empty() && !a.neg {
-            let source = plan.sources.get(key(a)) ?? { fail .Invalid { message: "unknown source" } }
-            if source.sql == working {
-                scan(mut plan,policy,a,"prev",mut vars,mut checks)
-            } else {
-                sources.push(scan(mut plan,policy,a,"a$i",mut vars,mut checks))
-            }
-        }
-    }
-    loop {
-        let before = vars.len()
-        for a in r.body {
-            if a.op == "=" {
-                for i in 0..2 {
-                    let t = a.args[i]
-                    if variable(t) && !vars.contains(t.name) {
-                        let v = scalar(mut plan,policy,a.args[1-i],vars,"")
-                        if !v.sql.is_empty() {
-                            vars.insert(t.name.clone(),v)
-                        }
-                    }
-                }
-            }
-        }
-        if before == vars.len() {
-            break
-        }
-    }
-    for i in 0..r.body.len() {
-        let a = r.body[i]
-        if a.neg {
-            let negative: Vec<str> = []
-            let from = scan(mut plan,policy,a,"n$i",mut vars,mut negative)
-            checks.push("NOT EXISTS (SELECT 1 FROM $from${where_sql(negative)})")
-        } else if !a.op.is_empty() {
-            let left = scalar(mut plan,policy,a.args[0],vars,"")
-            let right = scalar(mut plan,policy,a.args[1],vars,left.physical)
-            if !one_of(["=","!="],a.op) && (entity(left.typ) || entity(right.typ)) {
-                fail .Invalid { message: "identity ordering" }
-            }
-            checks.push(predicate(left,a.op,right))
-        }
-    }
-    let projections: Vec<str> = []
-    if !tag.is_empty() {
-        projections.push("$tag AS branch")
-    }
-    for i in 0..r.head.args.len() {
-        let t = r.head.args[i]
-        let v = scalar(mut plan,policy,t,vars,"")
-        if v.sql.is_empty() && one_of(["allow","deny"],r.head.name) && r.head.args.len() == 3 {
-            let source = plan.sources.get(key(r.head)) ?? { fail .Invalid { message: "missing terminal" } }
-            let origin = ["actor","action","resource"]
-            v.typ = source.types[i].clone()
-            v.physical = source.physical[i].clone()
-            if i == 2 && plan.operation.kind != "authorize" {
-                v.sql = "NULL::${v.physical}"
-            } else {
-                v.sql = parameter(mut plan,origin[i],v.physical)
-            }
-        }
-        if !t.typ.is_empty() && t.typ != v.typ {
-            checks.push("FALSE")
-        }
-        let target = plan.sources.get(key(r.head)) ?? { fail .Invalid { message: "missing head" } }
-        if target.physical[i] == "uuid" && v.physical == "text" && !variable(t) {
-            v = scalar(mut plan,policy,t,vars,"uuid")
-        }
-        let cast = if v.physical == "text" { "::text COLLATE \"C\"" } else { "" }
-        if v.physical == "uuid" && t.literal {
-            cast = "::uuid"
-        }
-        projections.push("${v.sql}$cast AS c$i")
-    }
-    let from = if sources.is_empty() { "" } else { " FROM ${std.text.join(sources," CROSS JOIN ")}" }
-    "SELECT ${std.text.join(projections,", ")}$from${where_sql(checks)}"
-}
-
 priv fn valid_uuid(s: str) -> bool {
     let _uuid = std.Uuid.parse(s) ?? { return false }
-    true
+    s.len() == 36 && s.byte(8) == 45 && s.byte(13) == 45 && s.byte(18) == 45 && s.byte(23) == 45
 }
