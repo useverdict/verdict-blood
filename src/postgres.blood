@@ -1,0 +1,217 @@
+namespace verdict
+
+priv fn postgres_literal(t: Term) -> str {
+    if t.typ == "boolean" {
+        return t.value.clone()
+    }
+    if t.typ == "int" {
+        return "'${t.value}'::bigint"
+    }
+    if !t.value.contains("\\") {
+        return "'${t.value.replace("'","''")}'"
+    }
+    let escaped = t.value.replace("\\","\\\\").replace("'","''")
+    "E'$escaped'"
+}
+
+priv fn postgres_collation(physical: str) -> str {
+    if physical == "text" || physical == "varchar" {
+        return " COLLATE \"C\""
+    }
+    ""
+}
+
+priv fn postgres_predicate(left: Field, op: str, right: Field) -> str {
+    if !left.epoch.is_empty() && right.physical == "bigint" {
+        return epoch_compare(left,op,right)
+    }
+    if !right.epoch.is_empty() && left.physical == "bigint" {
+        let reverse = match op {
+            "<" => ">"
+            ">" => "<"
+            "<=" => ">="
+            ">=" => "<="
+            _ => op.clone()
+        }
+        return epoch_compare(right,reverse,left)
+    }
+    if left.physical == "uuid" && right.physical == "text" {
+        return "${left.sql} $op ${safe_uuid(right.sql)}"
+    }
+    if left.physical == "text" && right.physical == "uuid" {
+        return "${left.sql} COLLATE \"C\" $op ${right.sql}::text"
+    }
+    // Without column metadata, plain equality can use the default
+    // text index. Keep explicit collation for ordering comparisons.
+    let collate = if left.default_collation && op == "=" { "" } else { postgres_collation(left.physical) }
+    "${left.sql}$collate $op ${right.sql}"
+}
+
+priv fn postgres_project(v: Field, cast: str) -> str {
+    if cast == "uuid" && v.physical == "text" {
+        return safe_uuid(v.sql)
+    }
+    if cast == "text" && v.physical == "text" && (v.sql.starts_with("E'") || v.sql.starts_with("'")) {
+        return "${v.sql}::text COLLATE \"C\""
+    }
+    if v.default_collation && cast == v.physical {
+        return v.sql.clone()
+    }
+    let suffix = if cast == v.physical { "" } else { "::$cast" }
+    "${v.sql}$suffix${postgres_collation(cast)}"
+}
+
+// Clamp before conversion so out-of-range int64 inputs cannot raise a timestamp error.
+priv fn epoch_compare(column: Field, op: str, input: Field) -> str {
+    let seconds = "(${input.sql}::numeric / ${column.scale})"
+    let bound = "to_timestamp(LEAST(253402300800, GREATEST(-62135596801, $seconds)))"
+    "${column.epoch} $op $bound"
+}
+
+priv fn safe_uuid(sql: str) -> str {
+    "CASE WHEN $sql ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN $sql::uuid END"
+}
+
+priv fn postgres_placeholder(n: u64, physical: str) -> str {
+    "$$$n::$physical"
+}
+
+priv fn postgres_scalar(value: Term, cast: str) -> str {
+    let sql = postgres_literal(value)
+    if cast == "uuid" {
+        if !valid_uuid(value.value) {
+            sql = "NULL::uuid"
+        } else {
+            sql.push("::uuid")
+        }
+    }
+    sql
+}
+
+priv fn postgres_column(mut v: Field, col: str, physical: str) {
+    if physical.starts_with("timestamptz:") {
+        let scale = if physical.ends_with(":ms") { "1000" } else { "1" }
+        v.epoch = col.clone()
+        v.scale = scale.clone()
+        v.sql = "(extract(epoch FROM $col) * $scale)::bigint"
+        v.physical = "bigint"
+    }
+}
+
+priv fn postgres_context(mut row: Branch, m: Mapping, params: Vec<str>, name: str) {
+    let cols: Vec<str> = []
+    for i in 0..params.len() {
+        let typ = m.head.args[i].typ
+        let cast = native(typ)
+        cols.push("c$i")
+        let sql = "$name.c$i"
+        row.fields.push(Field { sql: sql,typ: typ.clone(),physical: cast,local: true })
+    }
+    row.sources.push("unnest(${std.text.join(params,", ")}) AS $name(${std.text.join(cols,", ")})")
+}
+
+priv fn postgres_proof_path(paths: Vec<str>) -> str {
+    let path = std.text.join(paths," || ")
+    if paths.len() < 2 {
+        return path
+    }
+    "ARRAY(SELECT step FROM unnest($path) WITH ORDINALITY AS history(step, position) GROUP BY step ORDER BY min(position))"
+}
+
+priv fn postgres_proof_append(path: str, fact: str) -> str {
+    let prior = if path.is_empty() { "NULL::jsonb[]" } else { path.clone() }
+    "array_append($prior,$fact)"
+}
+
+priv fn postgres_proof_fact(name: str, fields: Vec<Field>) -> str {
+    let terms: Vec<str> = []
+    for v in fields {
+        let sql = v.sql
+        if entity(v.typ) {
+            terms.push("jsonb_build_object('kind','identity','entityType','${v.typ}','id',$sql)")
+        } else if v.typ == "boolean" {
+            terms.push("jsonb_build_object('kind','bool','value',$sql)")
+        } else if v.typ == "timestamptz" {
+            terms.push("jsonb_build_object('kind','timestamptz','epochMicros',format('%s',(extract(epoch FROM $sql)*1000000)::bigint),'iso',replace(to_char($sql,'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),'.000000Z','Z'))")
+        } else {
+            terms.push("jsonb_build_object('kind','${v.typ}','value',format('%s',$sql))")
+        }
+    }
+    "jsonb_build_object('predicate','$name','terms',jsonb_build_array(${std.text.join(terms,", ")}))"
+}
+
+priv fn postgres_proof_result(prefix: str, goal: str, guard: str) -> str {
+    let best = "SELECT steps FROM ($goal) AS paths$guard ORDER BY cardinality(steps), steps LIMIT 1"
+    let sql = "${prefix}SELECT steps IS NOT NULL AS value, COALESCE(array_to_json(steps),'[]'::json) AS steps FROM (SELECT ($best) AS steps) AS proof"
+    sql
+}
+
+priv fn postgres_proof_guard(mut row: Branch, paths: Vec<str>, fact: str) {
+    row.checks.push("NOT ($fact = ANY(${std.text.join(paths," || ")}))")
+}
+
+priv fn postgres_membership(plan: Plan, sql: str, paired: bool) -> str {
+    let context = plan.context
+    let outer = context.outerColumn.clone()
+    if plan.output_cast == "uuid" && context.outerPhysicalType == "text" {
+        outer = safe_uuid(outer)
+    }
+    if paired {
+        let actor = context.outerActorColumn.clone()
+        if plan.actor_cast == "uuid" && context.outerActorPhysicalType == "text" {
+            actor = safe_uuid(actor)
+        }
+        outer = "($actor, $outer)"
+    }
+    "COALESCE($outer IN ($sql), FALSE)"
+}
+
+priv fn postgres_walk(name: str, start: Vec<str>, steps: Vec<str>) -> str {
+    let separator = "\nUNION\n"
+    let sql = std.text.join(start,separator)
+    if !steps.is_empty() {
+        sql.push(separator)
+        if steps.len() > 1 {
+            sql.push("SELECT next_row.* FROM $name CROSS JOIN LATERAL (\n${std.text.join(steps,"\nUNION ALL\n")}\n) AS next_row")
+        } else {
+            sql.push(std.text.join(steps,separator))
+        }
+    }
+    sql
+}
+
+priv fn postgres_output_cast(mut plan: Plan, policy: Policy, resource: str) {
+    // Wildcard denies have no resource storage type. Keep the native
+    // type of the grant projection when every grant uses UUIDs.
+    let native_output = ""
+    for name in policy.variants.get("allow/3") ?? [] {
+        let source = source_for(policy,"$name/3")
+        if source.types[2] == resource {
+            native_output = merge_physical(native_output,source.physical[2],resource)
+        }
+    }
+    if native_output == "uuid" {
+        plan.output_cast = native_output
+    }
+}
+
+priv fn postgres_difference(allow: str, deny: str, multiline: bool) -> str {
+    let separator = if multiline { "\n" } else { " " }
+    "$allow${separator}EXCEPT ($deny)"
+}
+
+priv fn postgres_typed_null(cast: str) -> str {
+    "NULL::$cast"
+}
+
+priv fn postgres_tagged_value(sql: str) -> str {
+    "$sql::text"
+}
+
+priv fn postgres_candidates(slot: str) -> str {
+    "unnest($slot) AS candidates(v0)"
+}
+
+priv fn postgres_domain(sql: str, slot: str) -> str {
+    "SELECT d.v0 FROM ($sql) AS d WHERE d.v0 = ANY($slot)"
+}

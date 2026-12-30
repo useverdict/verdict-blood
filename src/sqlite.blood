@@ -179,3 +179,134 @@ priv fn sqlite_membership(sql: str, context: SqlContext, paired: bool) -> str {
 priv fn sqlite_domain(sql: str, slot: str) -> str {
     "SELECT d.v0 FROM ($sql) AS d WHERE EXISTS (SELECT 1 FROM json_each($slot) AS domain WHERE domain.value = d.v0)"
 }
+
+priv fn sqlite_predicate(left: Field, op: str, right: Field) -> str {
+    "${left.sql}${sqlite_collation(left.physical)} $op ${right.sql}"
+}
+
+priv fn sqlite_project(v: Field, cast: str) -> str {
+    "${v.sql}${sqlite_collation(cast)}"
+}
+
+priv fn sqlite_mapping(mut row: Branch, m: Mapping, inputs: Vec<Field>, name: str) -> str {
+    if !m.indexed.is_empty() {
+        // An independently constrained index stays usable on either side.
+        let independent = false
+        for i in 0..m.columns.len() {
+            if m.indexed.contains(m.columns[i]) && (m.head.args[i].literal || (!inputs[i].sql.is_empty() && !inputs[i].local)) {
+                independent = true
+            }
+        }
+        if !independent {
+            let _added = row.ordered.insert(name.clone())
+        }
+    }
+    sqlite_range_key(m,inputs)
+}
+
+priv fn sqlite_context(mut row: Branch, m: Mapping, params: Vec<str>, serial: u64) {
+    let name = if serial == 1 { "j" } else { "ctx${serial}_j" }
+    for i in 0..params.len() {
+        let typ = m.head.args[i].typ
+        let cast = native(typ)
+        let param = params[i]
+        let join = if i == 0 { "" } else { " ON ${name}$i.key = ${name}0.key" }
+        row.sources.push("json_each($param) AS ${name}$i$join")
+        let sql = "${name}$i.value"
+        row.fields.push(Field { sql: sql,typ: typ.clone(),physical: cast,local: true })
+    }
+}
+
+// Shared premises appear once, at their first derivation.
+priv fn sqlite_proof_term(v: Field) -> str {
+    let sql = v.sql
+    if entity(v.typ) {
+        return "json_object('kind','identity','entityType','${v.typ}','id',$sql)"
+    }
+    if v.typ == "boolean" {
+        return "json_object('kind','bool','value',json(CASE WHEN $sql THEN 'true' ELSE 'false' END))"
+    }
+    let value = if v.typ == "int" { "printf('%lld',$sql)" } else { sql.clone() }
+    "json_object('kind','${v.typ}','value',$value)"
+}
+
+// Preserve premise order across independent branches and keep each fact once.
+priv fn sqlite_proof_path(paths: Vec<str>) -> str fails { Problem } {
+    if paths.len() < 2 {
+        return std.text.join(paths,"")
+    }
+    sqlite_compound_limit(paths.len())?
+    let branches: Vec<str> = []
+    for i in 0..paths.len() {
+        branches.push("SELECT value AS step, printf('%010d:%010d',$i,key) AS position FROM json_each(${paths[i]})")
+    }
+    let history = std.text.join(branches," UNION ALL ")
+    "(SELECT json_group_array(json(step)) FROM (SELECT step FROM ($history) AS history GROUP BY step ORDER BY min(position)) AS ordered)"
+}
+
+priv fn sqlite_proof_append(path: str, fact: str) -> str {
+    if path.is_empty() {
+        return "json_array($fact)"
+    }
+    return "json_insert($path,'$[#]',$fact)"
+}
+
+priv fn sqlite_proof_fact(name: str, fields: Vec<Field>) -> str {
+    let terms: Vec<str> = []
+    for v in fields {
+        terms.push(sqlite_proof_term(v))
+    }
+    "json_object('predicate','$name','terms',json_array(${std.text.join(terms,", ")}))"
+}
+
+priv fn sqlite_proof_result(prefix: str, goal: str, guard: str) -> str {
+    let best = "SELECT steps FROM ($goal) AS paths$guard ORDER BY json_array_length(steps), steps LIMIT 1"
+    let sql = "${prefix}SELECT steps IS NOT NULL AS value, COALESCE(steps,'[]') AS steps FROM (SELECT ($best) AS steps) AS proof"
+    sql
+}
+
+priv fn sqlite_proof_guard(mut row: Branch, paths: Vec<str>, fact: str) {
+    for premise in paths {
+        row.checks.push("NOT EXISTS (SELECT 1 FROM json_each($premise) WHERE value = $fact)")
+    }
+}
+
+priv fn sqlite_query(branches: Vec<str>, types: Vec<str>, tagged: bool) -> str {
+    // SQLite's merge UNION can favor an output-order index over a join
+    // key. Keep branch scans independent and deduplicate the result once.
+    if branches.len() > 1 && !types.is_empty() {
+        let columns: Vec<str> = []
+        for i in 0..types.len() {
+            if tagged {
+                columns.push("t${i}_tag")
+                columns.push("t${i}_value")
+            } else {
+                columns.push("v$i")
+            }
+        }
+        return "SELECT DISTINCT ${std.text.join(columns,", ")}\nFROM (\n${std.text.join(branches,"\nUNION ALL\n")}\n) AS matches"
+    }
+    std.text.join(branches,"\nUNION\n")
+}
+
+priv fn sqlite_walk(start: Vec<str>, steps: Vec<str>) -> str fails { Problem } {
+    sqlite_compound_limit(start.len()+steps.len())?
+    let sql = std.text.join(start,"\nUNION\n")
+    if !steps.is_empty() {
+        sql.push("\nUNION\n")
+        sql.push(std.text.join(steps,"\nUNION\n"))
+    }
+    sql
+}
+
+priv fn sqlite_typed_null(cast: str) -> str {
+    "NULL"
+}
+
+priv fn sqlite_tagged_value(sql: str) -> str {
+    sql.clone()
+}
+
+priv fn sqlite_candidates(slot: str) -> str {
+    "(SELECT value AS v0 FROM json_each($slot)) AS candidates"
+}
