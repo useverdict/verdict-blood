@@ -20,6 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - target: wasm32
+            runner: ubuntu-latest
           - target: linux-x86_64
             runner: ubuntu-latest
             lib_ext: so
@@ -34,6 +36,10 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.tag || github.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: matrix.target == 'wasm32'
+        with:
+          node-version-file: .node-version
       - name: Install Clang and Blood
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
@@ -55,13 +61,19 @@ jobs:
           case "$version" in *[!a-zA-Z0-9._-]*|'') echo 'Invalid version label' >&2; exit 1 ;; esac
           name="verdict-blood-$version-$TARGET"
           rm -rf dist
-          mkdir -p "dist/$name/bin" "dist/$name/lib" "dist/$name/include"
-          blood test
-          blood check
-          blood lint
-          blood build --release -o "dist/$name/bin/verdict-blood"
-          blood build --release --emit cdylib --emit-header "dist/$name/include/verdict.h" --rt-prefix verdict_rt -o "dist/$name/lib/libverdict.$LIB_EXT"
-          LIB_PATH="$PWD/dist/$name/lib/libverdict.$LIB_EXT" HEADER_DIR="$PWD/dist/$name/include" sh harness/ffi_smoke.sh
+          if [ "$TARGET" = wasm32 ]; then
+            mkdir -p "dist/$name"
+            blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o "dist/$name/verdict.wasm"
+            WASM_PATH="dist/$name/verdict.wasm" node harness/wasm_smoke.mjs
+          else
+            mkdir -p "dist/$name/bin" "dist/$name/lib" "dist/$name/include"
+            blood test
+            blood check
+            blood lint
+            blood build --release -o "dist/$name/bin/verdict-blood"
+            blood build --release --emit cdylib --emit-header "dist/$name/include/verdict.h" --rt-prefix verdict_rt -o "dist/$name/lib/libverdict.$LIB_EXT"
+            LIB_PATH="$PWD/dist/$name/lib/libverdict.$LIB_EXT" HEADER_DIR="$PWD/dist/$name/include" sh harness/ffi_smoke.sh
+          fi
           cp LICENSE NOTICE "dist/$name/"
           tar -czf "dist/$name.tar.gz" -C dist "$name"
           (cd dist && if command -v sha256sum >/dev/null; then
@@ -99,7 +111,7 @@ jobs:
           cd dist
           sha256sum -c ./*.sha256
           sha256sum ./*.tar.gz | sed 's|  \./|  |' > SHA256SUMS.txt
-          printf 'Each tarball contains a versioned directory with `bin/verdict-blood`, `lib/libverdict`, `include/verdict.h`, `LICENSE`, and `NOTICE`.\n' > notes.txt
+          printf 'Native tarballs contain a versioned directory with `bin/verdict-blood`, `lib/libverdict`, `include/verdict.h`, `LICENSE`, and `NOTICE`. The `verdict-blood-%s-wasm32.tar.gz` archive contains `verdict.wasm`, `LICENSE`, and `NOTICE`.\n' "$TAG" > notes.txt
           prerelease=''
           case "$TAG" in v0.*|*-alpha*|*-beta*|*-rc*) prerelease=--prerelease ;; esac
           gh release create "$TAG" ./*.tar.gz SHA256SUMS.txt --verify-tag --generate-notes --notes-file notes.txt $prerelease

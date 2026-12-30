@@ -18,8 +18,8 @@ Verdict compiles declarative `.vd` policies (defined in [`LANGUAGE.md`](LANGUAGE
   bin/verdict-blood (Pure Blood binary: .vd parser, validator, SQL compiler, template cache)
 ```
 
-- **In scope (Blood binary & C shared library):** `.vd` lexing, parsing, static validation, negative malformed-input rejection, authorization profile composition (`authorize = allow and not deny`), policy introspection (`describe`), deductive and physical SQL compilation, session-scoped template caching, typed parameter binding extraction, and the C shared library (`cdylib`) ABI.
-- **Out of scope (Blood binary & C shared library):** Database drivers or connection pools (owned by `harness/worker.mjs` or host-language bindings), AOT client code generation, host-SQL `.sql` template rewriting (`sqlgen`), and server/serverless runtimes.
+- **In scope (Blood binary, C shared library, and WebAssembly module):** `.vd` lexing, parsing, static validation, negative malformed-input rejection, authorization profile composition (`authorize = allow and not deny`), policy introspection (`describe`), deductive and physical SQL compilation, session-scoped template caching, typed parameter binding extraction, and the C shared library (`cdylib`) and WebAssembly (`wasm32`) ABIs.
+- **Out of scope (Blood binary, C shared library, and WebAssembly module):** Database drivers or connection pools (owned by `harness/worker.mjs` or host-language bindings), AOT client code generation, host-SQL `.sql` template rewriting (`sqlgen`), and server/serverless runtimes.
 
 ## 2. Compile Boundary (Blood NDJSON Stdio Protocol)
 
@@ -298,7 +298,32 @@ blood build --dev --emit cdylib --emit-header bin/verdict.h --rt-prefix verdict_
 - Session handles are cross-thread shared handles with exclusive access; callers must serialize concurrent calls targeting the same handle.
 - C ABI requests accept the same JSON objects as `--compile-stdio` without requiring `id`, `op`, or `sessionId`. Responses use the same JSON format without `compileMicros` or a trailing newline, and `id` defaults to `""` when omitted.
 
-See [`BINDING_GUIDE.md`](BINDING_GUIDE.md) for full host-language integration details and a Julia `@ccall` example.
+See [`BINDING_GUIDE.md`](BINDING_GUIDE.md) for full host-language integration details and a Python `ctypes` example.
+
+### 2.4 WebAssembly ABI (`wasm32`)
+
+The compiler also builds as a standalone, zero-import WebAssembly module:
+
+```sh
+blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o bin/verdict.wasm
+```
+
+- **Target features:** `simd128` is enabled by default. Build with `BLOOD_CPU=-mno-simd128` for runtimes without WebAssembly SIMD128 support.
+- **Imports and memory:** The module has zero imports (`WebAssembly.Module.imports(module)` is empty) and exports linear `memory`.
+- **Exported functions:**
+  - `__wasm_call_ctors() -> void` — call once after instantiation before any other export.
+  - `blood_alloc(size: i32, align: i32) -> i32` — allocate `size` bytes with `16`-byte alignment; treat the returned `i32` as unsigned (`>>> 0`). Returns `0` on allocation failure.
+  - `blood_free(ptr: i32, size: i32) -> void` — free a buffer allocated by `blood_alloc`.
+  - `__blood_last_trap_ptr() -> i32` — runtime internal.
+  - `verdict_protocol_version() -> i32` — returns the protocol version (`1`).
+  - `verdict_session_load(req_json_ptr: i32, req_json_len: i32, out_handle_ptr: i32, out_buf_ptr: i32, out_buf_len: i32, out_len_ptr: i32) -> i32`
+  - `verdict_session_compile(handle: i64, req_json_ptr: i32, req_json_len: i32, out_buf_ptr: i32, out_buf_len: i32, out_len_ptr: i32) -> i32`
+  - `verdict_session_describe(handle: i64, out_buf_ptr: i32, out_buf_len: i32, out_len_ptr: i32) -> i32`
+  - `verdict_session_free(handle: i64) -> i32`
+- **Runtime exports and threading:** Passing `--rt-prefix` does not rename these `wasm32` exports. The module is single-threaded and requires no thread registration (`thread_enter` / `thread_leave` are not exported).
+- **Marshaling, status codes, and JSON format:** Status codes (`0`, `1`, `-1`, `-2`, `-3`), buffer-retry semantics, and JSON request/response payloads match the C shared library ABI (Section 2.3). Session handles cross the JavaScript boundary as `BigInt` (`i64`), `out_handle` and `out_len` are 8-byte little-endian `u64` slots in linear memory, and callers must recreate typed-array or `DataView` views after any call that may grow `memory.buffer`.
+
+See [`BINDING_GUIDE.md`](BINDING_GUIDE.md) for host-memory conventions, release packaging (`verdict-blood-<tag>-wasm32.tar.gz`), and a runnable JavaScript example.
 
 ## 3. Normative Lowering Invariants
 
