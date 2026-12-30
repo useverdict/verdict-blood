@@ -1,5 +1,11 @@
 namespace verdict
 
+@derive(Copy)
+priv enum Dialect {
+    Postgres
+    Sqlite
+}
+
 priv enum Problem {
     Invalid { message: str }
 }
@@ -39,7 +45,7 @@ priv struct Mapping {
 priv struct Policy {
     schema: bool = false
     profile: str = "authorization"
-    database: str = ""
+    dialect: Dialect = .Postgres
     globals: Map<str, Term> = Map.new()
     rules: Vec<Rule> = []
     mappings: Vec<Mapping> = []
@@ -382,6 +388,7 @@ priv fn mapping(mut p: Parser, mut policy: Policy, context: bool, table: bool) f
 priv fn parse(source: str, profile: str) -> Policy fails { Problem } {
     let p = Parser { tokens: lex(source)? }
     let policy = Policy {}
+    let has_database = false
     if profile == "general" {
         policy.profile = profile.clone()
     } else if !profile.is_empty() && profile != "authorization" {
@@ -398,10 +405,11 @@ priv fn parse(source: str, profile: str) -> Policy fails { Problem } {
                 let value = unquote(next(mut p)?)?
                 expect(mut p,")")?
                 if directive == "database" {
-                    if !policy.database.is_empty() || !one_of(["postgres","sqlite"],value) {
+                    if has_database || !one_of(["postgres","sqlite"],value) {
                         fail .Invalid { message: "invalid database" }
                     }
-                    policy.database = value
+                    has_database = true
+                    policy.dialect = if value == "sqlite" { .Sqlite } else { .Postgres }
                 } else {
                     if explicit || !one_of(["authorization","general"],value) || (!profile.is_empty() && profile != value) {
                         fail .Invalid { message: "profile mismatch" }

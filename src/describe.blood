@@ -108,7 +108,10 @@ priv fn metadata(policy: Policy) -> str {
     tables.sort()
     contexts.sort()
     globals.sort()
-    let dialect = if policy.database == "sqlite" { "sqlite" } else { "postgres" }
+    let dialect = match policy.dialect {
+        .Postgres => "postgres"
+        .Sqlite => "sqlite"
+    }
     let fields: Vec<str> = [
         "\"protocolVersion\":$protocol_version",
         "\"dialect\":\"$dialect\"",
