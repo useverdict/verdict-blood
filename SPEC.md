@@ -18,8 +18,8 @@ Verdict compiles declarative `.vd` policies (defined in [`LANGUAGE.md`](LANGUAGE
   bin/verdict-blood (Pure Blood binary: .vd parser, validator, SQL compiler, template cache)
 ```
 
-- **In scope (Blood binary):** `.vd` lexing, parsing, static validation, negative malformed-input rejection, authorization profile composition (`authorize = allow and not deny`), deductive and physical SQL compilation, session-scoped template caching, and typed parameter binding extraction.
-- **Out of scope (Blood binary):** Database drivers or connection pools (owned by `harness/worker.mjs`), AOT client code generation, host-SQL `.sql` template rewriting (`sqlgen`), and proprietary server/serverless runtimes.
+- **In scope (Blood binary & C shared library):** `.vd` lexing, parsing, static validation, negative malformed-input rejection, authorization profile composition (`authorize = allow and not deny`), policy introspection (`describe`), deductive and physical SQL compilation, session-scoped template caching, typed parameter binding extraction, and the C shared library (`cdylib`) ABI.
+- **Out of scope (Blood binary & C shared library):** Database drivers or connection pools (owned by `harness/worker.mjs` or host-language bindings), AOT client code generation, host-SQL `.sql` template rewriting (`sqlgen`), and server/serverless runtimes.
 
 ## 2. Compile Boundary (Blood NDJSON Stdio Protocol)
 
@@ -32,7 +32,7 @@ Stdout must contain **only** one JSON object per response line; diagnostics or d
 
 ### 2.1 `--compile-stdio` commands
 
-Every request has a string `id` and string `op` (`"load"`, `"compile"`, or `"unload"`). Every response echoes `id` and sets `ok: true` or `ok: false`.
+Every request has a string `id` and string `op` (`"load"`, `"describe"`, `"compile"`, or `"unload"`). Every response echoes `id` and sets `ok: true` or `ok: false`.
 
 #### `load` — parse, validate, and cache one policy session
 
@@ -72,9 +72,56 @@ Response (error):
 { "id": "req_1", "ok": false, "error": { "code": "COMPILE_ERROR", "message": "..." } }
 ```
 
-#### `compile` — compile one operation against a loaded session
+#### `describe` — introspect metadata for a loaded session
 
 Request:
+```json
+{ "id": "req_desc", "op": "describe", "sessionId": "s1" }
+```
+
+Response (success):
+```json
+{
+  "id": "req_desc",
+  "ok": true,
+  "protocolVersion": 1,
+  "dialect": "postgres",
+  "profile": "authorization",
+  "tables": [
+    {
+      "tableName": "members",
+      "predicate": "member",
+      "columns": [
+        { "name": "user_id", "sqlType": "uuid" }
+      ]
+    }
+  ],
+  "contextPredicates": [
+    {
+      "predicate": "token_group",
+      "argumentTypes": ["User", "Group"]
+    }
+  ],
+  "globals": [
+    { "name": "now", "type": "int" }
+  ],
+  "predicates": ["allow", "authorize", "deny", "member", "token_group"],
+  "entityTypes": ["Document", "Group", "User"],
+  "actions": ["read", "write"],
+  "compileMicros": 12
+}
+```
+- `protocolVersion`: integer wire protocol version (`1`).
+- `dialect`: `"postgres"` or `"sqlite"`.
+- `profile`: `"authorization"` or `"general"`.
+- `tables`: mapped `@table` declarations with `tableName`, `predicate`, and ordered `columns` (`{ name, sqlType }`).
+- `contextPredicates`: `@context` predicate declarations with `predicate` and `argumentTypes`.
+- `globals`: declared `$name` runtime bindings with `name` and logical `type`.
+- `predicates`, `entityTypes`, `actions`: deterministically sorted string arrays reflecting public policy symbols (unaffected by internal specialization).
+
+#### `compile` — compile one operation against a loaded session
+
+Request (`authorize` example):
 ```json
 {
   "id": "req_2",
@@ -97,24 +144,45 @@ Request:
     "actor": { "kind": "identity", "entityType": "User", "id": "alice" },
     "action": "read",
     "resource": { "kind": "identity", "entityType": "Document", "id": "doc1" }
+  }
+}
+```
+
+Request (`sql.exists` example with `sqlContext` and boolean `correlated`):
+```json
+{
+  "id": "req_3",
+  "op": "compile",
+  "sessionId": "s1",
+  "requestId": "r0",
+  "runtimeBindings": { "now": { "kind": "int", "value": "1735000000" } },
+  "contextFacts": [],
+  "operation": {
+    "id": "op_exists",
+    "kind": "sql.exists",
+    "actor": { "kind": "identity", "entityType": "User", "id": "00000000-0000-0000-0000-000000000001" },
+    "action": "read",
+    "correlated": true
   },
   "sqlContext": {
-    "startParameter": 1,
-    "outerColumn": "c.id",
+    "startParameter": 2,
+    "outerColumn": "d.id",
     "outerPhysicalType": "uuid",
-    "outerActorColumn": "c.actor_id",
+    "outerActorColumn": "d.actor_id",
     "outerActorPhysicalType": "uuid"
   }
 }
 ```
 
+`sqlContext` defaults when omitted: `startParameter` (`1`), `outerColumn` (`"c.id"`), `outerPhysicalType` (`"text"`), `outerActorColumn` (`"c.actor_id"`), `outerActorPhysicalType` (`"text"`).
+
 Supported `operation.kind` values match `@useverdict/oracle` `BundleOperation`:
 - `"authorize"` (`actor`, `action`, `resource`) -> boolean decision.
-- `"enumerate"` (`actor`, `action`, `resourceType`) -> set of matching `GroundValue` resources.
+- `"enumerate"` (`actor`, `action`, `resourceType`) -> set of matching `GroundValue` resources. `resourceType` is a policy type name: an entity type (such as `"Document"`) or a primitive logical type (`"int"`, `"boolean"`, `"string"`, `"timestamptz"`—note `"boolean"`, matching policy declarations and `describe`, rather than the `"bool"` wire `GroundValue` kind).
 - `"filter"` (`actor`, `action`, `candidates[]`) -> subset of `candidates` preserving input order and multiplicity.
 - `"query"` (`predicate`, optional `relation`, `args[]` of `{ bound }` or `{ free, typeName? }`) -> set of ground tuples for the free variables in left-to-right order.
-- `"sql.exists"` (`actor`, `action`, `correlated`, optional `mode`, `traversal`, `actorColumn`, `resourceColumn`, `pairs`, `fragments`, `candidateDomain`) -> composable SQL boolean predicate referencing `sqlContext.outerColumn` (and `outerActorColumn` for 2-column correlation), starting parameter numbering at `sqlContext.startParameter`.
-- `"sql.enumerate"` (`actor`, `action`, `resourceType`, `candidateDomain`) -> composable SQL query returning one column (named by `resultColumn`) of authorized resource values.
+- `"sql.exists"` (`actor`, `action`, `correlated` (JSON boolean, default `false`), optional `mode`, `pairs`, `fragments`, `candidateDomain`) -> composable SQL boolean predicate referencing `sqlContext.outerColumn` (and `outerActorColumn` for 2-column `pairs` correlation), starting parameter numbering at `sqlContext.startParameter`. When `correlated` is `true`, emits a correlated `EXISTS (...)` subquery; when `false`, emits a semi-join predicate (`COALESCE(outer IN (...), FALSE)` on PostgreSQL; `EXISTS (SELECT 1 FROM (...) AS permitted WHERE permitted.v0 = outer ...)` on SQLite). Passing a non-boolean for `correlated` fails with `INVALID_JSON`.
+- `"sql.enumerate"` (`actor`, `action`, `resourceType`, `candidateDomain`) -> composable SQL query returning one column (`v0` / `resultColumn`) of authorized resource values.
 - `"prove"` (`predicate`, optional `relation`, `terms[]`) -> boolean plus grounded proof witness steps (`{ kind: "proof", value, steps }`).
 
 Response (success — SQL plan):
@@ -122,17 +190,17 @@ Response (success — SQL plan):
 {
   "id": "req_2",
   "ok": true,
+  "cacheHit": true,
   "sql": "SELECT EXISTS (...) AS allowed",
   "params": [
     { "kind": "uuid", "value": "00000000-0000-0000-0000-000000000001" }
   ],
   "resultKind": "boolean",
-  "resultColumn": "allowed",
   "resultTypes": ["Document"],
-  "cacheHit": true,
   "compileMicros": 35
 }
 ```
+(`resultColumn` is optional and omitted by the compiler; value projections default to `"v0"` or the first column.)
 
 Response (success — static zero-query decision, e.g., provably empty or non-UUID input against a strictly `uuid` column):
 ```json
@@ -143,6 +211,12 @@ Response (success — static zero-query decision, e.g., provably empty or non-UU
   "compileMicros": 12
 }
 ```
+When `staticResult` is present, `sql`, `params`, `resultKind`, `resultTypes`, and `cacheHit` are omitted. Its shape matches the operation's empty result:
+- `authorize`: `{"kind":"boolean","value":false}`
+- `enumerate`, `filter`, `sql.enumerate`: `{"kind":"values","values":[]}`
+- `query`: `{"kind":"tuples","tuples":[]}`
+- `prove`: `{"kind":"proof","value":false,"steps":[]}`
+- `sql.exists`: an unsatisfiable policy template returns `{"sql":"FALSE","params":[],"resultKind":"predicate","resultTypes":[...]}` so it remains directly embeddable in SQL; however, if a scalar parameter (such as `actor`) fails `uuid` validation against a strictly `uuid`-typed column, `compile` short-circuits with `staticResult: {"kind":"values","values":[]}` instead of `sql` (hosts should check `staticResult` before reading `sql` and treat it as `FALSE` / zero matches).
 
 Response (success — explicitly unsupported operation):
 ```json
@@ -167,9 +241,10 @@ Response (success — explicitly unsupported operation):
 | `"json"` | `string` (JSON text) | JSON payload (e.g., SQLite `json_each`) |
 
 **Result decoding contract (`resultKind`):**
-- `"boolean"` (`authorize`): query returns 1 row with boolean truthiness (or 0 rows = `false`, >= 1 row = `true`).
-- `"values"` (`enumerate`, `filter`, `sql.enumerate`): query returns rows with the projected value column (`resultColumn`, default `"v0"` or first column), decoded according to `resultTypes[0]` (or `(t0_tag, t0_value)` if mixed/tagged). For `filter`, the host preserves candidate order and multiplicity matching the returned allowed set (or returned candidate indices).
+- `"boolean"` (`authorize`): `authorize` emits `SELECT EXISTS (...) AS allowed`, which returns 1 row whose first column (`allowed`) is a boolean (`true`/`false` in PostgreSQL; `1`/`0` in SQLite). Decode as `false` when 0 rows are returned or the first column is null/falsy (`false`, `0`, `"f"`, `"false"`, `"0"`), and `true` only when a row is returned and its first column is truthy (`true`, non-zero integer `1`, `"t"`, `"true"`, `"1"`). Do not treat row presence alone (`>= 1` row) as `true` without inspecting the column value.
+- `"values"` (`enumerate`, `filter`, `sql.enumerate`): query returns rows with the projected value column (`t0_value`, `resultColumn` if present, `"v0"`, or column 0), decoded according to `resultTypes[0]` (or `t0_tag` if mixed/tagged). Identities are values carrying an entity type in `resultTypes` (or `t0_tag`); the current compiler never emits `"identities"` as `resultKind`. For `filter`, the host preserves candidate order and multiplicity matching the returned allowed set (or returned `candidate_index` column).
 - `"tuples"` (`query`): query returns one column per free variable in left-to-right order (decoded using `resultTypes` or `(tN_tag, tN_value)` pairs for polymorphic variables).
+- `"proof"` (`prove`): query returns a single row with boolean `value` and JSON array `steps` (returned as JSON text in SQLite and `json` in PostgreSQL; parse from text if the driver does not auto-decode PostgreSQL `json`).
 - `"predicate"` (`sql.exists`): `sql` is a SQL boolean expression embedded by the host inside `SELECT c.id FROM (VALUES ...) AS c(id) WHERE <sql>` (or paired `(actor, resource)` `VALUES` when `pairs` is present).
 
 #### `unload` — release a loaded session
@@ -191,6 +266,39 @@ Response:
 }
 ```
 The process must **never** panic, segfault, hang, or exit non-zero on malformed input.
+
+### 2.3 C Shared Library ABI (`cdylib`)
+
+In addition to the NDJSON CLI binary, the compiler builds as a native C shared library with a generated header:
+
+```sh
+blood build --dev --emit cdylib --emit-header bin/verdict.h --rt-prefix verdict_rt -o bin/libverdict.so
+```
+
+(Use `.dylib` on macOS.)
+
+**Exported C functions** (slices lower to `(ptr, size_t)` pairs; scalar out-parameters lower to non-null pointers):
+
+- `uint32_t verdict_protocol_version(void)` — returns the protocol version (`1`).
+- `int32_t verdict_session_load(const uint8_t *req_json_ptr, size_t req_json_len, uint64_t *out_handle, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_len)`
+- `int32_t verdict_session_compile(uint64_t handle, const uint8_t *req_json_ptr, size_t req_json_len, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_len)`
+- `int32_t verdict_session_describe(uint64_t handle, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_len)`
+- `int32_t verdict_session_free(uint64_t handle)`
+
+**Status codes:**
+- `0`: success (`*out_len` bytes written to `out_buf`).
+- `1`: output buffer too small; retry with at least `*out_len` bytes (on `verdict_session_load`, no handle is leaked).
+- `-1`: invalid, freed, or busy session handle.
+- `-2`: invalid request JSON or compiler error (JSON error written to `out_buf` when space permits).
+- `-3`: handle allocation failure.
+
+**Runtime lifecycle, handles, and JSON differences:**
+- Bracket `verdict_*` calls on each host OS thread with balanced `verdict_rt_thread_enter()` (check `== 0`) and `verdict_rt_thread_leave()` pairs on the **same OS thread**. Both repeated `enter`/`call`/`leave` cycles and balanced nested `enter`/`leave` pairs on the same OS thread are supported; do not migrate tasks across OS threads between `enter` and `leave`. In multi-threaded or task-migrating runtimes, either pin each synchronous call (including its `enter`/`leave` pair and trap check) to one OS thread, or dedicate worker OS thread(s) that enter once on startup and leave once on shutdown.
+- Native `cdylib` exports return `0` on a runtime trap; immediately check `verdict_rt_last_trap_code()` on the **same OS thread** before calling `verdict_rt_thread_leave()` (`0` = no trap), and read `verdict_rt_last_trap_msg()` (if non-null) for diagnostics.
+- Session handles are cross-thread shared handles with exclusive access; callers must serialize concurrent calls targeting the same handle.
+- C ABI requests accept the same JSON objects as `--compile-stdio` without requiring `id`, `op`, or `sessionId`. Responses use the same JSON format without `compileMicros` or a trailing newline, and `id` defaults to `""` when omitted.
+
+See [`BINDING_GUIDE.md`](BINDING_GUIDE.md) for full host-language integration details and a Julia `@ccall` example.
 
 ## 3. Normative Lowering Invariants
 

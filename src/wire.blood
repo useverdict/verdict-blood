@@ -105,6 +105,7 @@ priv fn ground(g: Ground) -> Term {
 }
 
 priv struct Session {
+    description: str
     policy: Policy
     templates: Map<str,Template> = Map.new()
 }
@@ -134,6 +135,7 @@ priv fn load(req: Request) -> Session fails { Problem } {
             m.context = contextual
         }
     }
+    let description = metadata(policy)
     specialize(mut policy)?
     if policy.database == "sqlite" {
         for m in mut policy.mappings {
@@ -144,7 +146,7 @@ priv fn load(req: Request) -> Session fails { Problem } {
         }
     }
     infer_storage(mut policy)
-    Session { policy: policy }
+    Session { policy: policy, description: description }
 }
 
 priv fn answer(req: Request, negative: bool, mut sessions: Map<str,Session>) -> str fails { Problem } {
@@ -160,8 +162,13 @@ priv fn answer(req: Request, negative: bool, mut sessions: Map<str,Session>) -> 
         sessions.insert(req.sessionId.clone(),load(req)?)
         return "{\"id\":$id,\"ok\":true}"
     }
-    if req.op != "compile" && req.op != "unload" {
+    if req.op != "compile" && req.op != "unload" && req.op != "describe" {
         return "{\"id\":$id,\"ok\":false,\"error\":{\"code\":\"UNKNOWN_OP\",\"message\":\"unknown operation\"}}"
+    }
+    if req.op == "describe" {
+        if sessions.get_view(req.sessionId) is .Some(loaded) {
+            return describe(loaded,req.id)
+        }
     }
     let session = sessions.remove(req.sessionId)
     let .Some(s) = session else {
@@ -181,7 +188,9 @@ priv fn answer(req: Request, negative: bool, mut sessions: Map<str,Session>) -> 
 }
 
 priv fn response(line: str, negative: bool, mut sessions: Map<str,Session>) -> str {
-    let req = std.json.decode<Request>(line) ?? { return "{\"id\":null,\"ok\":false,\"error\":{\"code\":\"INVALID_JSON\",\"message\":\"invalid request\"}}\n" }
+    let req = std.json.decode<Request>(line) catch {
+        e => { return "${invalid_json_response(e.format())}\n" }
+    }
     let id = std.json.encode(req.id)
     if req.id.trim().is_empty() {
         return "{\"id\":$id,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"missing id\"}}\n"

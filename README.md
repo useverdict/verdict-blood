@@ -24,9 +24,9 @@ Because Blood compiles to native static/shared libraries and WebAssembly without
 
 ## Scope and boundaries
 
-This repository implements **only the standalone `.vd` -> SQL compiler** (`bin/verdict-blood`, communicating over NDJSON on stdio):
+This repository implements **only the standalone `.vd` -> SQL compiler**, exposed both as an NDJSON stdio CLI (`bin/verdict-blood`) and as a C shared library (`bin/libverdict.so` / `bin/libverdict.dylib` + generated `bin/verdict.h`):
 
-- **Included:** `.vd` parsing and validation ([`LANGUAGE.md`](LANGUAGE.md)), PostgreSQL and SQLite SQL compilation (authorization checks, enumeration, filtering, proof witnesses, and embeddable SQL fragments), and the verification harness ([`harness/README.md`](harness/README.md)) with committed SQL snapshots.
+- **Included:** `.vd` parsing and validation ([`LANGUAGE.md`](LANGUAGE.md)), policy introspection (`describe`), PostgreSQL and SQLite SQL compilation (authorization checks, enumeration, filtering, proof witnesses, and embeddable SQL fragments), C FFI shared library + header for third-party bindings ([`BINDING_GUIDE.md`](BINDING_GUIDE.md)), and the verification harness ([`harness/README.md`](harness/README.md)) with committed SQL snapshots.
 - **Not included:** Database drivers or connection pools, runtime schema checks, typed client code generation, host-SQL inlining, or authoring tools (formatter, test runner, LSP).
 - **Pre-alpha toolchain:** Built on pre-alpha Blood (`0.0.26`). Language syntax, standard libraries, and binaries are experimental and not intended for production use.
 
@@ -46,6 +46,7 @@ blood test
 blood check
 blood lint
 blood build --dev -o bin/verdict-blood
+blood build --dev --emit cdylib --emit-header bin/verdict.h --rt-prefix verdict_rt -o bin/libverdict.so
 
 # Install the verification harness and verify SQL snapshots (no database required)
 pnpm --dir harness install --node-linker=hoisted
@@ -57,7 +58,7 @@ node harness/score.mjs --suite snapshots --dialect sqlite --skip-build
 node harness/score.mjs --suite quality --dialect sqlite --skip-build
 ```
 
-See [`SPEC.md`](SPEC.md) for the compiler protocol and [`harness/README.md`](harness/README.md) for PostgreSQL setup, randomized fuzzing, and snapshot updates.
+See [`SPEC.md`](SPEC.md) for the compiler protocol, [`BINDING_GUIDE.md`](BINDING_GUIDE.md) for embedding the C shared library in host languages (including a Julia `@ccall` walkthrough), and [`harness/README.md`](harness/README.md) for PostgreSQL setup, randomized fuzzing, and snapshot updates.
 
 ## Status and contributing
 

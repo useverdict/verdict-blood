@@ -177,3 +177,35 @@ test "SQLite prove selects the shortest cycle-free witness" {
     assert !result.contains("::")
     assert !result.contains("LATERAL")
 }
+
+test "describe reports sorted public policy metadata and rejects unknown sessions" {
+    let sessions: Map<str,Session> = Map.new()
+    let source = "@table(\"docs\", id: \"text\") declare doc(Document); @context declare member(User,Group); declare $$limit: int; const $$edit = \"write\"; allow(User:a,$$edit,d) if doc(d); deny(User:b,\"read\",Document:d);"
+    let request = Request { id: "l",op: "load",sessionId: "s",policyVd: source,dialect: "sqlite" }
+    let _loaded = response(std.json.encode(request),false,mut sessions)
+    let query = "{\"id\":\"d\",\"op\":\"describe\",\"sessionId\":\"s\"}"
+    let result = response(query,false,mut sessions)
+    assert result.contains("\"protocolVersion\":1")
+    assert result.contains("\"dialect\":\"sqlite\"")
+    assert result.contains("\"profile\":\"authorization\"")
+    assert result.contains("\"tables\":[{\"tableName\":\"docs\",\"predicate\":\"doc\",\"columns\":[{\"name\":\"id\",\"sqlType\":\"text\"}]}]")
+    assert result.contains("\"contextPredicates\":[{\"predicate\":\"member\",\"argumentTypes\":[\"User\",\"Group\"]}]")
+    assert result.contains("\"globals\":[{\"name\":\"limit\",\"type\":\"int\"}]")
+    assert result.contains("\"predicates\":[\"allow\",\"authorize\",\"deny\",\"doc\",\"member\"]")
+    assert result.contains("\"entityTypes\":[\"Document\",\"Group\",\"User\"]")
+    assert result.contains("\"actions\":[\"read\",\"write\"]")
+    assert response(query,false,mut sessions).contains("\"ok\":true")
+    let missing = response(query.replace("\"s\"","\"other\""),false,mut sessions)
+    assert missing.contains("UNKNOWN_SESSION")
+}
+
+test "invalid field type includes JSON diagnostic" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"id\":\"x\",\"operation\":{\"kind\":\"sql.exists\",\"correlated\":\"resource\"}}\n")
+        run(false) ?? ()
+        let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert output.contains("\"id\":null")
+        assert output.contains("INVALID_JSON")
+        assert output.contains("expected")
+    }
+}

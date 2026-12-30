@@ -51,6 +51,8 @@ jobs:
           blood check
           blood lint
           blood build --dev -o bin/verdict-blood
+          blood build --dev --emit cdylib --emit-header bin/verdict.h --rt-prefix verdict_rt -o bin/libverdict.so
+          sh harness/ffi_smoke.sh
       - name: Install harness dependencies
         run: pnpm --dir harness install --frozen-lockfile --node-linker=hoisted
       - name: Harness lint, format, and unit tests

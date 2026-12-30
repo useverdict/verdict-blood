@@ -1,0 +1,128 @@
+namespace verdict
+
+priv const protocol_version: u32 = 1
+
+@derive(std.Json)
+priv struct DescribedColumn {
+    name: str
+    sqlType: str
+}
+
+@derive(std.Json)
+priv struct DescribedTable {
+    tableName: str
+    predicate: str
+    columns: Vec<DescribedColumn>
+}
+
+@derive(std.Json)
+priv struct DescribedContext {
+    predicate: str
+    argumentTypes: Vec<str>
+}
+
+@derive(std.Json)
+priv struct DescribedGlobal {
+    name: str
+    type: str
+}
+
+priv fn sorted_names(names: Set<str>) -> Vec<str> {
+    let items: Vec<str> = []
+    for name in names.items_view() {
+        items.push(name.clone())
+    }
+    items.sort()
+    items
+}
+
+priv fn collect_entities(atom: Atom, mut entities: Set<str>) {
+    for term in atom.args {
+        if entity(term.typ) {
+            entities.insert(term.typ.clone())
+        }
+    }
+    for term in atom.choices {
+        if entity(term.typ) {
+            entities.insert(term.typ.clone())
+        }
+    }
+}
+
+// Capture public names before specialization assigns internal variant names.
+priv fn metadata(policy: Policy) -> str {
+    let tables: Vec<str> = []
+    let contexts: Vec<str> = []
+    let globals: Vec<str> = []
+    let predicates: Set<str> = Set.new()
+    let entities: Set<str> = Set.new()
+    let actions: Set<str> = Set.new()
+    let authorization = policy.profile == "authorization"
+    if authorization {
+        predicates.insert("authorize")
+    }
+    for name in policy.globals.keys_view() {
+        let binding = policy.globals.get(name) ?? Term {}
+        if entity(binding.typ) {
+            entities.insert(binding.typ.clone())
+        }
+        if !binding.name.is_empty() {
+            globals.push(std.json.encode(DescribedGlobal { name: name[1..name.len()].clone(), type: binding.typ.clone() }))
+        }
+    }
+    for mapping in policy.mappings {
+        let head = mapping.head
+        predicates.insert(head.name.clone())
+        collect_entities(head,mut entities)
+        if mapping.context {
+            let types: Vec<str> = []
+            for arg in head.args {
+                types.push(arg.typ.clone())
+            }
+            contexts.push(std.json.encode(DescribedContext { predicate: head.name.clone(), argumentTypes: types }))
+        } else {
+            let columns: Vec<DescribedColumn> = []
+            for i in 0..mapping.columns.len() {
+                columns.push(DescribedColumn { name: mapping.columns[i].clone(), sqlType: mapping.physical[i].clone() })
+            }
+            tables.push(std.json.encode(DescribedTable { tableName: mapping.table.clone(), predicate: head.name.clone(), columns: columns }))
+        }
+    }
+    for rule in policy.rules {
+        let head = rule.head
+        predicates.insert(head.name.clone())
+        collect_entities(head,mut entities)
+        for atom in rule.body {
+            collect_entities(atom,mut entities)
+        }
+        if authorization && head.args.len() == 3 && one_of(["allow","deny"],head.name) {
+            let action = head.args[1].clone()
+            if action.name.starts_with("$") {
+                action = policy.globals.get(action.name) ?? Term {}
+            }
+            if action.typ == "string" && action.name.is_empty() {
+                actions.insert(action.value.clone())
+            }
+        }
+    }
+    tables.sort()
+    contexts.sort()
+    globals.sort()
+    let dialect = if policy.database == "sqlite" { "sqlite" } else { "postgres" }
+    let fields: Vec<str> = [
+        "\"protocolVersion\":$protocol_version",
+        "\"dialect\":\"$dialect\"",
+        "\"profile\":${std.json.encode(policy.profile)}",
+        "\"tables\":[${std.text.join(tables,",")}]",
+        "\"contextPredicates\":[${std.text.join(contexts,",")}]",
+        "\"globals\":[${std.text.join(globals,",")}]",
+        "\"predicates\":${std.json.encode(sorted_names(predicates))}",
+        "\"entityTypes\":${std.json.encode(sorted_names(entities))}",
+        "\"actions\":${std.json.encode(sorted_names(actions))}"
+    ]
+    std.text.join(fields,",")
+}
+
+priv fn describe(session: Session, id: str) -> str {
+    "{\"id\":${std.json.encode(id)},\"ok\":true,${session.description}}"
+}

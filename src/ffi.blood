@@ -1,0 +1,84 @@
+namespace verdict
+
+@export("verdict_protocol_version")
+pub fn verdict_protocol_version() -> u32 {
+    protocol_version
+}
+
+@export("verdict_session_free")
+pub fn verdict_session_free(handle: u64) -> i32 {
+    if std.hot.try_box_drop<Session>(handle) { 0 } else { -1 }
+}
+
+priv fn write_response(json: str, status: i32, mut buf: [u8], mut len: u64) -> i32 {
+    len = json.len()
+    if buf.len() < len {
+        return 1
+    }
+    for i in 0..len {
+        buf[i] = json.byte(i)
+    }
+    status
+}
+
+priv fn invalid_handle(mut buf: [u8], mut len: u64) -> i32 {
+    write_response("{\"ok\":false,\"error\":{\"code\":\"UNKNOWN_SESSION\",\"message\":\"invalid or busy handle\"}}",-1,mut buf,mut len)
+}
+
+priv fn invalid_json_response(detail: str) -> str {
+    let message = std.json.encode("invalid request: $detail")
+    "{\"id\":null,\"ok\":false,\"error\":{\"code\":\"INVALID_JSON\",\"message\":$message}}"
+}
+
+priv fn compiler_error(id: str, message: str, mut buf: [u8], mut len: u64) -> i32 {
+    let json = "{\"id\":${std.json.encode(id)},\"ok\":false,\"error\":{\"code\":\"COMPILE_ERROR\",\"message\":${std.json.encode(message)}}}"
+    write_response(json,-2,mut buf,mut len)
+}
+
+@export("verdict_session_load")
+pub fn verdict_session_load(req_json: [u8], mut out_handle: u64, mut out_buf: [u8], mut out_len: u64) -> i32 {
+    out_handle = 0
+    let req = std.json.decode_bytes<Request>(req_json) catch {
+        e => { return write_response(invalid_json_response(e.format()),-2,mut out_buf,mut out_len) }
+    }
+    let session = load(req) catch {
+        Problem.Invalid { message } => { return compiler_error(req.id,message,mut out_buf,mut out_len) }
+    }
+    // Publish a handle only once the caller can receive the success response.
+    let json = "{\"id\":${std.json.encode(req.id)},\"ok\":true}"
+    let status = write_response(json,0,mut out_buf,mut out_len)
+    if status != 0 {
+        return status
+    }
+    let .Ok(handle) = std.hot.try_box_new_shared(move session) else {
+        return write_response("{\"ok\":false,\"error\":{\"code\":\"HANDLE_ERROR\",\"message\":\"cannot allocate session\"}}",-3,mut out_buf,mut out_len)
+    }
+    out_handle = handle
+    0
+}
+
+@export("verdict_session_describe")
+pub fn verdict_session_describe(handle: u64, mut out_buf: [u8], mut out_len: u64) -> i32 {
+    let result = std.hot.try_with_box<Session,str>(handle) { session => describe(session,"") }
+    let .Some(json) = result else {
+        return invalid_handle(mut out_buf,mut out_len)
+    }
+    write_response(json,0,mut out_buf,mut out_len)
+}
+
+@export("verdict_session_compile")
+pub fn verdict_session_compile(handle: u64, req_json: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 {
+    let req = std.json.decode_bytes<Request>(req_json) catch {
+        e => { return write_response(invalid_json_response(e.format()),-2,mut out_buf,mut out_len) }
+    }
+    let result = std.hot.try_with_box_mut<Session,Result<str,Problem>>(handle) { session =>
+        try compile(mut session,req)
+    }
+    let .Some(response) = result else {
+        return invalid_handle(mut out_buf,mut out_len)
+    }
+    match response {
+        .Ok(json) => write_response(json,0,mut out_buf,mut out_len)
+        .Err(Problem.Invalid { message }) => compiler_error(req.id,message,mut out_buf,mut out_len)
+    }
+}
