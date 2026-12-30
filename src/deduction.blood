@@ -1,0 +1,103 @@
+namespace verdict
+
+priv struct Source {
+    types: Vec<str>
+    physical: Vec<str>
+    key: str = ""
+    rules: Vec<Rule> = []
+}
+
+// Specialization and cycle detection use only logical rules and slot types.
+priv struct Deduction {
+    proof: bool = false
+    needs_decision: bool = false
+    sources: Map<str,Source> = Map.new()
+    dependencies: Map<str,Vec<str>> = Map.new()
+}
+
+priv fn component(graph: Map<str,Vec<str>>, root: str) -> Vec<str> {
+    let group: Vec<str> = [root.clone()]
+    let reachable = closure(graph,root)
+    for k in graph.keys_view() {
+        if k != root && reachable.contains(k) && closure(graph,k).contains(root) {
+            group.push(k.clone())
+        }
+    }
+    group
+}
+
+// Slice the rule graph by known string arguments before finding cycles.
+priv struct Demand {
+    relation: str
+    values: Vec<str>
+}
+
+priv fn state(mut graph: Deduction, policy: Policy, demand: Demand) -> str {
+    let id = "${demand.relation}:${std.json.encode(demand.values)}"
+    if !graph.sources.contains(id) {
+        let source = source_for(policy,demand.relation)
+        graph.sources.insert(id.clone(),source.clone())
+        let edges: Vec<str> = []
+        for rule in policy.rules {
+            if key(rule.head) != demand.relation {
+                continue
+            }
+            if graph.proof && (rule.body.any { a => a.neg || !a.op.is_empty() }) {
+                graph.needs_decision = true
+                continue
+            }
+            let known: Map<str,str> = Map.new()
+            let compatible = true
+            for i in 0..rule.head.args.len() {
+                let value = demand.values[i]
+                let t = rule.head.args[i]
+                if !value.is_empty() {
+                    if t.literal && (t.typ != "string" || t.value != value) {
+                        compatible = false
+                    }
+                    if variable(t) {
+                        known.insert(t.name.clone(),value.clone())
+                    }
+                }
+            }
+            if !compatible {
+                continue
+            }
+            let r = rule.clone()
+            for j in 0..r.body.len() {
+                let a = r.body[j].clone()
+                if !a.op.is_empty() {
+                    continue
+                }
+                let values: Vec<str> = []
+                for t in a.args {
+                    values.push(if t.literal && t.typ == "string" { t.value.clone() } else { known.get(t.name) ?? "" })
+                }
+                let child = state(mut graph,policy,Demand { relation: key(a),values: values })
+                edges.push(child.clone())
+                a.name = child
+                r.body.replace(j,a) ?? { continue }
+            }
+            source.rules.push(r)
+        }
+        graph.dependencies.insert(id.clone(),edges)
+        graph.sources.insert(id.clone(),source)
+    }
+    id
+}
+
+priv fn source_for(policy: Policy, k: str) -> Source {
+    let types = policy.types.get(k) ?? []
+    let casts: Vec<str> = []
+    for t in types {
+        casts.push(native(t))
+    }
+    if policy.storage.lookup(k) is .Some(storage) {
+        for i in 0..casts.len() {
+            if !storage[i].is_empty() {
+                casts.replace(i,storage[i].clone()) ?? ""
+            }
+        }
+    }
+    Source { key: k.clone(),types: types,physical: casts }
+}
