@@ -27,6 +27,10 @@ priv fn state(mut plan: Plan, policy: Policy, demand: Demand) -> str {
             if key(rule.head) != demand.relation {
                 continue
             }
+            if plan.proof && (rule.body.any { a => a.neg || !a.op.is_empty() }) {
+                plan.needs_decision = true
+                continue
+            }
             let known: Map<str,str> = Map.new()
             let compatible = true
             for i in 0..rule.head.args.len() {
@@ -206,7 +210,6 @@ priv fn premise(mut plan: Plan, policy: Policy, a: Atom, vars: Map<str,Field>) -
 priv struct Binding {
     row: Branch = Branch {}
     vars: Map<str,Field> = Map.new()
-    paths: Vec<str> = []
 }
 
 priv fn extend(mut binding: Binding, a: Atom, child: Branch, dialect: Dialect) {
@@ -232,8 +235,8 @@ priv fn extend(mut binding: Binding, a: Atom, child: Branch, dialect: Dialect) {
             binding.row.guards.push(guard.clone())
         }
     }
-    if !child.steps.is_empty() {
-        binding.paths.push(child.steps.clone())
+    for fact in child.facts {
+        binding.row.facts.push(fact.clone())
     }
     for i in 0..a.args.len() {
         let t = a.args[i]
@@ -342,7 +345,6 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
 priv fn finish_rule(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: Vec<Field>, binding: Binding) -> Branch fails { Problem } {
     let vars = binding.vars.clone()
     let row = binding.row.clone()
-    let paths = binding.paths
     loop {
         let before = vars.len()
         for a in r.body {
@@ -399,12 +401,13 @@ priv fn finish_rule(mut plan: Plan, policy: Policy, target: Source, r: Rule, inp
         if plan.proof {
             let physical = if target.types[i].is_empty() { v.physical.clone() } else { target.physical[i].clone() }
             v.sql = project(v,physical,plan.dialect)
+            v.physical = physical
+            v.default_collation = true
             head.push(v)
         }
     }
     if plan.proof {
-        let fact = proof_fact(target.key,head,plan.dialect)
-        row.steps = proof_history(mut row,paths,fact,plan.dialect)?
+        row.facts.push(ProofFact { key: target.key.clone(),fields: head })
     }
     row
 }
@@ -452,7 +455,7 @@ priv fn base(mut plan: Plan, policy: Policy, source: Source, inputs: Vec<Field>)
     for row in mut rows {
         bind_row(mut row,inputs,plan.dialect)
         if plan.proof {
-            row.steps = proof_append("",proof_fact(source.key,row.fields,plan.dialect),plan.dialect)
+            row.facts.push(ProofFact { key: source.key.clone(),fields: row.fields.clone() })
         }
     }
     rows
@@ -470,7 +473,7 @@ priv fn seeds(mut plan: Plan, policy: Policy, node: Source, group: Vec<str>, inp
     rows
 }
 
-priv fn walk_select(row: Branch, node: Source, tag: str, dialect: Dialect, schema: bool) -> str {
+priv fn walk_columns(row: Branch, node: Source, tag: str, dialect: Dialect, schema: bool) -> Vec<str> {
     let columns: Vec<str> = []
     if !tag.is_empty() {
         columns.push("$tag AS branch")
@@ -480,22 +483,21 @@ priv fn walk_select(row: Branch, node: Source, tag: str, dialect: Dialect, schem
         col.default_collation = !schema
         columns.push("${project(col,node.physical[i],dialect)} AS c$i")
     }
-    if !row.steps.is_empty() {
-        columns.push("${row.steps} AS steps")
-    }
+    columns
+}
+
+priv fn walk_select(row: Branch, node: Source, tag: str, dialect: Dialect, schema: bool) -> str {
+    let columns = walk_columns(row,node,tag,dialect,schema)
     select_sql(row,std.text.join(columns,", "))
 }
 
-priv fn walk_row(node: Source, name: str, tag: str, proof: bool) -> Branch {
+priv fn walk_row(node: Source, name: str, tag: str) -> Branch {
     let row = Branch { sources: [name.clone()] }
     for i in 0..node.types.len() {
         row.fields.push(field(node,name,i))
     }
     if !tag.is_empty() {
         row.checks.push("$name.branch = $tag")
-    }
-    if proof {
-        row.steps = "$name.steps"
     }
     row
 }
@@ -580,7 +582,11 @@ priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) ->
         build_walk(mut plan,policy,group,name,inputs,reverse)?
         plan.walks.insert(cache_key,name.clone())
     }
-    let walk = walk_row(source,name,if group.len() > 1 { "0" } else { "" },plan.proof)
+    let walk = walk_row(source,name,if group.len() > 1 { "0" } else { "" })
+    if plan.proof {
+        let empty = proof_empty_path(plan.dialect)
+        walk.facts = [ProofFact { path: plan.witnesses.get(name) ?? empty }]
+    }
     order_walk(mut walk,plan.dialect,name)
     for col in mut walk.fields {
         col.default_collation = !policy.schema
@@ -603,10 +609,12 @@ priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) ->
     [walk]
 }
 
+// PostgreSQL permits a single reference to the working table per step.
 priv fn build_walk(mut plan: Plan, policy: Policy, group: Vec<str>, name: str, inputs: Vec<Field>, reverse: u64) fails { Problem } {
     let id = group[0]
     let start: Vec<str> = []
     let steps: Vec<str> = []
+    let edges: Vec<ProofEdge> = []
     let step_rows: Vec<Branch> = []
     let step_nodes: Vec<Source> = []
     let tags: Vec<str> = []
@@ -615,7 +623,7 @@ priv fn build_walk(mut plan: Plan, policy: Policy, group: Vec<str>, name: str, i
         let tag = if group.len() > 1 { "$i" } else { "" }
         // Keep the invariant constraint visible to the recursive planner.
         // Its selectivity guides the choice of an indexed edge lookup.
-        plan.working.insert(group[i].clone(),walk_row(node,name,tag,plan.proof))
+        plan.working.insert(group[i].clone(),walk_row(node,name,tag))
     }
     for i in 0..group.len() {
         let node = plan.sources.get(group[i]) ?? { fail .Invalid { message: "missing node" } }
@@ -631,6 +639,9 @@ priv fn build_walk(mut plan: Plan, policy: Policy, group: Vec<str>, name: str, i
             start.push(walk_select(seed,node,tag,plan.dialect,policy.schema))
         } else {
             for row in seeds(mut plan,policy,node,group,demand)? {
+                if plan.proof {
+                    edges.push(ProofEdge { row: row.clone(),node: node.clone(),tag: tag.clone() })
+                }
                 start.push(walk_select(row,node,tag,plan.dialect,policy.schema))
             }
         }
@@ -668,18 +679,21 @@ priv fn build_walk(mut plan: Plan, policy: Policy, group: Vec<str>, name: str, i
         for cast in node.physical {
             seed.fields.push(Field { physical: cast.clone(),sql: typed_null(cast,plan.dialect) })
         }
-        if plan.proof {
-            seed.steps = empty_proof(plan.dialect)
-        }
         start.push(walk_select(seed,node,if group.len() > 1 { "0" } else { "" },plan.dialect,policy.schema))
     }
     for i in 0..step_rows.len() {
         let row = step_rows[i]
+        if plan.proof {
+            edges.push(ProofEdge { row: row.clone(),node: step_nodes[i].clone(),tag: tags[i].clone(),recursive: true })
+        }
         prepare_step(mut row,plan.dialect,name,step_rows.len())
         steps.push(walk_select(row,step_nodes[i],tags[i],plan.dialect,policy.schema))
     }
     let sql = walk_sql(plan.dialect,name,start,steps)?
     plan.ctes.push("$name AS (\n$sql\n)")
+    if plan.proof && !edges.is_empty() {
+        proof_walk(mut plan,name,edges,policy.schema)?
+    }
 }
 
 priv fn root(mut plan: Plan, policy: Policy, k: str, inputs: Vec<Field>, values: Vec<str>) -> Vec<Branch> fails { Problem } {

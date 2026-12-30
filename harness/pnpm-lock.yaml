@@ -11,6 +11,9 @@ importers:
       '@useverdict/conformance':
         specifier: ^0.2.1
         version: 0.2.1
+      '@useverdict/oracle':
+        specifier: 0.2.0
+        version: 0.2.0
       pg:
         specifier: ^8.16.3
         version: 8.23.1

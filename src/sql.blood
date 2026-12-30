@@ -67,6 +67,8 @@ priv struct Source {
 priv struct Plan {
     dialect: Dialect
     proof: bool = false
+    needs_decision: bool = false
+    witnesses: Map<str,str> = Map.new()
     decision: bool = false
     guards: Map<str,str> = Map.new()
     context: SqlContext
@@ -127,7 +129,7 @@ priv struct Branch {
     cast_keys: Set<str> = Set.new()
     ordered: Set<str> = Set.new()
     guards: Vec<str> = []
-    steps: str = ""
+    facts: Vec<ProofFact> = []
 }
 
 // Aliases are unique per scan. A source shared by every alternative
@@ -532,32 +534,25 @@ priv fn proof_fact(k: str, fields: Vec<Field>, dialect: Dialect) -> str {
     }
 }
 
-priv fn proof_append(path: str, fact: str, dialect: Dialect) -> str {
+priv fn proof_array(items: str, dialect: Dialect) -> str {
     match dialect {
-        .Postgres => postgres_proof_append(path,fact)
-        .Sqlite => sqlite_proof_append(path,fact)
+        .Postgres => "ARRAY[$items]"
+        .Sqlite => "json_array($items)"
     }
 }
 
-priv fn proof_result(dialect: Dialect, prefix: str, goal: str, guard: str) -> str {
+priv fn proof_empty_path(dialect: Dialect) -> str {
     match dialect {
-        .Postgres => postgres_proof_result(prefix,goal,guard)
-        .Sqlite => sqlite_proof_result(prefix,goal,guard)
+        .Postgres => "ARRAY[]::jsonb[]"
+        .Sqlite => "'[]'"
     }
 }
 
-priv fn proof_history(mut row: Branch, paths: Vec<str>, fact: str, dialect: Dialect) -> str fails { Problem } {
-    let path = match dialect {
-        .Postgres => postgres_proof_path(paths)
-        .Sqlite => sqlite_proof_path(paths)?
+priv fn proof_result(dialect: Dialect, prefix: str, goal: str, guard: str, rank: bool) -> str {
+    match dialect {
+        .Postgres => postgres_proof_result(prefix,goal,guard,rank)
+        .Sqlite => sqlite_proof_result(prefix,goal,guard,rank)
     }
-    if !path.is_empty() {
-        match dialect {
-            .Postgres => postgres_proof_guard(mut row,paths,fact)
-            .Sqlite => sqlite_proof_guard(mut row,paths,fact)
-        }
-    }
-    proof_append(path,fact,dialect)
 }
 
 priv fn difference(dialect: Dialect, allow: str, deny: str, columns: str, multiline: bool) -> str {

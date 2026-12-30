@@ -31,7 +31,7 @@ for (let i = 0; i < args.length; i++) {
   else if (a === "--skip-build") skipBuild = true;
   else if (a === "--help") {
     console.log(
-      "Usage: node harness/score.mjs [--suite scenarios|quality|snapshots|fanout|level1|level2|negative] [--dialect pg|sqlite] [--seeds N] [--update-snapshots] [--skip-build] [--postgres-url URL] [--conformance-cli PATH] [--json]",
+      "Usage: node harness/score.mjs [--suite scenarios|quality|snapshots|fanout|prove-fanout|level1|level2|negative] [--dialect pg|sqlite] [--seeds N] [--update-snapshots] [--skip-build] [--postgres-url URL] [--conformance-cli PATH] [--json]",
     );
     process.exit(0);
   } else if (
@@ -42,9 +42,16 @@ for (let i = 0; i < args.length; i++) {
   else throw Error(`Unknown or incomplete argument: ${a}`);
 }
 if (
-  !["scenarios", "quality", "snapshots", "fanout", "level1", "level2", "negative"].includes(
-    values.suite,
-  ) ||
+  ![
+    "scenarios",
+    "quality",
+    "snapshots",
+    "fanout",
+    "prove-fanout",
+    "level1",
+    "level2",
+    "negative",
+  ].includes(values.suite) ||
   !["pg", "sqlite"].includes(values.dialect) ||
   !/^[1-9]\d*$/.test(values.seeds)
 )
@@ -70,9 +77,26 @@ const postgresUrl = values["postgres-url"] ?? process.env.VERDICT_PG_TEST_URL;
 const quality = values.suite === "quality";
 const fanout = values.suite === "fanout";
 
+if (values.suite === "prove-fanout") {
+  const { runProve } = await import("./prove.mjs");
+  const report = await runProve({
+    compilerPath,
+    postgresUrl,
+    dialect: values.dialect,
+    seeds: Number(values.seeds),
+  });
+  console.log(JSON.stringify(report, null, json ? 0 : 2));
+  process.exit(0);
+}
+
 async function snapshots() {
   const { scenarios } = await import(resolve(dirname(values["conformance-cli"]), "scenarios.js"));
-  const bundles = scenarios(values.dialect);
+  const { proveFixtures } = await import("./prove.mjs");
+  const scenariosList = scenarios(values.dialect);
+  const bundles = [
+    ...scenariosList,
+    ...proveFixtures(values.dialect).map((bundle) => ({ ...bundle, groundFacts: [] })),
+  ];
   const dir = resolve(root, "harness/sql-snapshots", values.dialect);
   const worker = spawnSync(
     process.execPath,
@@ -91,7 +115,11 @@ async function snapshots() {
       maxBuffer: 32 * 1024 * 1024,
     },
   );
-  if (worker.status !== 0) throw worker.error ?? Error(worker.stderr);
+  if (worker.status !== 0 || !worker.stdout.trim())
+    throw (
+      worker.error ??
+      Error(worker.stderr || `Snapshot worker exited: ${worker.status}, ${worker.signal}`)
+    );
   const responses = worker.stdout.trim().split("\n").map(JSON.parse);
   if (responses.length !== bundles.length) throw Error("Incomplete scenario output");
   const files = new Map();
@@ -103,7 +131,8 @@ async function snapshots() {
     const content =
       operations.map((op) => `-- op: ${op.id} | params: ${op.params}\n${op.sql}`).join("\n\n") +
       "\n";
-    files.set(bundle.seed + ".sql", content);
+    const file = i < scenariosList.length ? bundle.seed + ".sql" : "prove-fanout.sql";
+    files.set(file, (files.get(file) ?? "") + content);
   }
   if (update) mkdirSync(dir, { recursive: true });
   const issues = [];

@@ -13,6 +13,7 @@ const opt = (name, fallback) => {
 const negative = args.includes("--negative-stdio");
 const dialect = opt("--dialect", "pg");
 const compiler = opt("--compiler");
+const benchmark = args.includes("--benchmark-proofs");
 const snapshots = args.includes("--snapshots");
 const qualityLog = opt("--quality-log");
 if (!compiler || (!negative && (!args.includes("--stdio") || !["pg", "sqlite"].includes(dialect))))
@@ -108,6 +109,13 @@ async function database(bundle) {
   };
   const tables = bundle.physicalTables?.length ? bundle.physicalTables : canonicalTables(bundle);
   try {
+    if (
+      client &&
+      benchmark &&
+      Math.floor(Number((await exec("SHOW server_version_num"))[0].server_version_num) / 10000) !==
+        18
+    )
+      throw Error("Expected PostgreSQL 18");
     if (client) await exec("SET TIME ZONE 'UTC'");
     for (const t of tables) {
       await exec(
@@ -263,15 +271,20 @@ async function execute(db, plan, operation) {
       ? `SELECT ${fields}, ${sql} FROM (${domain}) AS c`
       : `SELECT ${fields} FROM (${domain}) AS c WHERE ${sql}`;
   }
+  const start = performance.now();
   const rows = await db.exec(sql, params);
-  const explain = await explainPlan(db, sql, params);
+  const executionMs = performance.now() - start;
+  const explain =
+    benchmark && dialect === "pg"
+      ? await db.exec("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, params)
+      : await explainPlan(db, sql, params);
   let result;
   if (plan.resultKind === "proof") {
     const row = rows[0];
     if (!row) throw Error("missing proof result");
     const value = Boolean(row.value);
     const steps = dialect === "sqlite" ? JSON.parse(row.steps) : row.steps;
-    if (!Array.isArray(steps) || value !== steps.length > 0) throw Error("invalid proof witness");
+    if (!Array.isArray(steps) || (!value && steps.length > 0)) throw Error("invalid proof witness");
     result = { kind: "proof", value, steps };
   } else if (plan.resultKind === "boolean") {
     const v = rows[0] && Object.values(rows[0])[0];
@@ -318,6 +331,7 @@ async function execute(db, plan, operation) {
   return {
     result,
     telemetry: {
+      ...(benchmark ? { executionMs } : {}),
       compileMicros: plan.compileMicros,
       sql: [sql],
       paramCount: params.length,

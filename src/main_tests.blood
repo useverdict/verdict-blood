@@ -143,8 +143,9 @@ test "prove returns a grounded path and rejects cycles" {
     let op = Operation { kind: "prove",relation: "path",terms: [Ground { kind: "int",value: .Str("1") },Ground { kind: "int",value: .Str("2") }] }
     let result = compile(mut session,Request { operation: op })?
     assert result.contains("resultKind\":\"proof")
-    assert result.contains("ANY(")
-    assert result.contains("ORDER BY cardinality")
+    assert result.contains(" AS depth")
+    assert !result.contains("ANY(")
+    assert !result.contains("ORDER BY cardinality")
 }
 
 test "prove returns an empty witness for an absent predicate" {
@@ -170,9 +171,10 @@ test "SQLite prove selects the shortest cycle-free witness" {
     let session = load(Request { dialect: "sqlite",policyVd: "edge(1,2); edge(2,1); path(x,y) if edge(x,y); path(x,z) if path(x,y) and edge(y,z);" })?
     let op = Operation { kind: "prove",relation: "path",terms: [Ground { kind: "int",value: .Str("1") },Ground { kind: "int",value: .Str("2") }] }
     let result = compile(mut session,Request { operation: op })?
-    assert result.contains("NOT EXISTS (")
-    assert result.contains("SELECT 1 FROM json_each(")
-    assert result.contains("ORDER BY json_array_length(steps), steps LIMIT 1")
+    assert result.contains("WITH RECURSIVE")
+    assert result.contains(" AS depth")
+    assert !result.contains("SELECT 1 FROM json_each(")
+    assert !result.contains("ORDER BY json_array_length(steps)")
     assert result.contains("json_object(")
     assert !result.contains("::")
     assert !result.contains("LATERAL")

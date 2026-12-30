@@ -115,12 +115,11 @@ priv fn postgres_proof_path(paths: Vec<str>) -> str {
     if paths.len() < 2 {
         return path
     }
-    "ARRAY(SELECT step FROM unnest($path) WITH ORDINALITY AS history(step, position) GROUP BY step ORDER BY min(position))"
+    "ARRAY(SELECT history.steps[n] FROM (SELECT $path AS steps) AS history CROSS JOIN generate_subscripts(history.steps,1) AS n GROUP BY history.steps[n] ORDER BY min(n))"
 }
 
-priv fn postgres_proof_append(path: str, fact: str) -> str {
-    let prior = if path.is_empty() { "NULL::jsonb[]" } else { path.clone() }
-    "array_append($prior,$fact)"
+priv fn postgres_proof_collect(fragments: str) -> str {
+    "SELECT array_agg(step ORDER BY position) FROM (SELECT part[n] AS step, min(ARRAY[-pos,n]) AS position FROM ($fragments) AS parts CROSS JOIN generate_subscripts(part,1) AS n GROUP BY part[n]) AS ordered"
 }
 
 priv fn postgres_proof_fact(name: str, fields: Vec<Field>) -> str {
@@ -140,14 +139,13 @@ priv fn postgres_proof_fact(name: str, fields: Vec<Field>) -> str {
     "jsonb_build_object('predicate','$name','terms',jsonb_build_array(${std.text.join(terms,", ")}))"
 }
 
-priv fn postgres_proof_result(prefix: str, goal: str, guard: str) -> str {
-    let best = "SELECT steps FROM ($goal) AS paths$guard ORDER BY cardinality(steps), steps LIMIT 1"
+priv fn postgres_proof_result(prefix: str, goal: str, guard: str, rank: bool) -> str {
+    let best = "SELECT steps FROM ($goal) AS paths$guard"
+    if rank {
+        best.push(" ORDER BY cardinality(steps) = 0, cardinality(steps), steps LIMIT 1")
+    }
     let sql = "${prefix}SELECT steps IS NOT NULL AS value, COALESCE(array_to_json(steps),'[]'::json) AS steps FROM (SELECT ($best) AS steps) AS proof"
     sql
-}
-
-priv fn postgres_proof_guard(mut row: Branch, paths: Vec<str>, fact: str) {
-    row.checks.push("NOT ($fact = ANY(${std.text.join(paths," || ")}))")
 }
 
 priv fn postgres_membership(plan: Plan, sql: str, paired: bool) -> str {

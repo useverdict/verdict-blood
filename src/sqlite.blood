@@ -244,11 +244,8 @@ priv fn sqlite_proof_path(paths: Vec<str>) -> str fails { Problem } {
     "(SELECT json_group_array(json(step)) FROM (SELECT step FROM ($history) AS history GROUP BY step ORDER BY min(position)) AS ordered)"
 }
 
-priv fn sqlite_proof_append(path: str, fact: str) -> str {
-    if path.is_empty() {
-        return "json_array($fact)"
-    }
-    return "json_insert($path,'$[#]',$fact)"
+priv fn sqlite_proof_collect(fragments: str) -> str {
+    "SELECT json_group_array(json(step)) FROM (SELECT value AS step FROM ($fragments) AS parts CROSS JOIN json_each(part) GROUP BY value ORDER BY min(printf('%010d:%010d',2147483647-pos,key))) AS ordered"
 }
 
 priv fn sqlite_proof_fact(name: str, fields: Vec<Field>) -> str {
@@ -259,16 +256,13 @@ priv fn sqlite_proof_fact(name: str, fields: Vec<Field>) -> str {
     "json_object('predicate','$name','terms',json_array(${std.text.join(terms,", ")}))"
 }
 
-priv fn sqlite_proof_result(prefix: str, goal: str, guard: str) -> str {
-    let best = "SELECT steps FROM ($goal) AS paths$guard ORDER BY json_array_length(steps), steps LIMIT 1"
+priv fn sqlite_proof_result(prefix: str, goal: str, guard: str, rank: bool) -> str {
+    let best = "SELECT steps FROM ($goal) AS paths$guard"
+    if rank {
+        best.push(" ORDER BY json_array_length(steps) = 0, json_array_length(steps), steps LIMIT 1")
+    }
     let sql = "${prefix}SELECT steps IS NOT NULL AS value, COALESCE(steps,'[]') AS steps FROM (SELECT ($best) AS steps) AS proof"
     sql
-}
-
-priv fn sqlite_proof_guard(mut row: Branch, paths: Vec<str>, fact: str) {
-    for premise in paths {
-        row.checks.push("NOT EXISTS (SELECT 1 FROM json_each($premise) WHERE value = $fact)")
-    }
 }
 
 priv fn sqlite_query(branches: Vec<str>, types: Vec<str>, tagged: bool) -> str {
