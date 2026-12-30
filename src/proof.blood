@@ -1,6 +1,200 @@
 namespace verdict
 
 // Keep native columns for joins. Only the witness carries logical type tags.
+priv struct ProofFact {
+    key: str = ""
+    fields: Vec<Field> = []
+    path: str = ""
+}
+
+priv fn proof_steps(facts: Vec<ProofFact>, dialect: Dialect) -> str fails { Problem } {
+    let paths: Vec<str> = []
+    let predicates: Set<str> = Set.new()
+    let distinct = true
+    for fact in facts {
+        if !fact.path.is_empty() || !predicates.insert(fact.key.split("#")[0].split("/")[0].clone()) {
+            distinct = false
+        }
+    }
+    if distinct {
+        for fact in facts {
+            paths.push(proof_fact(fact.key,fact.fields,dialect))
+        }
+        let items = std.text.join(paths,", ")
+        return proof_array(items,dialect)
+    }
+    for fact in facts {
+        if !fact.path.is_empty() {
+            paths.push(fact.path.clone())
+        } else {
+            let item = proof_fact(fact.key,fact.fields,dialect)
+            paths.push(proof_array(item,dialect))
+        }
+    }
+    match dialect {
+        .Postgres => postgres_proof_path(paths)
+        .Sqlite => sqlite_proof_path(paths)?
+    }
+}
+
+// Keep the selected rule's native values until its witness is requested.
+priv struct ProofProjection {
+    columns: Vec<str> = []
+    padding: Vec<str> = []
+    facts: Vec<ProofFact> = []
+}
+
+// Each rule owns a range of native slots. Typed padding keeps unrelated
+// alternatives from coercing each other's values in the edge union.
+priv fn proof_projection(facts: Vec<ProofFact>, alias: str, offset: u64, dialect: Dialect) -> ProofProjection {
+    let result = ProofProjection { facts: facts.clone() }
+    for fact in mut result.facts {
+        if !fact.path.is_empty() {
+            let slot = "v${result.columns.len()+offset}"
+            result.columns.push("${fact.path} AS $slot")
+            let null = empty_proof(dialect)
+            result.padding.push("$null AS $slot")
+            fact.path = "$alias.$slot"
+        }
+        for field in mut fact.fields {
+            let slot = "v${result.columns.len()+offset}"
+            result.columns.push("${project(field,field.physical,dialect)} AS $slot")
+            let null = typed_null(field.physical,dialect)
+            result.padding.push("$null AS $slot")
+            field.sql = "$alias.$slot"
+        }
+    }
+    result
+}
+
+priv fn proof_candidate(row: Branch, dialect: Dialect) -> str fails { Problem } {
+    let winner = proof_projection(row.facts,"winner",0,dialect)
+    let sql = select_sql(row,std.text.join(winner.columns,", "))
+    let path = proof_steps(winner.facts,dialect)?
+    "SELECT $path AS steps FROM ($sql LIMIT 1) AS winner"
+}
+
+priv struct ProofEdge {
+    row: Branch
+    node: Source
+    tag: str
+    recursive: bool = false
+}
+
+priv fn walk_keys(node: Source, alias: str, prefix: str, tagged: bool) -> str {
+    let cols: Vec<str> = []
+    if tagged {
+        cols.push(if prefix == "c" { "$alias.branch" } else { "$alias.pbranch" })
+    }
+    for i in 0..node.types.len() {
+        cols.push("$alias.$prefix$i")
+    }
+    std.text.join(cols,", ")
+}
+
+priv fn walk_match(node: Source, left: str, right: str, prefix: str, tagged: bool) -> str {
+    let checks: Vec<str> = []
+    if tagged {
+        checks.push(if prefix == "c" { "$left.branch = $right.branch" } else { "$left.branch = $right.pbranch" })
+    }
+    for i in 0..node.types.len() {
+        checks.push("$left.c$i = $right.$prefix$i")
+    }
+    std.text.join(checks," AND ")
+}
+
+// A shortest derivation never visits a key twice. Bound the native depth
+// pass by the size of the fixed point, then retain one predecessor per key.
+priv fn proof_walk(mut plan: Plan, name: str, rules: Vec<ProofEdge>, schema: bool) fails { Problem } {
+    let node = rules[0].node
+    let tagged = !rules[0].tag.is_empty()
+    let levels = "${name}_levels"
+    let parents = "${name}_parents"
+    let edges: Vec<str> = []
+    let seeds: Vec<str> = []
+    let steps: Vec<str> = []
+    let cases: Vec<str> = []
+    let multi = plan.dialect is .Postgres && rules.filter({ rule => rule.recursive }).len() > 1
+    check_compound(plan.dialect,rules.len())?
+    let projections: Vec<ProofProjection> = []
+    let offset: u64 = 0
+    for rule in rules {
+        let facts = rule.row.facts.clone()
+        // The edge already projects the head as its logical key.
+        let head = facts.pop() ?? { fail .Invalid { message: "missing proof head" } }
+        let payload = proof_projection(facts,"picked",offset,plan.dialect)
+        offset += payload.columns.len()
+        for j in 0..head.fields.len() {
+            let field = head.fields[j].clone()
+            field.sql = "picked.c$j"
+            head.fields.replace(j,field) ?? Field {}
+        }
+        payload.facts.push(head)
+        projections.push(payload)
+    }
+    for i in 0..rules.len() {
+        let rule = rules[i]
+        let row = rule.row
+        let columns = walk_columns(row,rule.node,rule.tag,plan.dialect,schema)
+        let key_columns = std.text.join(columns,", ")
+        if rule.recursive {
+            let step = row.clone()
+            step.checks.push("$name.depth + 1 < (SELECT count(*) FROM $name)")
+            if multi {
+                step.sources = step.sources.filter { source => source != name }
+            } else {
+                step.sources = step.sources.map { source => if source == name { "$levels AS $name" } else { source.clone() } }
+            }
+            steps.push(select_sql(step,"$key_columns, $name.depth + 1 AS depth"))
+        } else {
+            seeds.push(select_sql(row,"$key_columns, 0 AS depth"))
+        }
+        if tagged {
+            let prior = if rule.recursive { "$name.branch" } else { "NULL" }
+            columns.push("$prior AS pbranch")
+        }
+        for j in 0..node.types.len() {
+            let prior = if rule.recursive { "$name.c$j" } else { typed_null(node.physical[j],plan.dialect) }
+            columns.push("$prior AS p$j")
+        }
+        columns.push("$i AS rule_id")
+        for j in 0..projections.len() {
+            let slots = if i == j { projections[j].columns.clone() } else { projections[j].padding.clone() }
+            for value in slots {
+                columns.push(value.clone())
+            }
+        }
+        cases.push("WHEN $i THEN ${proof_steps(projections[i].facts,plan.dialect)?}")
+        edges.push(select_sql(row,std.text.join(columns,", ")))
+    }
+    let keys = walk_keys(node,"e","c",tagged)
+    let match_parent = walk_match(node,"d","e","p",tagged)
+    let ordering = walk_keys(node,"e","p",tagged)
+    if seeds.is_empty() {
+        return
+    }
+    // The first walk establishes reachability. The second keeps only
+    // (key, depth) pairs. Every chosen parent has strictly smaller depth.
+    let depth = walk_sql(plan.dialect,"$levels AS $name",seeds,steps)?
+    let links = std.text.join(edges,"\nUNION ALL\n")
+    let ranked = walk_keys(node,"d","c",tagged)
+    let ranks = "SELECT $ranked, min(depth) AS depth FROM $levels AS d GROUP BY $ranked"
+    plan.ctes.push("$parents AS (WITH RECURSIVE $levels AS (\n$depth\n) SELECT e.*, row_number() OVER (PARTITION BY $keys ORDER BY e.p0 IS NOT NULL, d.depth, e.rule_id, $ordering) AS choice FROM ($links) AS e LEFT JOIN ($ranks) AS d ON $match_parent)")
+    // Follow one parent chain for the selected goal. Format the native
+    // columns after the walk and retain each fact at its first occurrence.
+    let trail = "${name}_trail"
+    let root = walk_match(node,"e",name,"c",tagged)
+    let next = walk_match(node,"e","t","p",tagged)
+    let prior = walk_keys(node,"e","p",tagged)
+    let route = "WITH RECURSIVE $trail AS (SELECT $keys, $prior, 0 AS pos FROM $parents AS e WHERE e.choice = 1 AND $root UNION ALL SELECT $keys, $prior, t.pos + 1 FROM $trail AS t JOIN $parents AS e ON $next WHERE e.choice = 1)"
+    let fragments = "SELECT t.pos, CASE picked.rule_id ${std.text.join(cases," ")} END AS part FROM $trail AS t JOIN $parents AS picked ON ${walk_match(node,"picked","t","c",tagged)} WHERE picked.choice = 1"
+    let collect = match plan.dialect {
+        .Postgres => postgres_proof_collect(fragments)
+        .Sqlite => sqlite_proof_collect(fragments)
+    }
+    plan.witnesses.insert(name.clone(),"($route $collect)")
+}
+
 // Share one bind per goal position across compatible alternatives.
 priv fn proof_variants(policy: Policy, op: Operation, name: str, mut casts: Vec<str>) -> Vec<str> {
     let arity = op.terms.len()
@@ -28,7 +222,7 @@ priv fn proof_variants(policy: Policy, op: Operation, name: str, mut casts: Vec<
     keys
 }
 
-priv fn proof_goal(mut plan: Plan, policy: Policy, op: Operation, keys: Vec<str>, casts: Vec<str>, authorize: bool, denied: bool) -> str fails { Problem } {
+priv fn proof_goal(mut plan: Plan, policy: Policy, op: Operation, keys: Vec<str>, casts: Vec<str>, authorize: bool, denied: bool, mut alternatives: u64) -> str fails { Problem } {
     let branches: Vec<str> = []
     for k in keys {
         let inputs: Vec<Field> = []
@@ -39,17 +233,21 @@ priv fn proof_goal(mut plan: Plan, policy: Policy, op: Operation, keys: Vec<str>
             inputs.push(Field { sql: parameter(mut plan,"q$i",cast),typ: t.typ.clone(),physical: cast,known: if t.typ == "string" { t.value.clone() } else { "" } })
             values.push(if t.typ == "string" { t.value.clone() } else { "" })
         }
-        for row in root(mut plan,policy,k,inputs,values)? {
-            let path = row.steps.clone()
+        for branch in root(mut plan,policy,k,inputs,values)? {
+            let row = branch.clone()
             if authorize {
-                path = proof_append(path,proof_fact("authorize",inputs,plan.dialect),plan.dialect)
+                row.facts.push(ProofFact { key: "authorize",fields: inputs.clone() })
             }
-            branches.push(select_sql(row,if denied { "1" } else { "$path AS steps" }))
+            branches.push(if denied { select_sql(row,"1") } else { proof_candidate(row,plan.dialect)? })
         }
     }
     check_compound(plan.dialect,branches.len())?
+    alternatives = branches.len()
     if branches.is_empty() {
-        return "SELECT NULL AS steps WHERE FALSE"
+        if denied {
+            return "SELECT 1 WHERE FALSE"
+        }
+        return "SELECT ${empty_proof(plan.dialect)} AS steps WHERE FALSE"
     }
     std.text.join(branches,"\nUNION ALL\n")
 }
@@ -65,14 +263,27 @@ priv fn proof_template(policy: Policy, op: Operation, context: SqlContext) -> Te
         return Template { sql: "",origins: [],casts: [],types: [],result: "proof" }
     }
     let denies: Vec<str> = if authorization { proof_variants(policy,op,"deny",mut casts) } else { [] }
-    let goal = proof_goal(mut plan,policy,op,keys,casts,authorization,false)?
+    let alternatives: u64 = 0
+    let goal = proof_goal(mut plan,policy,op,keys,casts,authorization,false,mut alternatives)?
+    let count = alternatives
+    plan.proof = false
+    plan.walks = Map.new()
+    plan.graph = Map.new()
+    plan.sources = Map.new()
+    // The oracle accepts an empty positive witness only when every
+    // derivation requires a comparison or a negated premise.
+    if plan.needs_decision {
+        let decision = proof_goal(mut plan,policy,op,keys,casts,false,true,mut alternatives)?
+        let empty = proof_empty_path(plan.dialect)
+        goal.push("\nUNION ALL\nSELECT $empty AS steps WHERE EXISTS ($decision)")
+    }
     let guard = ""
     if !denies.is_empty() {
-        let denied = proof_goal(mut plan,policy,op,denies,casts,false,true)?
+        let denied = proof_goal(mut plan,policy,op,denies,casts,false,true,mut alternatives)?
         guard = " WHERE NOT EXISTS ($denied)"
     }
     let prefix = if plan.ctes.is_empty() { "" } else { "WITH RECURSIVE ${std.text.join(plan.ctes,",\n")}\n" }
-    let sql = proof_result(plan.dialect,prefix,goal,guard)
+    let sql = proof_result(plan.dialect,prefix,goal,guard,count > 1 || plan.needs_decision)
     sql = compact(mut plan,sql)
     check_limits(plan.dialect,sql,context.startParameter,plan.origins.len())?
     Template { sql: sql,origins: plan.origins,casts: plan.casts,types: [],result: "proof" }

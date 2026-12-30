@@ -24,10 +24,10 @@ node harness/score.mjs [options]
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--suite <name>` | `scenarios` | Conformance or quality suite: `scenarios`, `level1`, `level2`, `negative`, `quality` (`scenarios` + SQL quality gates, plus PG fan-out on `--dialect pg`), `snapshots` (compare compiler SQL), or `fanout` (`pg` only). |
+| `--suite <name>` | `scenarios` | Conformance or quality suite: `scenarios`, `level1`, `level2`, `negative`, `quality` (`scenarios` + SQL quality gates, plus PG fan-out on `--dialect pg`), `snapshots` (compare compiler SQL), `fanout` (`pg` only), or `prove-fanout` (proof benchmarks and extended fuzzing). |
 | `--update-snapshots` | off | Regenerate the selected dialect’s snapshots with `--suite snapshots`. |
 | `--dialect <name>` | `pg` | Target dialect: `pg` or `sqlite` (not passed to the CLI for `negative`; `fanout` requires `pg`). |
-| `--seeds <N>` | `25` | Positive integer seed count passed for `level1`, `level2`, and `negative`. |
+| `--seeds <N>` | `25` | Positive integer seed count passed for `level1`, `level2`, `negative`, and `prove-fanout`. |
 | `--skip-build` | off | Reuse existing `bin/verdict-blood` instead of running `blood build --dev -o bin/verdict-blood`. |
 | `--postgres-url <URL>` | unset | PostgreSQL connection URL forwarded to `worker.mjs`, overriding `VERDICT_PG_TEST_URL`. |
 | `--conformance-cli <PATH>` | `harness/node_modules/@useverdict/conformance/dist/cli.js` | Path to the `@useverdict/conformance` CLI entrypoint (also overridable via `VERDICT_CONFORMANCE_CLI`). |
@@ -35,6 +35,28 @@ node harness/score.mjs [options]
 | `--help` | off | Print usage and exit. |
 
 `score.mjs` exits with a non-zero status on any conformance, SQL quality, or fan-out gate failure (as well as invalid arguments, such as `--suite fanout --dialect sqlite`).
+
+### Proof benchmarks
+
+```sh
+node harness/score.mjs --suite prove-fanout --dialect pg
+node harness/score.mjs --suite prove-fanout --dialect sqlite
+```
+
+The suite checks grounded witnesses against `verifyProofWitness`. For denied authorization it checks the oracle's authorization decision and requires an empty witness. It runs both conformance generators with extended operations enabled for seeds 1 through `--seeds`.
+
+PostgreSQL 18 reports the sum of each plan node's `Actual Rows` once, including fractional averages, and the server's analyzed execution time. The diamond must stay below 5,000 summed rows. SQLite reports the query plan and elapsed time for preparation and execution. The results below are single runs on PostgreSQL 18.1 and Node 24.18.1. Timing varies with host load.
+
+| Workload | PG rows | PG ms | SQLite ms | PG SQL bytes | SQLite SQL bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| diamond | 23,466 → 1,152 | 590.71 → 1.31 | 856.34 → 0.91 | 3,597 → 4,706 | 4,297 → 4,511 |
+| miss | 15,270 → 105 | 601.68 → 0.43 | 706.69 → 0.42 | 3,597 → 4,706 | 4,297 → 4,511 |
+| lineage | 64,594 → 1,438 | 973.98 → 4.40 | 977.53 → 0.87 | 6,064 → 6,429 | 7,082 → 6,441 |
+| direct | 39,856 → 221 | 599.46 → 0.27 | 827.16 → 6.34 | 6,064 → 6,429 | 7,082 → 6,441 |
+| denied | 10,384 → 155 | 398.69 → 0.35 | 963.44 → 2.92 | 9,661 → 8,614 | 10,562 → 8,623 |
+| cycle | 1,179 → 3,953 | 3.25 → 8.38 | 1.59 → 2.46 | 3,597 → 4,706 | 4,297 → 4,511 |
+
+The arrows compare the original path enumeration with native reachability and predecessor recovery. The 12-layer diamond has 4,096 paths to one goal. The cyclic chain has 16 hops and 1,024 disconnected edges. The depth pass bounds recovery by the number of reachable keys, so cycles can revisit a key at different depths. The mutual recursion case was added after the baseline.
 
 ### Scenario SQL snapshots
 
