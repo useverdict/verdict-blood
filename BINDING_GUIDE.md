@@ -1,6 +1,6 @@
 # Verdict Blood Binding Author Guide
 
-This guide explains how to embed the Verdict Blood compiler into host languages such as Julia, Python, Ruby, Go, Rust, or C/C++ by linking against the native C shared library (`libverdict.so` / `libverdict.dylib`) or spawning the NDJSON stdio binary (`bin/verdict-blood`).
+This guide explains how to embed the Verdict Blood compiler into host languages such as Julia, Python, Ruby, Go, Rust, or C/C++ by linking against the native C shared library (`libverdict.so` / `libverdict.dylib`) or spawning the NDJSON stdio binary (`bin/verdict-blood`). Bindings can download a prebuilt `v0.x` pre-alpha release tarball from GitHub Releases (verified with `SHA256SUMS.txt`) or build from source.
 
 The compiler is pure: it parses `.vd` policies, validates them, caches compiled templates per session, and emits parameterized PostgreSQL or SQLite SQL. Your host binding owns database connections, parameter binding, query execution, and row decoding.
 
@@ -35,10 +35,64 @@ To build the standalone NDJSON CLI instead:
 blood build --dev -o bin/verdict-blood
 ```
 
+### Prebuilt Release Tarballs (v0.x Pre-Alpha)
+
+Pre-alpha `v0.x` tags are published on [GitHub Releases](https://github.com/useverdict/verdict-blood/releases) as prereleases alongside a `SHA256SUMS.txt` manifest. Supported targets:
+
+| Target | Library path inside archive |
+| --- | --- |
+| `linux-x86_64` | `verdict-blood-<tag>-linux-x86_64/lib/libverdict.so` |
+| `linux-aarch64` | `verdict-blood-<tag>-linux-aarch64/lib/libverdict.so` |
+| `macos-arm64` | `verdict-blood-<tag>-macos-arm64/lib/libverdict.dylib` |
+
+Each `verdict-blood-<tag>-<target>.tar.gz` extracts to a single versioned directory (`verdict-blood-<tag>-<target>/`) containing:
+
+- **CLI:** `bin/verdict-blood`
+- **C shared library:** `lib/libverdict.so` (Linux) or `lib/libverdict.dylib` (macOS), built with `--release --emit cdylib --rt-prefix verdict_rt`
+- **C header:** `include/verdict.h`
+- **Legal notices:** `LICENSE` and `NOTICE`
+
+Pre-alpha `v0.x` releases are experimental, not intended for production use, and may change incompatibly between tags. Always pin an exact release tag and target archive in SDK builds and package manifests rather than pointing at an unpinned `latest` URL.
+
+#### Pinned Download and Verification
+
+Replace `TAG` and `TARGET` with a published release tag (for example, `v0.1.0`) and target from the table above:
+
+```sh
+TAG="v0.x.y"
+TARGET="linux-x86_64"
+NAME="verdict-blood-${TAG}-${TARGET}"
+ARCHIVE="${NAME}.tar.gz"
+BASE="https://github.com/useverdict/verdict-blood/releases/download/${TAG}"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+curl -fsSL "${BASE}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+curl -fsSL "${BASE}/${ARCHIVE}" -o "${tmp}/${ARCHIVE}"
+
+(
+  cd "$tmp"
+  awk -v f="$ARCHIVE" '$2 == f || $2 == "*" f' SHA256SUMS.txt > archive.sha256
+  test -s archive.sha256
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c archive.sha256
+  else
+    shasum -a 256 -c archive.sha256
+  fi
+)
+
+mkdir -p ./verdict-dist
+tar -xzf "${tmp}/${ARCHIVE}" -C ./verdict-dist
+# Installed files are under ./verdict-dist/${NAME}/{bin,lib,include}/
+```
+
+After loading the shared library, call `verdict_protocol_version()` and confirm it matches `1`.
+
 ### Source Checkout vs. Distribution Layouts
 
 - **Source checkout:** In a checkout of this repository, `bin/` (gitignored) is the conventional local build directory for `bin/libverdict.so` (Linux), `bin/libverdict.dylib` (macOS), `bin/verdict.h`, and `bin/verdict-blood`.
-- **Standard installation / distribution layout:** Installed prefixes and packaged distributions typically place the shared library at `lib/libverdict.so` (Linux) or `lib/libverdict.dylib` (macOS) and the C header at `include/verdict.h`. Do not hardcode a relative `bin/` path in a published SDK—ship platform-specific libraries via your ecosystem's native artifact mechanism (for example, Julia `Artifacts.toml` / JLL packages, Python wheel `package_data`, Ruby native extensions, or standard `lib/`/`include/` prefixes) and expose a configurable override (such as `VERDICT_LIB_PATH` or an explicit library path option) so developers can test against a local source build.
+- **Standard installation / distribution layout:** Release tarballs place the CLI at `bin/verdict-blood`, the shared library at `lib/libverdict.so` (Linux) or `lib/libverdict.dylib` (macOS), and the C header at `include/verdict.h` inside the top-level `verdict-blood-<tag>-<target>/` directory. Do not hardcode a relative `bin/` path in a published SDK—ship platform-specific libraries via your ecosystem's native artifact mechanism (for example, Julia `Artifacts.toml` / JLL packages, Python wheel `package_data`, Ruby native extensions, or standard `lib/`/`include/` prefixes) and expose a configurable override (such as `VERDICT_LIB_PATH` or an explicit library path option) so developers can test against a local source build.
 
 ## 3. C ABI Reference
 
@@ -251,626 +305,141 @@ A SQLite host can discover this metadata automatically from an open database con
 
 If you do not know the table list ahead of time, you can load the `.vd` policy once, call `verdict_session_describe` to read `tables[].tableName`, introspect those tables via `PRAGMA`, and reload the session with the discovered `tables` metadata.
 
-## 5. End-to-End Example: Julia (`@ccall` + `LibPQ.jl` / `SQLite.jl`)
+## 5. End-to-End Example: Python (`ctypes` + `sqlite3`)
 
-The example below wraps `libverdict.so` (or `libverdict.dylib`) in a minimal Julia module using `@ccall`, loads a `.vd` policy, inspects it with `describe`, and executes `authorize`, `enumerate`, `filter`, `prove`, and `sql.exists` against PostgreSQL (`LibPQ.jl`) or SQLite (`SQLite.jl`).
+The example below uses only the Python 3 standard library (`ctypes`, `sqlite3`, and `json`) with zero third-party packages. It is run directly in CI as [`harness/ffi_smoke.py`](harness/ffi_smoke.py) alongside the minimal C reference [`harness/ffi_smoke.c`](harness/ffi_smoke.c) (which also covers multi-threaded handle sharing and nested `verdict_rt_thread_enter`/`leave` calls).
 
-### Julia Packages and Library Configuration
+Downstream bindings should package or pin a specific release tag's platform tarball from `SHA256SUMS.txt` using their ecosystem's native mechanism (such as Python wheels, Julia `Artifacts.toml`, or Ruby native extensions) while keeping an environment override like `VERDICT_LIB_PATH` for local source builds.
 
-Install the required Julia packages (or only the database driver you use):
+```python
+#!/usr/bin/env python3
+"""Minimal Python 3 stdlib (ctypes + sqlite3) binding and smoke test for libverdict."""
+import ctypes as C, json, os, sqlite3, sys
 
-```julia
-using Pkg
-Pkg.add(["JSON3", "DBInterface", "LibPQ", "SQLite"])
-```
-
-In a published Julia package, keep `LibPQ` and `SQLite` as optional package extensions (`weakdeps`) rather than hard dependencies of the core FFI module.
-
-The example reads the shared-library path from `ENV["VERDICT_LIB_PATH"]` and falls back to the source-checkout `bin/` directory. Because `@ccall` resolves `const LIBVERDICT` at module load time, set `VERDICT_LIB_PATH` before loading the module (or use `Artifacts.toml` / a JLL package, or `Libdl.dlopen` + `Libdl.dlsym` + `ccall` if you need to select the library path dynamically at runtime).
-
-### Sample Policy (`policy.vd`)
-
-```verdict
-@database("postgres")
-
-@table("memberships", user_id: "uuid", doc_id: "uuid", role: "text")
-declare membership(User, Document, string);
-
-@context
-declare token_group(User, Group);
-
-declare $now: int;
-
-allow(u: User, "read", d: Document) if
-  membership(u, d, "viewer") or
-  membership(u, d, "editor");
-```
-
-### Julia Binding and Execution
-
-Run the example in a single-threaded Julia process (default `julia` with 1 thread) so the balanced `thread_enter()` / `thread_leave()` pair brackets the same OS thread. In multi-threaded Julia (`julia -t auto`), Julia's scheduler can migrate tasks across OS threads across yield points; either bracket each synchronous, non-yielding FFI call with balanced `thread_enter()` / `thread_leave()` on the same OS thread (balanced nesting and repeated cycles on one OS thread are supported), or run a dedicated OS worker thread (reading requests from a `Channel`) that calls `thread_enter()` once on startup and `thread_leave()` once on shutdown.
-
-```julia
-module VerdictFFI
-
-using JSON3
-using LibPQ
-using SQLite
-using DBInterface
-
-const LIBVERDICT = get(
-    ENV,
-    "VERDICT_LIB_PATH",
-    joinpath(@__DIR__, "bin", Sys.isapple() ? "libverdict.dylib" : "libverdict.so"),
+LIB_PATH = (
+    os.environ.get("LIB_PATH")
+    or os.environ.get("VERDICT_LIB_PATH")
+    or os.path.join("bin", "libverdict.dylib" if sys.platform == "darwin" else "libverdict.so")
 )
+lib = C.CDLL(LIB_PATH)
+U8P, U64P = C.POINTER(C.c_uint8), C.POINTER(C.c_uint64)
+for name, args, res in [
+    ("verdict_protocol_version", [], C.c_uint32),
+    ("verdict_session_load", [U8P, C.c_size_t, U64P, U8P, C.c_size_t, U64P], C.c_int32),
+    ("verdict_session_describe", [C.c_uint64, U8P, C.c_size_t, U64P], C.c_int32),
+    ("verdict_session_compile", [C.c_uint64, U8P, C.c_size_t, U8P, C.c_size_t, U64P], C.c_int32),
+    ("verdict_session_free", [C.c_uint64], C.c_int32),
+    ("verdict_rt_thread_enter", [], C.c_int32),
+    ("verdict_rt_thread_leave", [], None),
+    ("verdict_rt_last_trap_code", [], C.c_int32),
+    ("verdict_rt_last_trap_msg", [], C.c_char_p),
+]:
+    fn = getattr(lib, name)
+    fn.argtypes, fn.restype = args, res
 
-# --- Blood runtime thread lifecycle and trap inspection ---
+def call_raw(fn, *args):
+    assert lib.verdict_rt_thread_enter() == 0
+    try:
+        res = fn(*args)
+        if code := lib.verdict_rt_last_trap_code():
+            msg = lib.verdict_rt_last_trap_msg()
+            raise RuntimeError(f"Verdict trap {code}: {msg.decode() if msg else ''}")
+        return res
+    finally:
+        lib.verdict_rt_thread_leave()
 
-thread_enter() = @ccall LIBVERDICT.verdict_rt_thread_enter()::Int32
-thread_leave() = @ccall LIBVERDICT.verdict_rt_thread_leave()::Cvoid
-last_trap_code() = @ccall LIBVERDICT.verdict_rt_last_trap_code()::Int32
+def call_json(fn, *prefix, cap=64):
+    buf, out_len = (C.c_uint8 * cap)(), C.c_uint64(0)
+    status = call_raw(fn, *prefix, buf, cap, C.byref(out_len))
+    if status == 1:  # output buffer too small: resize to out_len and retry
+        cap, buf = out_len.value, (C.c_uint8 * out_len.value)()
+        status = call_raw(fn, *prefix, buf, cap, C.byref(out_len))
+    payload = bytes(buf[: out_len.value]).decode("utf-8") if out_len.value else ""
+    if status != 0:
+        raise RuntimeError(f"verdict FFI error {status}: {payload}")
+    return json.loads(payload)
 
-function last_trap_msg()::String
-    ptr = @ccall LIBVERDICT.verdict_rt_last_trap_msg()::Cstring
-    return ptr == C_NULL ? "" : unsafe_string(ptr)
-end
+def json_arg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    return (C.c_uint8 * len(raw)).from_buffer_copy(raw), len(raw)
 
-function check_no_trap(fn_name::AbstractString)
-    code = last_trap_code()
-    if code != 0
-        msg = last_trap_msg()
-        detail = isempty(msg) ? "" : " ($(msg))"
-        error("Verdict runtime trap in $(fn_name): code=$(code)$(detail)")
-    end
-end
+def bind_params(params, start=1):
+    # Python sqlite3 binds numbered ?1..?N placeholders using string keys ("1", "2", ...).
+    return {
+        str(start + i): (int(p["value"]) if p["kind"] in ("int4", "int8", "bool") else p["value"])
+        for i, p in enumerate(params)
+    }
 
-function protocol_version()::UInt32
-    v = @ccall LIBVERDICT.verdict_protocol_version()::UInt32
-    check_no_trap("verdict_protocol_version")
-    return v
-end
-
-# --- Generic caller-owned buffer with status == 1 retry ---
-
-function call_json(f::Function, fn_name::AbstractString; initial_cap::Int = 4096)::String
-    buf = Vector{UInt8}(undef, initial_cap)
-    out_len = Ref{UInt64}(0)
-
-    status = f(buf, out_len)
-    check_no_trap(fn_name)
-
-    if status == 1
-        resize!(buf, Int(out_len[]))
-        status = f(buf, out_len)
-        check_no_trap(fn_name)
-    end
-
-    n = min(Int(out_len[]), length(buf))
-    payload = n > 0 ? String(buf[1:n]) : ""
-
-    if status == 0
-        return payload
-    elseif status == -1
-        error("$(fn_name): invalid or busy session handle")
-    elseif status == -2
-        error("$(fn_name): compiler/request error: $(payload)")
-    elseif status == -3
-        error("$(fn_name): session handle allocation failed")
-    else
-        error("$(fn_name): unexpected status $(status): $(payload)")
-    end
-end
-
-# --- Thread-safe Session wrapper (serializes calls per handle) ---
-
-mutable struct Session
-    handle::UInt64
-    lock::ReentrantLock
-    closed::Bool
-end
-
-function load_session(policy_vd::AbstractString;
-                      dialect::AbstractString = "postgres",
-                      profile::AbstractString = "authorization",
-                      tables = nothing)::Session
-    req_dict = Dict{String, Any}(
-        "dialect" => dialect,
-        "profile" => profile,
-        "policyVd" => policy_vd,
-    )
-    if tables !== nothing
-        req_dict["tables"] = tables
-    end
-    req_bytes = Vector{UInt8}(codeunits(JSON3.write(req_dict)))
-    out_handle = Ref{UInt64}(0)
-
-    call_json("verdict_session_load") do buf, out_len
-        @ccall LIBVERDICT.verdict_session_load(
-            req_bytes::Ptr{UInt8},
-            length(req_bytes)::Csize_t,
-            out_handle::Ptr{UInt64},
-            buf::Ptr{UInt8},
-            length(buf)::Csize_t,
-            out_len::Ptr{UInt64},
-        )::Int32
-    end
-
-    return Session(out_handle[], ReentrantLock(), false)
-end
-
-function Base.close(s::Session)
-    lock(s.lock) do
-        if !s.closed
-            status = @ccall LIBVERDICT.verdict_session_free(s.handle::UInt64)::Int32
-            check_no_trap("verdict_session_free")
-            s.closed = true
-            status == 0 || error("verdict_session_free failed with status $(status)")
-        end
-    end
-    return nothing
-end
-
-function describe(s::Session)
-    raw = lock(s.lock) do
-        s.closed && error("session is closed")
-        call_json("verdict_session_describe") do buf, out_len
-            @ccall LIBVERDICT.verdict_session_describe(
-                s.handle::UInt64,
-                buf::Ptr{UInt8},
-                length(buf)::Csize_t,
-                out_len::Ptr{UInt64},
-            )::Int32
-        end
-    end
-    return JSON3.read(raw)
-end
-
-function compile(s::Session, req_dict::AbstractDict)
-    req_bytes = Vector{UInt8}(codeunits(JSON3.write(req_dict)))
-    raw = lock(s.lock) do
-        s.closed && error("session is closed")
-        call_json("verdict_session_compile") do buf, out_len
-            @ccall LIBVERDICT.verdict_session_compile(
-                s.handle::UInt64,
-                req_bytes::Ptr{UInt8},
-                length(req_bytes)::Csize_t,
-                buf::Ptr{UInt8},
-                length(buf)::Csize_t,
-                out_len::Ptr{UInt64},
-            )::Int32
-        end
-    end
-    return JSON3.read(raw)
-end
-
-# --- Host parameter binding and row decoding ---
-
-function pg_text_array_literal(items)::String
-    isempty(items) && return "{}"
-    quoted = [
-        "\"" * replace(replace(String(x), "\\" => "\\\\"), "\"" => "\\\"") * "\""
-        for x in items
-    ]
-    return "{" * join(quoted, ",") * "}"
-end
-
-function bind_pg_param(p)
-    kind = String(p.kind)
-    val = p.value
-    if kind == "int4"
-        return parse(Int32, String(val))
-    elseif kind == "int8"
-        return parse(Int64, String(val))
-    elseif kind == "bool"
-        return Bool(val)
-    elseif kind == "int8[]"
-        # LibPQ.jl sends text-format parameters; format 1D arrays as PostgreSQL array literals.
-        return "{" * join([string(parse(Int64, String(x))) for x in val], ",") * "}"
-    elseif kind == "bool[]"
-        return "{" * join([Bool(x) ? "true" : "false" for x in val], ",") * "}"
-    elseif kind == "text[]" || kind == "uuid[]"
-        return pg_text_array_literal(val)
-    else # "text", "uuid", "timestamptz", "json"
-        return String(val)
-    end
-end
-
-function bind_sqlite_param(p)
-    kind = String(p.kind)
-    val = p.value
-    if kind == "int4" || kind == "int8"
-        return parse(Int64, String(val))
-    elseif kind == "bool"
-        return Bool(val) ? Int64(1) : Int64(0)
-    else # "text", "json"
-        return String(val)
-    end
-end
-
-function decode_boolean_row(rows)::Bool
-    isempty(rows) && return false
-    v = first(values(first(rows)))
-    v === missing && return false
-    v isa Bool && return v
-    v isa Integer && return v != 0
-    return lowercase(strip(String(v))) in ("t", "true", "1")
-end
-
-function decode_value_row(row, result_types, result_column = nothing)
-    val = if hasproperty(row, :t0_value)
-        getproperty(row, :t0_value)
-    elseif result_column !== nothing && hasproperty(row, Symbol(result_column))
-        getproperty(row, Symbol(result_column))
-    elseif hasproperty(row, :v0)
-        getproperty(row, :v0)
-    else
-        first(values(row))
-    end
-    tag = hasproperty(row, :t0_tag) ? getproperty(row, :t0_tag) : nothing
-    typ = (tag !== nothing && tag !== missing) ? String(tag) : String(result_types[1])
-
-    if typ == "int" || typ == "integer" || typ == "bigint"
-        return Dict("kind" => "int", "value" => string(val))
-    elseif typ == "boolean" || typ == "bool"
-        b = val isa Bool ? val : val isa Integer ? (val != 0) : lowercase(strip(String(val))) in ("t", "true", "1")
-        return Dict("kind" => "bool", "value" => b)
-    elseif typ == "string" || typ == "text"
-        return Dict("kind" => "string", "value" => String(val))
-    elseif typ == "timestamptz"
-        return Dict("kind" => "timestamptz", "iso" => String(val))
-    else
-        return Dict("kind" => "identity", "entityType" => typ, "id" => String(val))
-    end
-end
-
-function decode_proof_row(rows)
-    isempty(rows) && error("missing proof result row")
-    row = first(rows)
-    raw_val = row.value
-    allowed = raw_val isa Bool ? raw_val : raw_val isa Integer ? (raw_val != 0) : lowercase(strip(String(raw_val))) in ("t", "true", "1")
-    raw_steps = row.steps
-    # SQLite returns TEXT; LibPQ.jl returns JSON as String by default; other drivers may pre-parse JSON.
-    steps = (raw_steps isa AbstractString || raw_steps isa AbstractVector{UInt8}) ? JSON3.read(raw_steps) : raw_steps
-    return (value = allowed, steps = steps)
-end
-
-function authorize_pg(s::Session, conn::LibPQ.Connection;
-                      actor_type::AbstractString, actor_id::AbstractString,
-                      action::AbstractString,
-                      resource_type::AbstractString, resource_id::AbstractString,
-                      runtime_bindings = Dict{String, Any}(),
-                      context_facts = Any[])::Bool
-    plan = compile(s, Dict(
-        "runtimeBindings" => runtime_bindings,
-        "contextFacts" => context_facts,
-        "operation" => Dict(
-            "id" => "authz",
-            "kind" => "authorize",
-            "actor" => Dict("kind" => "identity", "entityType" => actor_type, "id" => actor_id),
-            "action" => action,
-            "resource" => Dict("kind" => "identity", "entityType" => resource_type, "id" => resource_id),
-        ),
-    ))
-    haskey(plan, :staticResult) && return Bool(plan.staticResult.value)
-    haskey(plan, :unsupported) && error("unsupported operation: $(plan.reason)")
-
-    params = [bind_pg_param(p) for p in get(plan, :params, Any[])]
-    result = LibPQ.execute(conn, String(plan.sql), params)
-    try
-        rows = collect(result)
-        return decode_boolean_row(rows)
-    finally
-        close(result)
-    end
-end
-
-function enumerate_pg(s::Session, conn::LibPQ.Connection;
-                      actor_type::AbstractString, actor_id::AbstractString,
-                      action::AbstractString,
-                      resource_type::AbstractString,
-                      runtime_bindings = Dict{String, Any}(),
-                      context_facts = Any[])
-    plan = compile(s, Dict(
-        "runtimeBindings" => runtime_bindings,
-        "contextFacts" => context_facts,
-        "operation" => Dict(
-            "id" => "enum",
-            "kind" => "enumerate",
-            "actor" => Dict("kind" => "identity", "entityType" => actor_type, "id" => actor_id),
-            "action" => action,
-            # Policy type name: entity type (e.g. "Document") or "int" / "boolean" / "string" / "timestamptz"
-            "resourceType" => resource_type,
-        ),
-    ))
-    haskey(plan, :staticResult) && return Dict{String, Any}[]
-    haskey(plan, :unsupported) && error("unsupported operation: $(plan.reason)")
-
-    params = [bind_pg_param(p) for p in get(plan, :params, Any[])]
-    result = LibPQ.execute(conn, String(plan.sql), params)
-    try
-        col = haskey(plan, :resultColumn) ? String(plan.resultColumn) : nothing
-        return [decode_value_row(r, plan.resultTypes, col) for r in result]
-    finally
-        close(result)
-    end
-end
-
-function filter_pg(s::Session, conn::LibPQ.Connection;
-                   actor_type::AbstractString, actor_id::AbstractString,
-                   action::AbstractString,
-                   candidates::AbstractVector,
-                   runtime_bindings = Dict{String, Any}(),
-                   context_facts = Any[])
-    plan = compile(s, Dict(
-        "runtimeBindings" => runtime_bindings,
-        "contextFacts" => context_facts,
-        "operation" => Dict(
-            "id" => "filter",
-            "kind" => "filter",
-            "actor" => Dict("kind" => "identity", "entityType" => actor_type, "id" => actor_id),
-            "action" => action,
-            "candidates" => candidates,
-        ),
-    ))
-    haskey(plan, :staticResult) && return eltype(candidates)[]
-    haskey(plan, :unsupported) && error("unsupported operation: $(plan.reason)")
-
-    params = [bind_pg_param(p) for p in get(plan, :params, Any[])]
-    result = LibPQ.execute(conn, String(plan.sql), params)
-    try
-        rows = collect(result)
-        isempty(rows) && return eltype(candidates)[]
-        if hasproperty(first(rows), :candidate_index)
-            selected = Set(Int(r.candidate_index) for r in rows)
-            return [c for (i, c) in enumerate(candidates) if (i - 1) in selected]
-        end
-        col = haskey(plan, :resultColumn) ? String(plan.resultColumn) : nothing
-        allowed = Set(JSON3.write(decode_value_row(r, plan.resultTypes, col)) for r in rows)
-        return [c for c in candidates if JSON3.write(c) in allowed]
-    finally
-        close(result)
-    end
-end
-
-function prove_pg(s::Session, conn::LibPQ.Connection;
-                  predicate::AbstractString,
-                  terms::AbstractVector,
-                  runtime_bindings = Dict{String, Any}(),
-                  context_facts = Any[])
-    plan = compile(s, Dict(
-        "runtimeBindings" => runtime_bindings,
-        "contextFacts" => context_facts,
-        "operation" => Dict(
-            "id" => "prove",
-            "kind" => "prove",
-            "predicate" => predicate,
-            "terms" => terms,
-        ),
-    ))
-    haskey(plan, :staticResult) && return (value = Bool(plan.staticResult.value), steps = plan.staticResult.steps)
-    haskey(plan, :unsupported) && error("unsupported operation: $(plan.reason)")
-
-    params = [bind_pg_param(p) for p in get(plan, :params, Any[])]
-    result = LibPQ.execute(conn, String(plan.sql), params)
-    try
-        return decode_proof_row(collect(result))
-    finally
-        close(result)
-    end
-end
-
-function list_readable_docs_pg(s::Session, conn::LibPQ.Connection;
-                               tenant_id::AbstractString,
-                               actor_type::AbstractString, actor_id::AbstractString,
-                               action::AbstractString,
-                               runtime_bindings = Dict{String, Any}(),
-                               context_facts = Any[])
-    # Host query binds $1 (tenant_id), so Verdict parameters start at $2.
-    plan = compile(s, Dict(
-        "runtimeBindings" => runtime_bindings,
-        "contextFacts" => context_facts,
-        "operation" => Dict(
-            "id" => "docs_exists",
-            "kind" => "sql.exists",
-            "actor" => Dict("kind" => "identity", "entityType" => actor_type, "id" => actor_id),
-            "action" => action,
-            "correlated" => true, # JSON boolean: true -> correlated EXISTS (...); false -> semi-join
-        ),
-        "sqlContext" => Dict(
-            "startParameter" => 2,
-            "outerColumn" => "d.id",
-            "outerPhysicalType" => "uuid",
-        ),
-    ))
-    # Invalid UUID actor against a strictly uuid column short-circuits to staticResult.
-    haskey(plan, :staticResult) && return NamedTuple[]
-    haskey(plan, :unsupported) && error("unsupported operation: $(plan.reason)")
-
-    sql = "SELECT d.id, d.title FROM documents d WHERE d.tenant_id = \$1 AND ($(plan.sql))"
-    params = Any[String(tenant_id); [bind_pg_param(p) for p in get(plan, :params, Any[])]]
-    result = LibPQ.execute(conn, sql, params)
-    try
-        return collect(result)
-    finally
-        close(result)
-    end
-end
-
-function introspect_sqlite_tables(db::SQLite.DB, table_names::Vector{String})
-    out = Vector{Dict{String, Any}}()
-    for t in table_names
-        quoted = "\"" * replace(t, "\"" => "\"\"") * "\""
-        cols = [
-            Dict(
-                "name" => String(r.name),
-                "sqlType" => lowercase(String(r.type)),
-                "nullable" => (r.notnull == 0),
-            )
-            for r in DBInterface.execute(db, "PRAGMA table_info($(quoted))")
+def introspect_sqlite(db, table_names):
+    quote = lambda s: '"' + s.replace('"', '""') + '"'
+    tables = []
+    for t in table_names:
+        cols = [{"name": r[1], "sqlType": r[2].lower(), "nullable": r[3] == 0} for r in db.execute(f"PRAGMA table_info({quote(t)})")]
+        idxs = [
+            {"name": idx[1], "columns": ic}
+            for idx in db.execute(f"PRAGMA index_list({quote(t)})")
+            if (ic := [c[2] for c in db.execute(f"PRAGMA index_info({quote(idx[1])})") if c[2] is not None])
         ]
-        indexes = Vector{Dict{String, Any}}()
-        for idx in DBInterface.execute(db, "PRAGMA index_list($(quoted))")
-            idx_name = String(idx.name)
-            idx_q = "\"" * replace(idx_name, "\"" => "\"\"") * "\""
-            idx_cols = [
-                String(c.name)
-                for c in DBInterface.execute(db, "PRAGMA index_info($(idx_q))")
-                if c.name !== missing
-            ]
-            !isempty(idx_cols) && push!(indexes, Dict("name" => idx_name, "columns" => idx_cols))
-        end
-        push!(out, Dict("tableName" => t, "columns" => cols, "indexes" => indexes))
-    end
-    return out
-end
+        tables.append({"tableName": t, "columns": cols, "indexes": idxs})
+    return tables
 
-function authorize_sqlite(s::Session, db::SQLite.DB;
-                          actor_type::AbstractString, actor_id::AbstractString,
-                          action::AbstractString,
-                          resource_type::AbstractString, resource_id::AbstractString,
-                          runtime_bindings = Dict{String, Any}(),
-                          context_facts = Any[])::Bool
-    plan = compile(s, Dict(
-        "runtimeBindings" => runtime_bindings,
-        "contextFacts" => context_facts,
-        "operation" => Dict(
-            "id" => "authz",
-            "kind" => "authorize",
-            "actor" => Dict("kind" => "identity", "entityType" => actor_type, "id" => actor_id),
-            "action" => action,
-            "resource" => Dict("kind" => "identity", "entityType" => resource_type, "id" => resource_id),
-        ),
-    ))
-    haskey(plan, :staticResult) && return Bool(plan.staticResult.value)
-    haskey(plan, :unsupported) && error("unsupported operation: $(plan.reason)")
-
-    params = [bind_sqlite_param(p) for p in get(plan, :params, Any[])]
-    rows = collect(DBInterface.execute(db, String(plan.sql), params))
-    return decode_boolean_row(rows)
-end
-
-end # module VerdictFFI
-
-# --- Example usage (single-threaded Julia) ---
-
-using LibPQ, SQLite, DBInterface
-
-@assert Threads.nthreads() == 1 "Run with 1 Julia thread, or use balanced OS-thread bracketing / a dedicated worker thread"
-@assert VerdictFFI.thread_enter() == 0
-try
-    @assert VerdictFFI.protocol_version() == 1
-    policy_vd = read("policy.vd", String)
-
-    # PostgreSQL via LibPQ.jl
-    pg_session = VerdictFFI.load_session(policy_vd; dialect = "postgres")
-    try
-        meta = VerdictFFI.describe(pg_session)
-        println("Tables: ", [t.tableName for t in meta.tables])
-        println("Actions: ", meta.actions)
-
-        conn = LibPQ.Connection(ENV["DATABASE_URL"])
-        try
-            LibPQ.execute(conn, "SET TIME ZONE 'UTC'")
-            bindings = Dict("now" => Dict("kind" => "int", "value" => "1735000000"))
-            user_id = "00000000-0000-0000-0000-000000000001"
-            doc_id = "00000000-0000-0000-0000-000000000002"
-
-            allowed = VerdictFFI.authorize_pg(
-                pg_session, conn;
-                actor_type = "User", actor_id = user_id,
-                action = "read",
-                resource_type = "Document", resource_id = doc_id,
-                runtime_bindings = bindings,
-            )
-            println("PG allowed: ", allowed)
-
-            docs = VerdictFFI.enumerate_pg(
-                pg_session, conn;
-                actor_type = "User", actor_id = user_id,
-                action = "read",
-                resource_type = "Document",
-                runtime_bindings = bindings,
-            )
-            println("PG enumerate: ", docs)
-
-            kept = VerdictFFI.filter_pg(
-                pg_session, conn;
-                actor_type = "User", actor_id = user_id,
-                action = "read",
-                candidates = [
-                    Dict("kind" => "identity", "entityType" => "Document", "id" => doc_id),
-                    Dict("kind" => "identity", "entityType" => "Document", "id" => doc_id),
-                ],
-                runtime_bindings = bindings,
-            )
-            println("PG filter (order & duplicates preserved): ", kept)
-
-            proof = VerdictFFI.prove_pg(
-                pg_session, conn;
-                predicate = "authorize",
-                terms = [
-                    Dict("kind" => "identity", "entityType" => "User", "id" => user_id),
-                    Dict("kind" => "string", "value" => "read"),
-                    Dict("kind" => "identity", "entityType" => "Document", "id" => doc_id),
-                ],
-                runtime_bindings = bindings,
-            )
-            println("PG proof: value=", proof.value, " steps=", proof.steps)
-
-            rows = VerdictFFI.list_readable_docs_pg(
-                pg_session, conn;
-                tenant_id = "00000000-0000-0000-0000-000000000099",
-                actor_type = "User", actor_id = user_id,
-                action = "read",
-                runtime_bindings = bindings,
-            )
-            println("PG sql.exists rows: ", length(rows))
-        finally
-            close(conn)
-        end
-    finally
-        close(pg_session)
-    end
-
-    # SQLite via SQLite.jl (with automatic PRAGMA index metadata)
-    sqlite_policy = replace(policy_vd,
-        "@database(\"postgres\")" => "@database(\"sqlite\")",
-        "\"uuid\"" => "\"text\"",
-    )
-    db = SQLite.DB(":memory:")
-    DBInterface.execute(db, """
-        CREATE TABLE memberships (
-            user_id TEXT COLLATE BINARY NOT NULL,
-            doc_id TEXT COLLATE BINARY NOT NULL,
-            role TEXT COLLATE BINARY NOT NULL
-        )
+def main():
+    assert call_raw(lib.verdict_protocol_version) == 1
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        CREATE TABLE memberships (user_id TEXT NOT NULL, doc_id TEXT NOT NULL, role TEXT NOT NULL);
+        CREATE INDEX idx_memberships_user ON memberships (user_id, doc_id);
+        CREATE TABLE documents (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, title TEXT NOT NULL);
+        INSERT INTO memberships VALUES ('alice', 'doc1', 'viewer'), ('alice', 'doc2', 'editor');
+        INSERT INTO documents VALUES ('doc1', 't1', 'Alpha'), ('doc2', 't1', 'Beta'), ('doc3', 't1', 'Secret');
     """)
-    DBInterface.execute(db, "CREATE INDEX idx_memberships_user ON memberships (user_id, doc_id)")
-    DBInterface.execute(db, "INSERT INTO memberships VALUES ('alice', 'doc1', 'viewer')")
+    policy = (
+        '@database("sqlite")\n@table("memberships", user_id: "text", doc_id: "text", role: "text")\n'
+        'declare membership(User, Document, string);\n'
+        'allow(u: User, "read", d: Document) if membership(u, d, "viewer") or membership(u, d, "editor");\n'
+    )
+    handle = C.c_uint64(0)
+    call_json(lib.verdict_session_load, *json_arg({"dialect": "sqlite", "policyVd": policy, "tables": introspect_sqlite(db, ["memberships"])}), C.byref(handle))
+    try:
+        meta = call_json(lib.verdict_session_describe, handle.value)
+        assert [t["tableName"] for t in meta["tables"]] == ["memberships"] and meta["actions"] == ["read"]
+        compile_op = lambda body: call_json(lib.verdict_session_compile, handle.value, *json_arg(body))
+        actor, doc = {"kind": "identity", "entityType": "User", "id": "alice"}, lambda i: {"kind": "identity", "entityType": "Document", "id": i}
 
-    # Load once to discover referenced tables, then reload with PRAGMA metadata
-    probe = VerdictFFI.load_session(sqlite_policy; dialect = "sqlite")
-    table_names = try
-        unique(String[String(t.tableName) for t in VerdictFFI.describe(probe).tables])
-    finally
-        close(probe)
-    end
+        plan = compile_op({"operation": {"kind": "authorize", "actor": actor, "action": "read", "resource": doc("doc1")}})
+        assert bool(plan["staticResult"]["value"]) if "staticResult" in plan else bool(db.execute(plan["sql"], bind_params(plan["params"])).fetchone()[0])
 
-    sqlite_tables = VerdictFFI.introspect_sqlite_tables(db, table_names)
-    sqlite_session = VerdictFFI.load_session(sqlite_policy; dialect = "sqlite", tables = sqlite_tables)
-    try
-        allowed = VerdictFFI.authorize_sqlite(
-            sqlite_session, db;
-            actor_type = "User", actor_id = "alice",
-            action = "read",
-            resource_type = "Document", resource_id = "doc1",
-            runtime_bindings = Dict("now" => Dict("kind" => "int", "value" => "1735000000")),
-        )
-        println("SQLite allowed: ", allowed)
-    finally
-        close(sqlite_session)
-    end
-finally
-    VerdictFFI.thread_leave()
-end
+        plan = compile_op({"operation": {"kind": "enumerate", "actor": actor, "action": "read", "resourceType": "Document"}})
+        assert sorted(r[0] for r in db.execute(plan["sql"], bind_params(plan["params"]))) == ["doc1", "doc2"]
+
+        cands = [doc("doc2"), doc("doc1"), doc("doc3"), doc("doc1")]
+        plan = compile_op({"operation": {"kind": "filter", "actor": actor, "action": "read", "candidates": cands}})
+        cur = db.execute(plan["sql"], bind_params(plan["params"]))
+        cols, rows = [d[0] for d in cur.description], cur.fetchall()
+        kept = ([c["id"] for i, c in enumerate(cands) if i in {r[cols.index("candidate_index")] for r in rows}]
+                if "candidate_index" in cols else [c["id"] for c in cands if c["id"] in {r[0] for r in rows}])
+        assert kept == ["doc2", "doc1", "doc1"]
+
+        plan = compile_op({"operation": {"kind": "prove", "predicate": "authorize", "terms": [actor, {"kind": "string", "value": "read"}, doc("doc1")]}})
+        val, steps = db.execute(plan["sql"], bind_params(plan["params"])).fetchone()
+        assert bool(val) and len(json.loads(steps)) > 0
+
+        plan = compile_op({"operation": {"kind": "sql.exists", "actor": actor, "action": "read", "correlated": True},
+                           "sqlContext": {"startParameter": 2, "outerColumn": "d.id", "outerPhysicalType": "text"}})
+        titles = [r[0] for r in db.execute(f"SELECT d.title FROM documents d WHERE d.tenant_id = ?1 AND ({plan['sql']}) ORDER BY d.id", {"1": "t1", **bind_params(plan["params"], start=2)})]
+        assert titles == ["Alpha", "Beta"]
+    finally:
+        assert call_raw(lib.verdict_session_free, handle.value) == 0
+    print("Python FFI smoke test passed")
+
+if __name__ == "__main__":
+    main()
+```
+
+Run it against a local build (or point `LIB_PATH` / `VERDICT_LIB_PATH` at an extracted release tarball's `lib/libverdict.so` or `lib/libverdict.dylib`):
+
+```sh
+python3 harness/ffi_smoke.py
+# Or run both the C and Python smoke tests together:
+sh harness/ffi_smoke.sh
 ```
