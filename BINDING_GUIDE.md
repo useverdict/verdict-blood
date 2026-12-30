@@ -1,6 +1,6 @@
 # Verdict Blood Binding Author Guide
 
-This guide explains how to embed the Verdict Blood compiler into host languages such as Julia, Python, Ruby, Go, Rust, or C/C++ by linking against the native C shared library (`libverdict.so` / `libverdict.dylib`) or spawning the NDJSON stdio binary (`bin/verdict-blood`). Bindings can download a prebuilt `v0.x` pre-alpha release tarball from GitHub Releases (verified with `SHA256SUMS.txt`) or build from source.
+This guide explains how to embed the Verdict Blood compiler into host languages such as Julia, Python, Ruby, Go, Rust, C/C++, or JavaScript/TypeScript by linking against the native C shared library (`libverdict.so` / `libverdict.dylib`), instantiating the standalone WebAssembly module (`verdict.wasm`), or spawning the NDJSON stdio binary (`bin/verdict-blood`). Bindings can download a prebuilt `v0.x` pre-alpha release tarball from GitHub Releases (verified with `SHA256SUMS.txt`) or build from source.
 
 The compiler is pure: it parses `.vd` policies, validates them, caches compiled templates per session, and emits parameterized PostgreSQL or SQLite SQL. Your host binding owns database connections, parameter binding, query execution, and row decoding.
 
@@ -9,6 +9,7 @@ The compiler is pure: it parses `.vd` policies, validates them, caches compiled 
 | Surface | Artifact | Transport | Best for |
 | --- | --- | --- | --- |
 | **C shared library (`cdylib`)** | `bin/libverdict.so` (Linux) or `bin/libverdict.dylib` (macOS) + `bin/verdict.h` | In-process C ABI (`@ccall`, `ctypes`, `cgo`, `libloading`) | Native SDKs, low-latency per-request compilation, zero subprocess management |
+| **WebAssembly module (`wasm32`)** | `bin/verdict.wasm` | In-process zero-import WebAssembly ABI | JavaScript/TypeScript runtimes, browsers, and sandboxed hosts without native FFI |
 | **NDJSON stdio binary** | `bin/verdict-blood --compile-stdio` | Line-delimited JSON over stdin/stdout pipes | Process-isolated workers, scripting languages without C FFI, or quick prototypes |
 
 Both surfaces share the same compiler core, template cache, and JSON schemas (see [`SPEC.md`](SPEC.md)).
@@ -39,18 +40,21 @@ blood build --dev -o bin/verdict-blood
 
 Pre-alpha `v0.x` tags are published on [GitHub Releases](https://github.com/useverdict/verdict-blood/releases) as prereleases alongside a `SHA256SUMS.txt` manifest. Supported targets:
 
-| Target | Library path inside archive |
+| Target | Artifact path inside archive |
 | --- | --- |
 | `linux-x86_64` | `verdict-blood-<tag>-linux-x86_64/lib/libverdict.so` |
 | `linux-aarch64` | `verdict-blood-<tag>-linux-aarch64/lib/libverdict.so` |
 | `macos-arm64` | `verdict-blood-<tag>-macos-arm64/lib/libverdict.dylib` |
+| `wasm32` | `verdict-blood-<tag>-wasm32/verdict.wasm` |
 
-Each `verdict-blood-<tag>-<target>.tar.gz` extracts to a single versioned directory (`verdict-blood-<tag>-<target>/`) containing:
+Each native `verdict-blood-<tag>-<target>.tar.gz` extracts to a single versioned directory (`verdict-blood-<tag>-<target>/`) containing:
 
 - **CLI:** `bin/verdict-blood`
 - **C shared library:** `lib/libverdict.so` (Linux) or `lib/libverdict.dylib` (macOS), built with `--release --emit cdylib --rt-prefix verdict_rt`
 - **C header:** `include/verdict.h`
 - **Legal notices:** `LICENSE` and `NOTICE`
+
+The WebAssembly archive `verdict-blood-<tag>-wasm32.tar.gz` extracts to `verdict-blood-<tag>-wasm32/` containing `verdict.wasm`, `LICENSE`, and `NOTICE`.
 
 Pre-alpha `v0.x` releases are experimental, not intended for production use, and may change incompatibly between tags. Always pin an exact release tag and target archive in SDK builds and package manifests rather than pointing at an unpinned `latest` URL.
 
@@ -442,4 +446,99 @@ Run it against a local build (or point `LIB_PATH` / `VERDICT_LIB_PATH` at an ext
 python3 harness/ffi_smoke.py
 # Or run both the C and Python smoke tests together:
 sh harness/ffi_smoke.sh
+```
+
+## 6. WebAssembly (`wasm32`)
+
+The compiler builds as a standalone, zero-import WebAssembly module (`verdict.wasm`) with the same session lifecycle, status codes, and JSON payloads as the C shared library.
+
+### 6.1 Building and Release Packaging
+
+```sh
+blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o bin/verdict.wasm
+```
+
+- **SIMD128:** WebAssembly `simd128` is enabled by default. Set `BLOOD_CPU=-mno-simd128` when building for runtimes without SIMD128 support.
+- **Release archive:** Tagged releases publish `verdict-blood-<tag>-wasm32.tar.gz`, which extracts to the versioned directory `verdict-blood-<tag>-wasm32/` containing `verdict.wasm`, `LICENSE`, and `NOTICE`. Verify it against `SHA256SUMS.txt` using the same workflow as native tarballs (Section 2).
+- **Single-threaded runtime:** The `wasm32` build is single-threaded and exports no thread-registration hooks (`thread_enter` / `thread_leave` are not required).
+- **`--rt-prefix`:** Passing `--rt-prefix` does not rename the `wasm32` exports listed below.
+
+### 6.2 Module Imports and Exports
+
+The module requires **zero imports** (`WebAssembly.Module.imports(module)` is empty; instantiate with `{}`) and exports linear `memory` alongside these functions:
+
+| Export | Signature | Notes |
+| --- | --- | --- |
+| `__wasm_call_ctors` | `() -> void` | Call once after instantiation before any other export. |
+| `blood_alloc` | `(size: i32, align: i32) -> i32` | Pass `16` for `align`; convert the returned pointer to unsigned with `>>> 0`. Returns `0` on allocation failure. |
+| `blood_free` | `(ptr: i32, size: i32) -> void` | Free a buffer previously allocated with `blood_alloc(size, 16)`. |
+| `__blood_last_trap_ptr` | `() -> i32` | Runtime internal. |
+| `verdict_protocol_version` | `() -> i32` | Returns `1`. |
+| `verdict_session_load` | `(req_ptr: i32, req_len: i32, out_handle_ptr: i32, out_buf_ptr: i32, out_buf_len: i32, out_len_ptr: i32) -> i32` | Loads a policy session and writes the `u64` handle to `out_handle_ptr`. |
+| `verdict_session_compile` | `(handle: i64, req_ptr: i32, req_len: i32, out_buf_ptr: i32, out_buf_len: i32, out_len_ptr: i32) -> i32` | Compiles one operation against `handle`. |
+| `verdict_session_describe` | `(handle: i64, out_buf_ptr: i32, out_buf_len: i32, out_len_ptr: i32) -> i32` | Returns sorted policy metadata JSON. |
+| `verdict_session_free` | `(handle: i64) -> i32` | Releases `handle` (`0` on success, `-1` if unknown or already freed). |
+
+### 6.3 Linear Memory, `BigInt`, and Buffer-Retry Rules
+
+- **`BigInt` handles (`i64`):** `verdict_session_compile`, `verdict_session_describe`, and `verdict_session_free` take the `i64` session handle as a JavaScript `BigInt`.
+- **Little-endian `u64` out-slots:** Allocate 8-byte slots for `out_handle` and `out_len` with `blood_alloc(8, 16)` and read them as little-endian unsigned 64-bit integers via `new DataView(memory.buffer).getBigUint64(ptr, true)`.
+- **Recreate views after memory growth:** Any `blood_alloc` or `verdict_session_*` call can grow linear memory, detaching existing `Uint8Array` and `DataView` instances. Never cache a view across calls; construct a fresh view from `instance.exports.memory.buffer` immediately before each read or write.
+- **Buffer-retry loop:** Status codes match Section 3.2 (`0` success, `1` output buffer too small, `-1` invalid handle, `-2` invalid request or compiler error, `-3` handle allocation failure). On status `1`, read the required byte count from `out_len`, free the current output buffer with `blood_free`, allocate a buffer of at least that size, and retry. When `verdict_session_load` returns `1`, it writes `0n` to `out_handle` and leaks no handle.
+
+### 6.4 Runnable JavaScript Example
+
+The snippet below mirrors [`harness/wasm_smoke.mjs`](harness/wasm_smoke.mjs) and runs with Node.js against `bin/verdict.wasm` (or `WASM_PATH`):
+
+```js
+import { readFileSync } from "node:fs";
+
+const bytes = readFileSync(process.env.WASM_PATH ?? "bin/verdict.wasm");
+const { instance } = await WebAssembly.instantiate(bytes, {});
+const e = instance.exports;
+e.__wasm_call_ctors();
+if (e.verdict_protocol_version() !== 1) throw new Error("unexpected protocol version");
+
+const alloc = (size) => {
+  const ptr = e.blood_alloc(size, 16) >>> 0;
+  if (ptr === 0) throw new Error(`blood_alloc(${size}) failed`);
+  return ptr;
+};
+const readU64 = (ptr) => new DataView(e.memory.buffer).getBigUint64(ptr, true);
+const handleSlot = alloc(8), lengthSlot = alloc(8);
+
+function callJson(fn, prefixArgs, request) {
+  const reqBytes = request == null ? null : new TextEncoder().encode(JSON.stringify(request));
+  const reqPtr = reqBytes ? alloc(reqBytes.length) : 0;
+  try {
+    if (reqBytes) new Uint8Array(e.memory.buffer).set(reqBytes, reqPtr);
+    const args = fn === e.verdict_session_load ? [...prefixArgs, reqPtr, reqBytes.length, handleSlot]
+      : fn === e.verdict_session_compile ? [...prefixArgs, reqPtr, reqBytes.length] : [...prefixArgs];
+    for (let cap = 256; ;) {
+      const outCap = cap, outPtr = alloc(outCap);
+      try {
+        const status = fn(...args, outPtr, outCap, lengthSlot);
+        const outLen = Number(readU64(lengthSlot));
+        if (status === 1) { cap = outLen; continue; }
+        const text = outLen ? new TextDecoder().decode(new Uint8Array(e.memory.buffer, outPtr, outLen)) : "";
+        if (status !== 0) throw new Error(`verdict wasm error ${status}: ${text}`);
+        return JSON.parse(text);
+      } finally { e.blood_free(outPtr, outCap); }
+    }
+  } finally { if (reqPtr) e.blood_free(reqPtr, reqBytes.length); }
+}
+
+try {
+  const policyVd = '@table("docs", id: "text") declare doc(Document); allow(User:a, "read", d) if doc(d);';
+  callJson(e.verdict_session_load, [], { dialect: "postgres", policyVd });
+  const handle = readU64(handleSlot); // BigInt
+  try {
+    const meta = callJson(e.verdict_session_describe, [handle], null);
+    const plan = callJson(e.verdict_session_compile, [handle], {
+      operation: { kind: "authorize", actor: { kind: "identity", entityType: "User", id: "a" },
+        action: "read", resource: { kind: "identity", entityType: "Document", id: "d" } },
+    });
+    console.log({ actions: meta.actions, sql: plan.sql, params: plan.params });
+  } finally { e.verdict_session_free(handle); }
+} finally { e.blood_free(lengthSlot, 8); e.blood_free(handleSlot, 8); }
 ```

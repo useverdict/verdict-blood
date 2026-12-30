@@ -61,7 +61,13 @@ See [`SPEC.md`](SPEC.md) for the compiler protocol and [`harness/README.md`](har
 
 ## C FFI and bindings
 
-Host languages can embed the compiler in-process via the C shared library (`libverdict` + `verdict.h`) or over stdin/stdout via the NDJSON CLI. Prebuilt tagged [GitHub Releases](https://github.com/useverdict/verdict-blood/releases) publish per-target tarballs (`linux-x86_64`, `linux-aarch64`, `macos-arm64`) alongside `SHA256SUMS.txt` for pinning builds. See [`BINDING_GUIDE.md`](BINDING_GUIDE.md) for the C ABI reference, download verification, and host-integration guide.
+Host languages can embed the compiler in-process via the C shared library (`libverdict` + `verdict.h`), as a standalone zero-import WebAssembly module (`verdict.wasm`), or over stdin/stdout via the NDJSON CLI. Prebuilt tagged [GitHub Releases](https://github.com/useverdict/verdict-blood/releases) publish per-target tarballs (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `wasm32`) alongside `SHA256SUMS.txt` for pinning builds. See [`BINDING_GUIDE.md`](BINDING_GUIDE.md) for the C and WebAssembly ABI references, download verification, and host-integration guide.
+
+The `verdict-blood-<tag>-wasm32.tar.gz` release includes `verdict.wasm`. To build it locally, run
+
+```sh
+blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o bin/verdict.wasm
+```
 
 ## Status and contributing
 
