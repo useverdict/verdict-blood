@@ -1,0 +1,8 @@
+Package {
+    name: "verdict.cabi"
+    version: "0.0.2"
+    src: "src"
+    caps: []
+    deps: [Dep { name: "verdict" }]
+    ffi: Ffi { symbols: ["verdict_*"] }
+}

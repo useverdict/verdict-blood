@@ -64,7 +64,7 @@ const start = performance.now();
 if (!skipBuild) {
   const build = spawnSync(
     "blood",
-    ["--db", ".blood-db", "build", "--dev", "-o", "bin/verdict-blood"],
+    ["--db", ".blood-db", "build", "verdict.stdio.main", "--dev", "-o", "bin/verdict-stdio"],
     { cwd: root, encoding: "utf8" },
   );
   if (build.status !== 0) {
@@ -72,7 +72,7 @@ if (!skipBuild) {
     process.exit(build.status || 1);
   }
 }
-const compilerPath = resolve(root, "bin/verdict-blood");
+const compilerPath = resolve(root, "bin/verdict-stdio");
 const postgresUrl = values["postgres-url"] ?? process.env.VERDICT_PG_TEST_URL;
 const quality = values.suite === "quality";
 const fanout = values.suite === "fanout";

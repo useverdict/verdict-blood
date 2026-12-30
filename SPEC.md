@@ -15,7 +15,7 @@ Verdict compiles declarative `.vd` policies (defined in [`LANGUAGE.md`](LANGUAGE
   harness/worker.mjs (Node host: provisions PG 18 / SQLite tables, executes SQL, collects EXPLAIN)
           │  NDJSON Compiler Protocol (stdio)
           ▼
-  bin/verdict-blood (Pure Blood binary: .vd parser, validator, SQL compiler, template cache)
+  bin/verdict-stdio (Pure Blood binary: .vd parser, validator, SQL compiler, template cache)
 ```
 
 - **In scope (Blood binary, C shared library, and WebAssembly module):** `.vd` lexing, parsing, static validation, negative malformed-input rejection, authorization profile composition (`authorize = allow and not deny`), policy introspection (`describe`), deductive and physical SQL compilation, session-scoped template caching, typed parameter binding extraction, proof witness decoding, and the C shared library (`cdylib`) and WebAssembly (`wasm32`) ABIs.
@@ -23,10 +23,10 @@ Verdict compiles declarative `.vd` policies (defined in [`LANGUAGE.md`](LANGUAGE
 
 ## 2. Compile Boundary (Blood NDJSON Stdio Protocol)
 
-The compiled binary `bin/verdict-blood` supports two mutually exclusive CLI flags:
+The compiled binary `bin/verdict-stdio` supports two mutually exclusive CLI flags:
 
-- `verdict-blood --compile-stdio` — persistent session-based compiler over line-delimited JSON on stdin/stdout.
-- `verdict-blood --negative-stdio` — malformed-`.vd` validator over line-delimited JSON on stdin/stdout.
+- `verdict-stdio --compile-stdio` — persistent session-based compiler over line-delimited JSON on stdin/stdout.
+- `verdict-stdio --negative-stdio` — malformed-`.vd` validator over line-delimited JSON on stdin/stdout.
 
 Stdout must contain **only** one JSON object per response line; diagnostics or debug logs go to stderr.
 
@@ -291,10 +291,10 @@ The process must **never** panic, segfault, hang, or exit non-zero on malformed 
 
 ### 2.3 C Shared Library ABI (`cdylib`)
 
-In addition to the NDJSON CLI binary, the compiler builds as a native C shared library with a generated header:
+In addition to the NDJSON stdio binary, the compiler builds as a native C shared library with a generated header:
 
 ```sh
-blood build --dev --emit cdylib --emit-header bin/verdict.h --rt-prefix verdict_rt -o bin/libverdict.so
+blood build verdict.cabi --dev --emit cdylib --emit-header bin/verdict.h --rt-prefix verdict_rt -o bin/libverdict.so
 ```
 
 (Use `.dylib` on macOS.)
@@ -328,7 +328,7 @@ See [`BINDING_GUIDE.md`](BINDING_GUIDE.md) for full host-language integration de
 The compiler also builds as a standalone, zero-import WebAssembly module:
 
 ```sh
-blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o bin/verdict.wasm
+blood build verdict.cabi --release --opt z --target wasm32-unknown-unknown --emit cdylib -o bin/verdict.wasm
 ```
 
 - **Target features:** `simd128` is enabled by default. Build with `BLOOD_CPU=-mno-simd128` for runtimes without WebAssembly SIMD128 support.

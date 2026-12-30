@@ -1,6 +1,6 @@
 namespace verdict
 
-priv const protocol_version: u32 = 1
+pub const protocol_version: u32 = 1
 
 @derive(std.Json)
 priv struct DescribedColumn {
@@ -126,6 +126,6 @@ priv fn metadata(policy: Policy) -> str {
     std.text.join(fields,",")
 }
 
-priv fn describe(session: Session, id: str) -> str {
+pub fn describe(session: Session, id: str) -> str {
     "{\"id\":${std.json.encode(id)},\"ok\":true,${session.description}}"
 }

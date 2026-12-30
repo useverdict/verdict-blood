@@ -1,16 +1,22 @@
 # Verdict Blood Binding Author Guide
 
-This guide explains how to embed the Verdict Blood compiler into host languages such as Julia, Python, Ruby, Go, Rust, C/C++, or JavaScript/TypeScript by linking against the native C shared library (`libverdict.so` / `libverdict.dylib`), instantiating the standalone WebAssembly module (`verdict.wasm`), or spawning the NDJSON stdio binary (`bin/verdict-blood`). Bindings can download a prebuilt `v0.x` pre-alpha release tarball from GitHub Releases (verified with `SHA256SUMS.txt`) or build from source.
+This guide explains how to embed the Verdict Blood compiler into host languages such as Julia, Python, Ruby, Go, Rust, C/C++, or JavaScript/TypeScript by linking against the native C shared library (`libverdict.so` / `libverdict.dylib`), instantiating the standalone WebAssembly module (`verdict.wasm`), or spawning the NDJSON stdio binary (`bin/verdict-stdio`). Bindings can download a prebuilt `v0.x` pre-alpha release tarball from GitHub Releases (verified with `SHA256SUMS.txt`) or build from source.
 
 The compiler is pure: it parses `.vd` policies, validates them, caches compiled templates per session, and emits parameterized PostgreSQL or SQLite SQL. Your host binding owns database connections, parameter binding, query execution, and row decoding.
 
 ## 1. Choosing an Integration Surface
 
+Blood applications can use the pure root package directly. Run
+`blood pkg add github:useverdict/verdict-blood@vX.Y.Z` with a workspace release
+tag. The library works with `caps: []` and needs no FFI permission.
+For other hosts, build `verdict.cabi` from `cabi/` for C or Wasm, or
+`verdict.stdio.main` from `stdio/` for stdio.
+
 | Surface | Artifact | Transport | Best for |
 | --- | --- | --- | --- |
 | **C shared library (`cdylib`)** | `bin/libverdict.so` (Linux) or `bin/libverdict.dylib` (macOS) + `bin/verdict.h` | In-process C ABI (`@ccall`, `ctypes`, `cgo`, `libloading`) | Native SDKs, low-latency per-request compilation, zero subprocess management |
 | **WebAssembly module (`wasm32`)** | `bin/verdict.wasm` | In-process zero-import WebAssembly ABI | JavaScript/TypeScript runtimes, browsers, and sandboxed hosts without native FFI |
-| **NDJSON stdio binary** | `bin/verdict-blood --compile-stdio` | Line-delimited JSON over stdin/stdout pipes | Process-isolated workers, scripting languages without C FFI, or quick prototypes |
+| **NDJSON stdio binary** | `bin/verdict-stdio --compile-stdio` | Line-delimited JSON over stdin/stdout pipes | Process-isolated workers, scripting languages without C FFI, or quick prototypes |
 
 Both surfaces share the same compiler core, template cache, and JSON schemas (see [`SPEC.md`](SPEC.md)).
 
@@ -20,20 +26,20 @@ Prerequisites: [Blood](https://blood-lang.org) `0.0.26` with Clang 16+ (`clang`,
 
 ```sh
 # Linux
-blood build --dev --emit cdylib --emit-header bin/verdict.h --rt-prefix verdict_rt -o bin/libverdict.so
+blood build verdict.cabi --dev --emit cdylib --emit-header bin/verdict.h --rt-prefix verdict_rt -o bin/libverdict.so
 
 # macOS
-blood build --dev --emit cdylib --emit-header bin/verdict.h --rt-prefix verdict_rt -o bin/libverdict.dylib
+blood build verdict.cabi --dev --emit cdylib --emit-header bin/verdict.h --rt-prefix verdict_rt -o bin/libverdict.dylib
 ```
 
 - `--emit cdylib` builds a self-contained shared library with hidden runtime symbols.
 - `--emit-header bin/verdict.h` generates the exact C11 header for all `@export` functions and runtime lifecycle helpers.
 - `--rt-prefix verdict_rt` namespaces Blood runtime hooks as `verdict_rt_*` so they do not collide with other Blood libraries loaded in the same process.
 
-To build the standalone NDJSON CLI instead:
+To build the standalone NDJSON stdio binary instead:
 
 ```sh
-blood build --dev -o bin/verdict-blood
+blood build verdict.stdio.main --dev -o bin/verdict-stdio
 ```
 
 ### Prebuilt Release Tarballs (v0.x Pre-Alpha)
@@ -49,7 +55,7 @@ Pre-alpha `v0.x` tags are published on [GitHub Releases](https://github.com/usev
 
 Each native `verdict-blood-<tag>-<target>.tar.gz` extracts to a single versioned directory (`verdict-blood-<tag>-<target>/`) containing:
 
-- **CLI:** `bin/verdict-blood`
+- **Stdio binary:** `bin/verdict-stdio`
 - **C shared library:** `lib/libverdict.so` (Linux) or `lib/libverdict.dylib` (macOS), built with `--release --emit cdylib --rt-prefix verdict_rt`
 - **C header:** `include/verdict.h`
 - **Legal notices:** `LICENSE` and `NOTICE`
@@ -95,8 +101,8 @@ After loading the shared library, call `verdict_protocol_version()` and confirm 
 
 ### Source Checkout vs. Distribution Layouts
 
-- **Source checkout:** In a checkout of this repository, `bin/` (gitignored) is the conventional local build directory for `bin/libverdict.so` (Linux), `bin/libverdict.dylib` (macOS), `bin/verdict.h`, and `bin/verdict-blood`.
-- **Standard installation / distribution layout:** Release tarballs place the CLI at `bin/verdict-blood`, the shared library at `lib/libverdict.so` (Linux) or `lib/libverdict.dylib` (macOS), and the C header at `include/verdict.h` inside the top-level `verdict-blood-<tag>-<target>/` directory. Do not hardcode a relative `bin/` path in a published SDK—ship platform-specific libraries via your ecosystem's native artifact mechanism (for example, Julia `Artifacts.toml` / JLL packages, Python wheel `package_data`, Ruby native extensions, or standard `lib/`/`include/` prefixes) and expose a configurable override (such as `VERDICT_LIB_PATH` or an explicit library path option) so developers can test against a local source build.
+- **Source checkout:** In a checkout of this repository, `bin/` (gitignored) is the conventional local build directory for `bin/libverdict.so` (Linux), `bin/libverdict.dylib` (macOS), `bin/verdict.h`, and `bin/verdict-stdio`.
+- **Standard installation / distribution layout:** Release tarballs place the stdio binary at `bin/verdict-stdio`, the shared library at `lib/libverdict.so` (Linux) or `lib/libverdict.dylib` (macOS), and the C header at `include/verdict.h` inside the top-level `verdict-blood-<tag>-<target>/` directory. Do not hardcode a relative `bin/` path in a published SDK—ship platform-specific libraries via your ecosystem's native artifact mechanism (for example, Julia `Artifacts.toml` / JLL packages, Python wheel `package_data`, Ruby native extensions, or standard `lib/`/`include/` prefixes) and expose a configurable override (such as `VERDICT_LIB_PATH` or an explicit library path option) so developers can test against a local source build.
 
 ## 3. C ABI Reference
 
@@ -506,7 +512,7 @@ The compiler builds as a standalone, zero-import WebAssembly module (`verdict.wa
 ### 6.1 Building and Release Packaging
 
 ```sh
-blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o bin/verdict.wasm
+blood build verdict.cabi --release --opt z --target wasm32-unknown-unknown --emit cdylib -o bin/verdict.wasm
 ```
 
 - **SIMD128:** WebAssembly `simd128` is enabled by default. Set `BLOOD_CPU=-mno-simd128` when building for runtimes without SIMD128 support.

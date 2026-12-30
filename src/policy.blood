@@ -6,7 +6,7 @@ priv enum Dialect {
     Sqlite
 }
 
-priv enum Problem {
+pub enum Problem {
     Invalid { message: str }
 }
 

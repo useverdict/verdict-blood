@@ -50,12 +50,12 @@ jobs:
           blood test
           blood check
           blood lint
-          blood build --dev -o bin/verdict-blood
-          blood build --dev --emit cdylib --emit-header bin/verdict.h --rt-prefix verdict_rt -o bin/libverdict.so
+          blood build verdict.stdio.main --dev -o bin/verdict-stdio
+          blood build verdict.cabi --dev --emit cdylib --emit-header bin/verdict.h --rt-prefix verdict_rt -o bin/libverdict.so
           sh harness/ffi_smoke.sh
       - name: Build and test standalone WebAssembly
         run: |
-          blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o bin/verdict.wasm
+          blood build verdict.cabi --release --opt z --target wasm32-unknown-unknown --emit cdylib -o bin/verdict.wasm
           node harness/wasm_smoke.mjs
       - name: Install harness dependencies
         run: pnpm --dir harness install --frozen-lockfile --node-linker=hoisted

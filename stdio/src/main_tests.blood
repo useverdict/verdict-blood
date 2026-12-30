@@ -1,0 +1,133 @@
+namespace verdict.stdio
+
+test "compiler responds to a load request" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"id\":\"1\",\"op\":\"load\",\"sessionId\":\"s\"}\n")
+        run(false) ?? ()
+        let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert output.contains("\"compileMicros\":")
+    }
+}
+
+test "compiler tracks sessions and rejects invalid operations" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"id\":\"1\",\"op\":\"compile\",\"sessionId\":\"s\"}\n{\"id\":\"2\",\"op\":\"load\",\"sessionId\":\"s\"}\n{\"id\":\"3\",\"op\":\"compile\",\"sessionId\":\"s\",\"operation\":{\"kind\":\"prove\"}}\n{\"id\":\"4\",\"op\":\"unload\",\"sessionId\":\"s\"}\n{\"id\":\"5\",\"op\":\"bad\"}\nnot json\n")
+        run(false) ?? ()
+        let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert output.contains("UNKNOWN_SESSION")
+        assert output.contains("COMPILE_ERROR")
+        assert output.contains("\"id\":\"4\",\"ok\":true")
+        assert output.contains("UNKNOWN_OP")
+        assert output.contains("INVALID_JSON")
+    }
+}
+
+test "negative mode rejects policy" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"id\":\"n\",\"policyVd\":\"bad\"}\n")
+        run(true) ?? ()
+        let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert output.contains("\"rejected\":true")
+        assert output.contains("ParseError")
+    }
+}
+
+test "framing and required fields" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(" \r\n{\"op\":\"load\",\"sessionId\":\"s\"}\r\n{\"id\":\"a\",\"op\":\"load\"}\n{\"id\":\"b\",\"op\":\"load\",\"sessionId\":\"s\"}")
+        run(false) ?? ()
+        let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert output.contains("INVALID_REQUEST")
+        assert output.contains("\"id\":\"b\",\"ok\":true")
+        assert !output.contains("INVALID_JSON")
+    }
+}
+
+test "session rebinds query parameters" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"id\":\"l\",\"op\":\"load\",\"sessionId\":\"s\",\"policyVd\":\"declare p(int);\"}\n")
+        for n in ["1", "2"] {
+            std.sys.Stdio.Capture.feed_text("{\"id\":\"$n\",\"op\":\"compile\",\"sessionId\":\"s\",\"operation\":{\"kind\":\"query\",\"predicate\":\"p\",\"args\":[{\"bound\":{\"kind\":\"int\",\"value\":\"$n\"}}]}}\n")
+        }
+        run(false) ?? ()
+        let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert output.contains("\"cacheHit\":true")
+        assert output.contains("\"value\":\"2\"")
+    }
+}
+
+test "describe reports sorted public policy metadata and rejects unknown sessions" {
+    let sessions: Map<str,verdict.Session> = Map.new()
+    let source = "@table(\"docs\", id: \"text\") declare doc(Document); @context declare member(User,Group); declare $$limit: int; const $$edit = \"write\"; allow(User:a,$$edit,d) if doc(d); deny(User:b,\"read\",Document:d);"
+    let request = verdict.Request { id: "l",op: "load",sessionId: "s",policyVd: source,dialect: "sqlite" }
+    let _loaded = verdict.response(std.json.encode(request),false,mut sessions)
+    let query = "{\"id\":\"d\",\"op\":\"describe\",\"sessionId\":\"s\"}"
+    let result = verdict.response(query,false,mut sessions)
+    assert result.contains("\"protocolVersion\":1")
+    assert result.contains("\"dialect\":\"sqlite\"")
+    assert result.contains("\"profile\":\"authorization\"")
+    assert result.contains("\"tables\":[{\"tableName\":\"docs\",\"predicate\":\"doc\",\"columns\":[{\"name\":\"id\",\"sqlType\":\"text\"}]}]")
+    assert result.contains("\"contextPredicates\":[{\"predicate\":\"member\",\"argumentTypes\":[\"User\",\"Group\"]}]")
+    assert result.contains("\"globals\":[{\"name\":\"limit\",\"type\":\"int\"}]")
+    assert result.contains("\"predicates\":[\"allow\",\"authorize\",\"deny\",\"doc\",\"member\"]")
+    assert result.contains("\"entityTypes\":[\"Document\",\"Group\",\"User\"]")
+    assert result.contains("\"actions\":[\"read\",\"write\"]")
+    assert verdict.response(query,false,mut sessions).contains("\"ok\":true")
+    let missing = verdict.response(query.replace("\"s\"","\"other\""),false,mut sessions)
+    assert missing.contains("UNKNOWN_SESSION")
+}
+
+test "invalid field type includes JSON diagnostic" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"id\":\"x\",\"operation\":{\"kind\":\"sql.exists\",\"correlated\":\"resource\"}}\n")
+        run(false) ?? ()
+        let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert output.contains("\"id\":null")
+        assert output.contains("INVALID_JSON")
+        assert output.contains("expected")
+    }
+}
+
+test "decodeProof distinguishes a miss from an empty witness" {
+    let sessions: Map<str,verdict.Session> = Map.new()
+    let miss = verdict.response("{\"id\":\"1\",\"op\":\"decodeProof\",\"rows\":[]}",false,mut sessions)
+    assert miss.contains("{\"kind\":\"proof\",\"value\":false,\"steps\":[]}")
+    let hit = verdict.response("{\"id\":\"2\",\"op\":\"decodeProof\",\"rows\":[{\"vertex\":null,\"premises\":\"[]\"}]}",false,mut sessions)
+    assert hit.contains("{\"kind\":\"proof\",\"value\":true,\"steps\":[]}")
+}
+
+test "decodeProof chooses the shortest mutual recursion path through a cycle" {
+    let sessions: Map<str,verdict.Session> = Map.new()
+    let output = verdict.response("{\"id\":\"x\",\"op\":\"decodeProof\",\"rows\":[{\"vertex\":null,\"premises\":[\"w:[0,\\\"c\\\"]\"]},{\"vertex\":\"w:[0,\\\"c\\\"]\",\"premises\":[\"w:[1,\\\"b\\\"]\",[\"end\"]]},{\"vertex\":\"w:[1,\\\"b\\\"]\",\"premises\":[\"w:[0,\\\"a\\\"]\",[\"middle\"]]},{\"vertex\":\"w:[0,\\\"a\\\"]\",\"premises\":[\"w:[0,\\\"c\\\"]\",[\"cycle\"]]},{\"vertex\":\"w:[0,\\\"a\\\"]\",\"premises\":[[\"start\"]]},{\"vertex\":\"w:[0,\\\"c\\\"]\",\"premises\":[\"w:[0,\\\"a\\\"]\",[\"short\"]]}]}",false,mut sessions)
+    assert output.contains("\"steps\":[{\"predicate\":\"start\",\"terms\":[]},{\"predicate\":\"short\",\"terms\":[]}]")
+}
+
+test "decodeProof breaks frontier and goal ties and retains the first fact" {
+    let sessions: Map<str,verdict.Session> = Map.new()
+    let output = verdict.response("{\"id\":\"x\",\"op\":\"decodeProof\",\"rows\":[{\"vertex\":null,\"premises\":[]},{\"vertex\":null,\"premises\":[[\"z\"],[\"long\"],[\"extra\"]]},{\"vertex\":null,\"premises\":[[\"z\"],[\"x\"]]},{\"vertex\":null,\"premises\":[\"v:[1]\",[\"a\"],\"w:[0,\\\"a\\\"]\"]},{\"vertex\":\"v:[1]\",\"premises\":[\"w:[0,\\\"a\\\"]\",[\"b\"]]},{\"vertex\":\"w:[0,\\\"a\\\"]\",\"premises\":[[\"z\"]]},{\"vertex\":\"w:[0,\\\"a\\\"]\",\"premises\":\"[[\\\"a\\\"]]\"}]}",false,mut sessions)
+    assert output.contains("\"steps\":[{\"predicate\":\"a\",\"terms\":[]},{\"predicate\":\"b\",\"terms\":[]}]")
+}
+
+test "decodeProof rejects a dangling reference" {
+    let sessions: Map<str,verdict.Session> = Map.new()
+    let output = verdict.response("{\"id\":\"x\",\"op\":\"decodeProof\",\"rows\":[{\"vertex\":null,\"premises\":[\"w:[0,\\\"a\\\"]\"]}]}",false,mut sessions)
+    assert output.contains("INVALID_JSON")
+}
+
+test "decodeProof rejects a malformed tuple" {
+    let sessions: Map<str,verdict.Session> = Map.new()
+    let output = verdict.response("{\"id\":\"x\",\"op\":\"decodeProof\",\"rows\":[{\"vertex\":null,\"premises\":[[\"p\",\"int\"]]}]}",false,mut sessions)
+    assert output.contains("INVALID_JSON")
+}
+
+test "decodeProof rejects missing vertex" {
+    let sessions: Map<str,verdict.Session> = Map.new()
+    let output = verdict.response("{\"id\":\"x\",\"op\":\"decodeProof\",\"rows\":[{\"premises\":[]}]}",false,mut sessions)
+    assert output.contains("INVALID_JSON")
+}
+
+test "decodeProof preserves scalar and identity terms" {
+    let sessions: Map<str,verdict.Session> = Map.new()
+    let output = verdict.response("{\"id\":\"x\",\"op\":\"decodeProof\",\"rows\":[{\"vertex\":null,\"premises\":[[\"p\",\"boolean\",1,\"int\",\"9223372036854775807\",\"User\",\"a\",\"timestamptz\",\"1969-12-31T23:59:59.123000Z\"]]}]}",false,mut sessions)
+    assert output.contains("\"epochMicros\":\"-877000\",\"iso\":\"1969-12-31T23:59:59.123000Z\"")
+}

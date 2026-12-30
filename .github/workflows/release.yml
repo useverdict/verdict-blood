@@ -14,7 +14,26 @@ permissions:
   contents: read
 
 jobs:
+  verify-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+      - name: Check manifest versions against the tag
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          for manifest in package.blood cabi/package.blood stdio/package.blood; do
+            if [[ $(grep -E '^[[:space:]]*version:' "$manifest") != "    version: \"$version\"" ]]; then
+              echo "::error file=$manifest::Expected version $version"
+              exit 1
+            fi
+          done
+
   build:
+    needs: verify-version
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -63,15 +82,15 @@ jobs:
           rm -rf dist
           if [ "$TARGET" = wasm32 ]; then
             mkdir -p "dist/$name"
-            blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o "dist/$name/verdict.wasm"
+            blood build verdict.cabi --release --opt z --target wasm32-unknown-unknown --emit cdylib -o "dist/$name/verdict.wasm"
             WASM_PATH="dist/$name/verdict.wasm" node harness/wasm_smoke.mjs
           else
             mkdir -p "dist/$name/bin" "dist/$name/lib" "dist/$name/include"
             blood test
             blood check
             blood lint
-            blood build --release -o "dist/$name/bin/verdict-blood"
-            blood build --release --emit cdylib --emit-header "dist/$name/include/verdict.h" --rt-prefix verdict_rt -o "dist/$name/lib/libverdict.$LIB_EXT"
+            blood build verdict.stdio.main --release -o "dist/$name/bin/verdict-stdio"
+            blood build verdict.cabi --release --emit cdylib --emit-header "dist/$name/include/verdict.h" --rt-prefix verdict_rt -o "dist/$name/lib/libverdict.$LIB_EXT"
             LIB_PATH="$PWD/dist/$name/lib/libverdict.$LIB_EXT" HEADER_DIR="$PWD/dist/$name/include" sh harness/ffi_smoke.sh
           fi
           cp LICENSE NOTICE "dist/$name/"
@@ -111,7 +130,7 @@ jobs:
           cd dist
           sha256sum -c ./*.sha256
           sha256sum ./*.tar.gz | sed 's|  \./|  |' > SHA256SUMS.txt
-          printf 'Native tarballs contain a versioned directory with `bin/verdict-blood`, `lib/libverdict`, `include/verdict.h`, `LICENSE`, and `NOTICE`. The `verdict-blood-%s-wasm32.tar.gz` archive contains `verdict.wasm`, `LICENSE`, and `NOTICE`.\n' "$TAG" > notes.txt
+          printf 'Native tarballs contain a versioned directory with `bin/verdict-stdio`, `lib/libverdict`, `include/verdict.h`, `LICENSE`, and `NOTICE`. The `verdict-blood-%s-wasm32.tar.gz` archive contains `verdict.wasm`, `LICENSE`, and `NOTICE`.\n' "$TAG" > notes.txt
           prerelease=''
           case "$TAG" in v0.*|*-alpha*|*-beta*|*-rc*) prerelease=--prerelease ;; esac
           gh release create "$TAG" ./*.tar.gz SHA256SUMS.txt --verify-tag --generate-notes --notes-file notes.txt $prerelease
