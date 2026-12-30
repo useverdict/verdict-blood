@@ -1,12 +1,12 @@
 # Verdict SQL Compiler Specification
 
-This specification defines the **observable behavioral contract** and **automated hill-climbing fitness function** for a clean-room Verdict logic-to-SQL compiler implemented in Blood (`verdict_blood`).
+This specification defines the **observable behavioral contract** and **automated hill-climbing fitness function** for a clean-room Verdict logic-to-SQL compiler implemented in Blood (`verdict`).
 
 Internal compiler architecture—AST layout, intermediate representations, pass ordering, optimization algorithms, and cache data structures—is deliberately unconstrained. Any Blood-idiomatic design that satisfies the compile boundary, lowering invariants, and conformance gates below is valid.
 
 ## 1. Scope and System Boundary
 
-Verdict compiles declarative `.vd` policies (defined in [`LANGUAGE.md`](LANGUAGE.md)) and query/authorization requests directly into single-statement parameterized SQL targeting **PostgreSQL** (primary milestone) and **SQLite** (follow-on milestone).
+Verdict compiles declarative `.vd` policies (defined in [`LANGUAGE.md`](LANGUAGE.md)) and query/authorization requests directly into single-statement parameterized SQL targeting **PostgreSQL** and **SQLite**.
 
 ```text
   @useverdict/conformance (Lean 4 / @useverdict/oracle + CST & EXPLAIN Gates)
@@ -115,7 +115,7 @@ Supported `operation.kind` values match `@useverdict/oracle` `BundleOperation`:
 - `"query"` (`predicate`, optional `relation`, `args[]` of `{ bound }` or `{ free, typeName? }`) -> set of ground tuples for the free variables in left-to-right order.
 - `"sql.exists"` (`actor`, `action`, `correlated`, optional `mode`, `traversal`, `actorColumn`, `resourceColumn`, `pairs`, `fragments`, `candidateDomain`) -> composable SQL boolean predicate referencing `sqlContext.outerColumn` (and `outerActorColumn` for 2-column correlation), starting parameter numbering at `sqlContext.startParameter`.
 - `"sql.enumerate"` (`actor`, `action`, `resourceType`, `candidateDomain`) -> composable SQL query returning one column (named by `resultColumn`) of authorized resource values.
-- `"prove"` (`predicate`, optional `relation`, `terms[]`) -> boolean plus grounded proof witness steps (Milestone M3; may return `{ "unsupported": true, "reason": "prove-unsupported" }` in earlier milestones).
+- `"prove"` (`predicate`, optional `relation`, `terms[]`) -> boolean plus grounded proof witness steps (`{ kind: "proof", value, steps }`).
 
 Response (success — SQL plan):
 ```json
@@ -144,7 +144,7 @@ Response (success — static zero-query decision, e.g., provably empty or non-UU
 }
 ```
 
-Response (success — explicitly unsupported operation for current milestone):
+Response (success — explicitly unsupported operation):
 ```json
 {
   "id": "req_2",
@@ -213,7 +213,7 @@ The process must **never** panic, segfault, hang, or exit non-zero on malformed 
 - **Determinism:** Identical policy, schema, dialect, and query shape must produce byte-identical SQL and parameter order across runs (never depend on randomized hash-map iteration).
 - **Value-independent caching:** Reusing a loaded `sessionId` across sequential `requests[]` with different actors, resources, `$globals`, or `@context` facts must never leak stale values or mis-bind parameter slots.
 
-### 3.4 PostgreSQL lowering invariants (Milestones M1–M3)
+### 3.4 PostgreSQL lowering invariants
 - **Native physical columns on homogeneous schemas:** Columns mapped as `uuid`, `integer`, `bigint`, `boolean`, `text`/`varchar`, `timestamptz`, `timestamptz:s`, and `timestamptz:ms` must compare and join natively (`$N::uuid`, bare indexed columns, native `WITH RECURSIVE` working columns) with zero `to_jsonb(...)` boxing and zero `::text` casts blocking B-tree indexes.
 - **Safe heterogeneous fallback:** When one logical slot legitimately combines mixed physical types (e.g., `uuid` and `text` tables for the same predicate) or polymorphic untyped variables, lowering must remain lossless without PostgreSQL type errors or cross-type coercion.
 - **Non-UUID input safety:** Passing a non-UUID identity ID (e.g., `Document:missing`) against a strictly `uuid`-typed column must evaluate safely as non-matching / empty (`staticResult` or false branch) instead of raising PostgreSQL `invalid input syntax for type uuid`.
@@ -221,7 +221,7 @@ The process must **never** panic, segfault, hang, or exit non-zero on malformed 
 - **Native array binds:** Prefer `$N::type[]` with `unnest(...)` over per-element expanded `VALUES` lists for `@context` facts and `filter` candidates to keep SQL shape constant and bind counts within budget.
 - **Dynamic identity ordering guard:** Reject `<`, `<=`, `>`, `>=` comparisons when operands resolve to identities.
 
-### 3.5 SQLite lowering invariants (Milestone M4)
+### 3.5 SQLite lowering invariants
 - **Placeholders & arrays:** Use `?N` placeholders and `json_each(?N)` (passing JSON-encoded arrays) for `@context` and candidate sets.
 - **SARGable index seeks:** Expose bare mapped columns so SQLite plans `SEARCH ... USING [COVERING] INDEX` rather than full `SCAN` + `USE TEMP B-TREE FOR DISTINCT` barriers.
 - **No silent type coercion:** Keep `integer`, `boolean` (`0`/`1`), `text` (`string`), and `identity` disjoint under `COLLATE BINARY`.
@@ -298,18 +298,6 @@ Every fan-out operation must satisfy both invariants simultaneously:
 ### 4.2 Scenario SQL snapshots
 
 `--suite snapshots` compares each scenario’s compiler SQL and parameter counts with the committed files for the selected dialect. Each file lists every operation in request order, including static decisions. Use `--update-snapshots` to regenerate the files after an intended change.
-
-## 5. Vertical Milestones
-
-| Milestone | Scope | Exit gate |
-| --- | --- | --- |
-| **M0: Bootstrap** | Toolchain, Blood skill, `SPEC.md`, `LANGUAGE.md`, `harness/worker.mjs`, `score.mjs`, stub Blood binary | `blood test && blood check && blood lint` green; `score.mjs` runs end-to-end against stub |
-| **M1: Core deductive (PG)** | `.vd` parser/validator, stratification, joins, recursion, `fact_only` negation, `allow`/`deny`, `$globals`, 1:1 PG lowering | `verdict-conformance level1 --dialect pg --seeds 200 --strict` passes |
-| **M2: Mapped PG & native plans** | `@table`, `@where`, `NULL` exclusion, multi-table & `@context` (`unnest`), `uuid`/`int4`/`int8`/`bool`/`text`, native columns + B-tree `EXPLAIN` | `scenarios --dialect pg` + `level2 --dialect pg --seeds 200` pass semantics, `native`, and `explain` gates |
-| **M3: Full PG parity & hardening** | `sql.exists` (`correlated` + `semi-join` + 2-col), `sql.enumerate`, `filter` order/multiplicity, `timestamptz`/`timestamptz:s`/`ms`, `prove`, hot cache rebinding, `negative` fuzzing | Full `scenarios`, `level2`, and `negative --seeds 500` green; zero CST/EXPLAIN gate failures |
-| **M4: Mapped SQLite** | `@database("sqlite")`, `?N`, `json_each`, `COLLATE BINARY`, SARGable `EXPLAIN QUERY PLAN` | `scenarios --dialect sqlite` + `level2 --dialect sqlite --seeds 200` green with `explain` gate |
-| **M5: SQL quality & fan-out gates** | Emitted-SQL structural/readability hygiene, subquery depth and predicate cleanup across PostgreSQL and SQLite, and bounded PostgreSQL 18 fan-out execution | `score.mjs --suite quality --dialect pg` (scenarios, Tier 1 SQL quality gates, and PG 18 fan-out cases A–C) and `score.mjs --suite quality --dialect sqlite` (scenarios and Tier 1 SQL quality gates) both exit `0` at M5 |
-| **M6: SQL compactness & multi-branch fan-out** | Tier 2 SQL compactness (`compactnessBytes`, `unionBranches`, `repeatedTableRefs`) across PostgreSQL and SQLite and Case D (`multi-branch-lineage-point-check`) bounded PG 18 execution, while preserving all prior gates | All conformance, Tier 1 SQL quality, Tier 2 compactness, and PG 18 fan-out gates (including Case D) pass: `score.mjs --suite quality --dialect pg` and `score.mjs --suite quality --dialect sqlite` both exit `0` |
 
 ## Appendix (Non-Normative): Known Database Traps
 

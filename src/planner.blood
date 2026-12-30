@@ -1,4 +1,4 @@
-namespace verdict_blood
+namespace verdict
 
 priv fn component(graph: Map<str,Vec<str>>, root: str) -> Vec<str> {
     let group: Vec<str> = [root.clone()]

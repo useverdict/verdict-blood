@@ -1,4 +1,4 @@
-namespace verdict_blood
+namespace verdict
 
 priv fn closure(graph: Map<str,Vec<str>>, root: str) -> Set<str> {
     let found: Set<str> = Set.new()

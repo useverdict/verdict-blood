@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Blood + Conformance (PG 18 & SQLite)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: verdict_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+        with:
+          version: 12.8.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .node-version
+      - name: Install Clang and Blood toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Blood test, check, lint, and build
+        run: |
+          blood --version
+          blood test
+          blood check
+          blood lint
+          blood build --dev -o bin/verdict-blood
+      - name: Install harness dependencies
+        run: pnpm --dir harness install --frozen-lockfile --node-linker=hoisted
+      - name: Harness lint, format, and unit tests
+        run: |
+          pnpm --dir harness format:check
+          pnpm --dir harness lint
+          pnpm --dir harness test
+      - name: Scenario SQL snapshots (PG & SQLite)
+        run: |
+          node harness/score.mjs --suite snapshots --dialect pg --skip-build
+          node harness/score.mjs --suite snapshots --dialect sqlite --skip-build
+      - name: SQL quality & fan-out gates (PG 18 & SQLite)
+        env:
+          PGOPTIONS: "-c jit=off"
+          VERDICT_PG_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/verdict_test
+        run: |
+          node harness/score.mjs --suite quality --dialect pg --skip-build
+          node harness/score.mjs --suite quality --dialect sqlite --skip-build
+      - name: Negative fuzzing
+        run: node harness/score.mjs --suite negative --seeds 200 --skip-build

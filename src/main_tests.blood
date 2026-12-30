@@ -1,4 +1,4 @@
-namespace verdict_blood
+namespace verdict
 
 test "compiler responds to a load request" {
     provide { std.sys.Stdio.Capture } {

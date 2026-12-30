@@ -1,4 +1,4 @@
-namespace verdict_blood
+namespace verdict
 
 @derive(std.Json)
 priv struct Ground {

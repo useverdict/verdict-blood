@@ -1,4 +1,4 @@
-namespace verdict_blood
+namespace verdict
 
 priv enum Problem {
     Invalid { message: str }

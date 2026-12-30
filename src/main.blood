@@ -1,4 +1,4 @@
-namespace verdict_blood
+namespace verdict
 
 priv fn emit_line(mut pending: std.bytes.Bytes, negative: bool, mut sessions: Map<str,Session>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let line = pending.to_str() ?? "!invalid-utf8!"

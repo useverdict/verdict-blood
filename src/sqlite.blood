@@ -1,4 +1,4 @@
-namespace verdict_blood
+namespace verdict
 
 priv fn sqlite_literal(t: Term) -> str {
     if t.typ == "boolean" {

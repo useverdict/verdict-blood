@@ -1,4 +1,4 @@
-namespace verdict_blood
+namespace verdict
 
 priv fn native(typ: str) -> str {
     match typ {

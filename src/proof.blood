@@ -1,4 +1,4 @@
-namespace verdict_blood
+namespace verdict
 
 // Keep native columns for joins. Only the witness carries logical type tags.
 priv fn proof_fact(k: str, fields: Vec<Field>, sqlite: bool) -> str {

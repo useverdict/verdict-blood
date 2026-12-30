@@ -1,4 +1,4 @@
-namespace verdict_blood
+namespace verdict
 
 // A variant has a single logical signature. Physical mappings of that
 // signature share a union boundary.

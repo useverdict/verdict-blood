@@ -1,6 +1,6 @@
 Package {
-    name: "verdict_blood"
+    name: "verdict"
     version: "0.1.0"
     src: "src"
-    entry: "verdict_blood.main"
+    entry: "verdict.main"
 }
