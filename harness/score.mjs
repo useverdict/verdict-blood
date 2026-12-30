@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, readdirSync, writeFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { analyzeQuality, runFanoutBenchmark } from './quality.mjs';
 import { spawnSync } from 'node:child_process';
@@ -16,16 +16,18 @@ function conformanceCli() {
   return resolve(root,'..',relative);
 }
 const args=process.argv.slice(2), values={suite:'scenarios',dialect:'pg',seeds:'25','conformance-cli':conformanceCli()};
-let json=false, skipBuild=false;
+let json=false, skipBuild=false, update=false;
 for(let i=0;i<args.length;i++) {
   const a=args[i];
-  if(a==='--json') json=true;
+  if(a==='--update-snapshots') update=true;
+  else if(a==='--json') json=true;
   else if(a==='--skip-build') skipBuild=true;
-  else if(a==='--help') {console.log('Usage: node harness/score.mjs [--suite scenarios|quality|fanout|level1|level2|negative] [--dialect pg|sqlite] [--seeds N] [--skip-build] [--postgres-url URL] [--conformance-cli PATH] [--json]');process.exit(0);}
+  else if(a==='--help') {console.log('Usage: node harness/score.mjs [--suite scenarios|quality|snapshots|fanout|level1|level2|negative] [--dialect pg|sqlite] [--seeds N] [--update-snapshots] [--skip-build] [--postgres-url URL] [--conformance-cli PATH] [--json]');process.exit(0);}
   else if(['--suite','--dialect','--seeds','--postgres-url','--conformance-cli'].includes(a) && args[i+1]) values[a.slice(2)]=args[++i];
   else throw Error(`Unknown or incomplete argument: ${a}`);
 }
-if(!['scenarios','quality','fanout','level1','level2','negative'].includes(values.suite) || !['pg','sqlite'].includes(values.dialect) || !/^[1-9]\d*$/.test(values.seeds)) throw Error('Invalid suite, dialect, or seed count');
+if(!['scenarios','quality','snapshots','fanout','level1','level2','negative'].includes(values.suite) || !['pg','sqlite'].includes(values.dialect) || !/^[1-9]\d*$/.test(values.seeds)) throw Error('Invalid suite, dialect, or seed count');
+if(update && values.suite!=='snapshots') throw Error('--update-snapshots requires --suite snapshots');
 if(values.suite==='fanout' && values.dialect!=='pg') throw Error('Fanout requires --dialect pg');
 const start=performance.now();
 if(!skipBuild) {
@@ -37,6 +39,55 @@ const postgresUrl=values['postgres-url'] ?? process.env.VERDICT_PG_TEST_URL;
 const quality=values.suite==='quality';
 const fanout=values.suite==='fanout';
 
+
+async function snapshots() {
+  const { scenarios } = await import(resolve(dirname(values['conformance-cli']), 'scenarios.js'));
+  const bundles = scenarios(values.dialect);
+  const dir = resolve(root,'harness/sql-snapshots',values.dialect);
+  const worker = spawnSync(process.execPath,[
+    resolve(root,'harness/worker.mjs'),'--stdio','--snapshots','--dialect',values.dialect,'--compiler',compilerPath
+  ],{input:bundles.map(bundle=>JSON.stringify({id:bundle.seed,bundle})+'\n').join(''),encoding:'utf8',maxBuffer:32*1024*1024});
+  if(worker.status!==0) throw worker.error ?? Error(worker.stderr);
+  const responses = worker.stdout.trim().split('\n').map(JSON.parse);
+  if(responses.length!==bundles.length) throw Error('Incomplete scenario output');
+  const files = new Map();
+  for(const [i,bundle] of bundles.entries()) {
+    const response = responses[i];
+    if(!response.ok || response.id!==bundle.seed) throw Error(bundle.seed+' '+JSON.stringify(response.error));
+    const operations = response.requests.flatMap(r=>r.operations);
+    const content = operations.map(op=>`-- op: ${op.id} | params: ${op.params}\n${op.sql}`).join('\n\n')+'\n';
+    files.set(bundle.seed+'.sql',content);
+  }
+  if(update) mkdirSync(dir,{recursive:true});
+  const issues = [];
+  let matched = 0;
+  for(const [file,content] of files) {
+    const path = resolve(dir,file);
+    if(update) writeFileSync(path,content);
+    if(!existsSync(path)) issues.push('Missing snapshot '+path);
+    else if(readFileSync(path,'utf8')!==content) {
+      const diff = spawnSync('diff',['-u','--label',file,'--label','emitted/'+file,path,'-'],{input:content,encoding:'utf8'});
+      issues.push(diff.stdout || 'Snapshot differs '+path);
+    } else matched++;
+  }
+  if(existsSync(dir)) {
+    for(const file of readdirSync(dir)) {
+      if(file.endsWith('.sql') && !files.has(file)) issues.push('Unexpected snapshot '+file);
+    }
+  }
+  const result = {suite:'snapshots',dialect:values.dialect,matched,total:files.size,issues,pass:!issues.length};
+  if(json) console.log(JSON.stringify(result));
+  else {
+    for(const issue of issues) console.error(issue);
+    console.log(`${values.dialect} snapshots: ${matched}/${files.size} ${update?'updated':'matched'}`);
+  }
+  process.exitCode = Number(!result.pass);
+}
+
+if(values.suite==='snapshots') {
+  await snapshots();
+  process.exit();
+}
 
 function scenarios(log) {
   const suite=quality?'scenarios':values.suite;

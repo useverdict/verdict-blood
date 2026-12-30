@@ -23,6 +23,9 @@ priv fn literal(t: Term, sqlite: bool) -> str {
     if t.typ == "int" {
         return "'${t.value}'::bigint"
     }
+    if !t.value.contains("\\") {
+        return "'${t.value.replace("'","''")}'"
+    }
     let escaped = t.value.replace("\\","\\\\").replace("'","''")
     "E'$escaped'"
 }
@@ -161,7 +164,7 @@ priv fn project(v: Field, cast: str, sqlite: bool) -> str {
     if cast == "uuid" && v.physical == "text" {
         return safe_uuid(v.sql)
     }
-    if cast == "text" && v.physical == "text" && v.sql.starts_with("E'") {
+    if cast == "text" && v.physical == "text" && (v.sql.starts_with("E'") || v.sql.starts_with("'")) {
         return "${v.sql}::text COLLATE \"C\""
     }
     if v.default_collation && cast == v.physical {
@@ -175,6 +178,9 @@ priv struct Branch {
     fields: Vec<Field> = []
     sources: Vec<str> = []
     checks: Vec<str> = []
+    operands: Map<str,Vec<str>> = Map.new()
+    cast_keys: Set<str> = Set.new()
+    ordered: Set<str> = Set.new()
     guards: Vec<str> = []
     steps: str = ""
 }
@@ -191,6 +197,9 @@ priv fn existence(rows: Vec<Branch>, inputs: Vec<Field>) -> Branch {
     for check in rows[0].checks {
         if (rows.all { row => row.checks.contains(check) }) {
             common.checks.push(check.clone())
+            if rows[0].operands.lookup(check) is .Some(cols) {
+                common.operands.insert(check.clone(),cols.clone())
+            }
         }
     }
     for guard in rows[0].guards {
@@ -200,7 +209,14 @@ priv fn existence(rows: Vec<Branch>, inputs: Vec<Field>) -> Branch {
     }
     let groups: Map<str,Vec<Branch>> = Map.new()
     for row in rows {
-        let rest = Branch {}
+        let rest = Branch { ordered: row.ordered.clone(),cast_keys: row.cast_keys.clone() }
+        for name in row.ordered.items_view() {
+            let _added = common.ordered.insert(name.clone())
+        }
+        for key in row.cast_keys.items_view() {
+            let _added = common.cast_keys.insert(key.clone())
+        }
+        rest.operands = row.operands.clone()
         rest.sources = row.sources.filter { source => !common.sources.contains(source) }
         rest.checks = row.checks.filter { check => !common.checks.contains(check) }
         rest.guards = row.guards.filter { guard => !common.guards.contains(guard) }
@@ -251,12 +267,66 @@ priv fn predicates(row: Branch) -> Vec<str> {
     checks
 }
 
+// Only direct conjuncts imply non-null. Keep their operands alongside
+// the rendered predicate so quoted values and nested queries stay opaque.
+priv fn comparison_check(mut row: Branch, check: str, left: Field, right: Field) {
+    row.checks.push(check.clone())
+    if left.typ == right.typ {
+        row.operands.insert(check.clone(),[left.sql.clone(),right.sql.clone()])
+        // A comparison on a cast key cannot replace a native index range.
+        if left.physical == "text" && right.physical == "uuid" {
+            let _added = row.cast_keys.insert(right.sql.clone())
+        }
+    }
+}
+
+priv fn source_name(source: str) -> str {
+    let parts = source.split(" AS ")
+    parts[parts.len()-1].split("(")[0].split(" ")[0].clone()
+}
+
 priv fn select_sql(row: Branch, columns: str) -> str {
     let sql = "SELECT $columns"
-    if !row.sources.is_empty() {
-        sql.push("\nFROM ${std.text.join(row.sources,"\nCROSS JOIN ")}")
+    let checks = predicates(row)
+    let implied: Set<str> = Set.new()
+    for check in checks {
+        for col in row.operands.get(check) ?? [] {
+            if !row.cast_keys.contains(col) {
+                implied.insert("$col IS NOT NULL")
+            }
+        }
     }
-    sql.push(where_sql(predicates(row)))
+    checks = checks.filter { check => !implied.contains(check) }
+    let prior: Set<str> = Set.new()
+    for source in row.sources {
+        let name = source_name(source)
+        let conditions: Vec<str> = []
+        for check in checks {
+            let cols = row.operands.get(check) ?? []
+            if cols.len() == 2 {
+                let left = cols[0].split(".")[0]
+                let right = cols[1].split(".")[0]
+                if (left == name && prior.contains(right)) || (right == name && prior.contains(left)) {
+                    conditions.push(check.clone())
+                }
+            }
+        }
+        if prior.len() == 0 {
+            sql.push("\nFROM $source")
+        } else if !conditions.is_empty() {
+            // SQLite uses CROSS JOIN to preserve the indexed inner scan.
+            let join = if row.ordered.contains(name) { "CROSS JOIN" } else { "JOIN" }
+            let on = if source.starts_with("json_each(") && source.contains(" ON ") { " AND " } else { " ON " }
+            sql.push("\n$join $source$on${std.text.join(conditions," AND ")}")
+            checks = checks.filter { check => !conditions.contains(check) }
+        } else if source.starts_with("json_each(") && source.contains(" ON ") {
+            sql.push("\nJOIN $source")
+        } else {
+            sql.push("\nCROSS JOIN $source")
+        }
+        prior.insert(name)
+    }
+    sql.push(where_sql(checks))
     sql
 }
 
@@ -268,6 +338,18 @@ priv fn mapping_row(mut plan: Plan, policy: Policy, m: Mapping, inputs: Vec<Fiel
         names.push(quote(part))
     }
     row.sources.push("${std.text.join(names,".")} AS $name")
+    if plan.sqlite && !m.indexed.is_empty() {
+        // An independently constrained index stays usable on either side.
+        let independent = false
+        for i in 0..m.columns.len() {
+            if m.indexed.contains(m.columns[i]) && (m.head.args[i].literal || (!inputs[i].sql.is_empty() && !inputs[i].local)) {
+                independent = true
+            }
+        }
+        if !independent {
+            let _added = row.ordered.insert(name.clone())
+        }
+    }
     let range_key = if plan.sqlite { sqlite_range_key(m,inputs) } else { "" }
     for i in 0..m.columns.len() {
         let col = "$name.${quote(m.columns[i])}"
@@ -310,7 +392,20 @@ priv fn mapping_row(mut plan: Plan, policy: Policy, m: Mapping, inputs: Vec<Fiel
                 }
             }
         }
-        alternatives.push(std.text.join(conditions," AND "))
+        if m.filters.len() == 1 {
+            for i in 0..conditions.len() {
+                let a = clause[i]
+                if a.args[0].typ != "null" {
+                    let col = "$name.${quote(a.name)}"
+                    row.operands.insert(conditions[i].clone(),[col])
+                }
+                if !row.checks.contains(conditions[i]) {
+                    row.checks.push(conditions[i].clone())
+                }
+            }
+        } else {
+            alternatives.push(std.text.join(conditions," AND "))
+        }
     }
     if !alternatives.is_empty() {
         row.checks.push("(${std.text.join(alternatives," OR ")})")
@@ -388,8 +483,41 @@ priv fn compact(mut plan: Plan, sql: str) -> str {
     let offset: u64 = 0
     let i: u64 = 0
     let marker: u8 = if plan.sqlite { 63 } else { 36 }
+    let blocks: Vec<u64> = []
+    let depth: u64 = 0
     while i < sql.len() {
         let b = sql.byte(i)
+        if b == 40 {
+            let tail = sql[i+1..sql.len()]
+            let block = tail.starts_with("SELECT ") || tail.starts_with("WITH RECURSIVE ") || tail.starts_with("\nSELECT ")
+            blocks.push(depth)
+            if block && depth > 0 && i >= 7 && sql.is_char_boundary(i-7) && sql[i-7..i] == "EXISTS " {
+                depth += 1
+            }
+            if block {
+                depth += 1
+                if !tail.starts_with("\n") {
+                    result.push(sql[offset..i+1])
+                    result.push("\n${std.text.repeat("  ",depth)}")
+                    offset = i+1
+                }
+            }
+        } else if b == 41 {
+            let parent = blocks.pop() ?? depth
+            let block = parent != depth
+            let indent = if block { depth-1 } else { parent }
+            depth = parent
+            if block && i > 0 && sql.byte(i-1) != 10 {
+                result.push(sql[offset..i])
+                result.push("\n${std.text.repeat("  ",indent)}")
+                offset = i
+            }
+        } else if b == 10 && depth > 0 {
+            result.push(sql[offset..i+1])
+            let closing = i+1 < sql.len() && sql.byte(i+1) == 41
+            result.push(std.text.repeat("  ",if closing { depth-1 } else { depth }))
+            offset = i+1
+        }
         if b == 39 || b == 34 {
             i += 1
             while i < sql.len() {

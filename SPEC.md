@@ -261,12 +261,14 @@ All metrics are computed **per emitted SQL statement** across the 19 scenarios (
 | **Mean subquery depth** | All emitted SQL (`ShapeVector.maxSubqueryDepth`) | `<= 2.2` | Gate |
 | **Targeted subquery depth** | `indexed-memberships` `query_0` and `query_1` (`ShapeVector.maxSubqueryDepth`) | `<= 1` each | Gate |
 | **Optimization fences** | `OFFSET 0` (PG) / `LIMIT -1` (SQLite) outside recursive CTEs and `sql.exists` semi-joins | `0` | Gate |
-| **Redundant `IS NOT NULL`** | Same `WHERE` clause combining `col = <bind>` with `col IS NOT NULL` | `0` | Gate |
+| **Redundant `IS NOT NULL`** | Same `WHERE` conjunction combining `col IS NOT NULL` with a strict predicate on that column (`=`, `!=`, `<`, `<=`, `>`, `>=`, or `IN (...)`) | `0` | Gate |
 | **Specialized action literal comparisons** | Action literal comparisons remaining after action specialization (for example, `'read' = $N` or `'read' = ?N`) | `0` | Gate |
 | **Repeated outer bind filters** | Duplicate bind-filter predicates on an outer query | `0` | Gate |
 | **Pass-through wrappers** | `SELECT * FROM (` wrappers | `0` | Gate |
 | **Non-recursive `LATERAL`** | `LATERAL (` joins outside recursive forms | `0` | Gate |
 | **Boolean `DISTINCT` queries** | Boolean operations emitting `SELECT DISTINCT 1 FROM (` instead of `EXISTS (...)` | `0` | Gate |
+| **Dead projection aliases** | Explicit projection aliases in the direct `SELECT` of an `EXISTS` subquery count toward `unprunedBooleans` | `0` | Gate |
+| **Unnecessary escape strings** | PostgreSQL `E'...'` literals without a backslash | `0` | Gate |
 | **Multiline formatting** | Emitted SQL statements with length `> 80` characters | `100%` multiline | Gate |
 | **Table alias hygiene** | `AS a<N>`, `AS preva<N>`, or `AS q` on raw physical tables | `0` | Gate |
 
@@ -292,6 +294,10 @@ Every fan-out operation must satisfy both invariants simultaneously:
 
 1. Return the exact expected authorization or enumeration result.
 2. Keep the sum of `Actual Rows` across the `EXPLAIN (ANALYZE, FORMAT JSON)` plan tree (counting each plan node once) at or below `50`.
+
+### 4.2 Scenario SQL snapshots
+
+`--suite snapshots` compares each scenario’s compiler SQL and parameter counts with the committed files for the selected dialect. Each file lists every operation in request order, including static decisions. Use `--update-snapshots` to regenerate the files after an intended change.
 
 ## 5. Vertical Milestones
 

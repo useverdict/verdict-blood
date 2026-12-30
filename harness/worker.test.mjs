@@ -89,7 +89,7 @@ test('quality counts nested filters, fences and opaque aliases by scope', async 
   const counts = analyzeSql(sql, {kind:'authorize', action:'read', dialect:'sqlite'});
   assert.deepEqual(counts, {
     leafFences:1, redundantPredicates:3, wrapperSelects:1, nonRecursiveLaterals:0,
-    unprunedBooleans:1, opaqueAliases:2, unformatted:1
+    unnecessaryEscapeStrings:0, unprunedBooleans:1, opaqueAliases:2, unformatted:1
   });
 });
 
@@ -177,4 +177,31 @@ test('compactness rejects bloated unions and identifies the peak table', async (
     maxRepeatedTableRefs:12,scenario:'lineage',op:'query_2',table:'docs',pass:false
   });
   assert.equal(quality.pass,false);
+});
+
+test('strict comparisons imply non-null only within the same conjunction', async () => {
+  const { analyzeSql } = await import('./quality.mjs');
+  for (const op of ['=', '!=', '<', '<=', '>', '>=', 'IN']) {
+    const rhs = op === 'IN' ? '(1,2)' : '1';
+    const predicate = 't.x ' + op + ' ' + rhs;
+    const count = where => analyzeSql('SELECT 1 FROM t WHERE ' + where).redundantPredicates;
+    assert.equal(count('t.x IS NOT NULL AND (' + predicate + ')'), 1, op);
+    assert.equal(count('t.x IS NOT NULL OR ' + predicate), 0, op);
+    assert.equal(count('t.x IS NOT NULL AND (' + predicate + ' OR y = 2)'), 0, op);
+  }
+  assert.equal(analyzeSql('SELECT 1 WHERE x IS NOT NULL AND y >= x').redundantPredicates, 1);
+});
+
+test('EXISTS counts only aliases on its own projection', async () => {
+  const { analyzeSql } = await import('./quality.mjs');
+  const sql = 'SELECT EXISTS (SELECT 1 AS v0 FROM (SELECT x AS id FROM t) AS d) AS allowed';
+  assert.equal(analyzeSql(sql).unprunedBooleans, 1);
+  assert.equal(analyzeSql(sql.replace(' AS v0','')).unprunedBooleans, 0);
+});
+
+test('only PG escape literals without backslashes count', async () => {
+  const { analyzeSql } = await import('./quality.mjs');
+  const sql = String.raw`SELECT E'viewer', e'it''s', E'a\\b', 'E''text''', "E'column'" -- E'comment'`;
+  assert.equal(analyzeSql(sql,{dialect:'pg'}).unnecessaryEscapeStrings, 2);
+  assert.equal(analyzeSql(sql,{dialect:'sqlite'}).unnecessaryEscapeStrings, 0);
 });

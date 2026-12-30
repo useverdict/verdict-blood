@@ -24,7 +24,8 @@ node harness/score.mjs [options]
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--suite <name>` | `scenarios` | Conformance or quality suite: `scenarios`, `level1`, `level2`, `negative`, `quality` (`scenarios` + SQL quality gates, plus PG fan-out on `--dialect pg`), or `fanout` (`pg` only). |
+| `--suite <name>` | `scenarios` | Conformance or quality suite: `scenarios`, `level1`, `level2`, `negative`, `quality` (`scenarios` + SQL quality gates, plus PG fan-out on `--dialect pg`), `snapshots` (compare compiler SQL), or `fanout` (`pg` only). |
+| `--update-snapshots` | off | Regenerate the selected dialect’s snapshots with `--suite snapshots`. |
 | `--dialect <name>` | `pg` | Target dialect: `pg` or `sqlite` (not passed to the CLI for `negative`; `fanout` requires `pg`). |
 | `--seeds <N>` | `25` | Positive integer seed count passed for `level1`, `level2`, and `negative`. |
 | `--skip-build` | off | Reuse existing `bin/verdict-blood` instead of running `blood build --dev -o bin/verdict-blood`. |
@@ -34,6 +35,17 @@ node harness/score.mjs [options]
 | `--help` | off | Print usage and exit. |
 
 `score.mjs` exits with a non-zero status on any conformance, SQL quality, or fan-out gate failure (as well as invalid arguments, such as `--suite fanout --dialect sqlite`).
+
+### Scenario SQL snapshots
+
+Run the snapshot suite without a database connection. The suite compiles all 19 scenarios in request order and compares the output with `harness/sql-snapshots/<dialect>/<scenario>.sql`. Each operation starts with `-- op: <id> | params: <count>`. Static decisions use `-- <static>` in place of SQL. A missing or unexpected file or a SQL difference fails the run. The suite prints a unified diff for changed files.
+
+```sh
+node harness/score.mjs --suite snapshots --dialect pg
+node harness/score.mjs --suite snapshots --dialect sqlite
+```
+
+For an intentional SQL change, append `--update-snapshots` to each command and review the resulting Git diff.
 
 ### Examples
 
@@ -64,7 +76,7 @@ node harness/score.mjs --suite negative --seeds 500
 `--suite quality` evaluates every emitted SQL statement across the 19 scenarios (`123` emitted SQL statements per dialect, excluding `staticResult` zero-SQL responses) against the Tier 1 SQL quality and Tier 2 compactness gates defined in [`SPEC.md`](../SPEC.md#41-sql-quality--scalability-gates), and also runs the PostgreSQL 18 fan-out suite when `--dialect pg` is selected. `--suite fanout` runs only the PostgreSQL 18 fan-out suite and requires `--dialect pg`.
 
 - **Informational metrics:** UTF-8 SQL byte length (`mean`) and `UNION`/`UNION ALL` separator count (`mean`).
-- **Tier 1 SQL quality gates:** mean `ShapeVector.maxSubqueryDepth <= 2.2` and `indexed-memberships` `query_0`/`query_1 <= 1`; zero `OFFSET 0` (PG) / `LIMIT -1` (SQLite) outside recursive CTEs and `sql.exists` semi-joins; zero redundant same-`WHERE` `col = <bind>` with `IS NOT NULL`, specialized action literal comparisons, or repeated outer bind filters; zero `SELECT * FROM (` wrappers, non-recursive `LATERAL (`, or boolean `SELECT DISTINCT 1 FROM (` queries; `100%` multiline formatting above 80 characters; zero `AS a<N>`, `AS preva<N>`, or `AS q` aliases on raw tables.
+- **Tier 1 SQL quality gates:** mean `ShapeVector.maxSubqueryDepth <= 2.2` and `indexed-memberships` `query_0`/`query_1 <= 1`; zero `OFFSET 0` (PG) / `LIMIT -1` (SQLite) outside recursive CTEs and `sql.exists` semi-joins; zero redundant `IS NOT NULL` checks paired with strict comparisons or `IN` in the same conjunction, specialized action literal comparisons, or repeated outer bind filters; zero `SELECT * FROM (` wrappers, non-recursive `LATERAL (`, boolean `SELECT DISTINCT 1 FROM (` queries, projection aliases inside `EXISTS`, or PostgreSQL escape strings without backslashes; `100%` multiline formatting above 80 characters; zero `AS a<N>`, `AS preva<N>`, or `AS q` aliases on raw tables.
 - **Tier 2 compactness gates:**
   - `compactnessBytes`: nearest-rank UTF-8 byte length `p95 <= 8000` and `max <= 12000`.
   - `unionBranches`: `max <= 10` `UNION` and `UNION ALL` separators per emitted SQL statement (`mean` informational).

@@ -10,6 +10,7 @@ const opt = (name, fallback) => { const i=args.indexOf(name); return i<0 ? fallb
 const negative = args.includes('--negative-stdio');
 const dialect = opt('--dialect','pg');
 const compiler = opt('--compiler');
+const snapshots = args.includes('--snapshots');
 const qualityLog = opt('--quality-log');
 if (!compiler || (!negative && (!args.includes('--stdio') || !['pg','sqlite'].includes(dialect)))) throw Error('expected --stdio --dialect pg|sqlite --compiler PATH, or --negative-stdio --compiler PATH');
 const child=spawn(compiler,[negative?'--negative-stdio':'--compile-stdio'],{stdio:['pipe','pipe','inherit']});
@@ -199,7 +200,7 @@ async function execute(db, plan, operation) {
   return {result,telemetry:{compileMicros:plan.compileMicros,sql:[sql],paramCount:params.length,explain:dialect==='pg'?explain[0]['QUERY PLAN']:explain.map(r=>({detail:r.detail}))}};
 }
 async function evaluate(bundle) {
-  const db=await database(bundle); const sessionId=`s${serial++}`; let loaded=false;
+  const db=snapshots ? {tables:bundle.physicalTables,close:()=>{}} : await database(bundle); const sessionId=`s${serial++}`; let loaded=false;
   try {
     await call({id:`${sessionId}:load`,op:'load',sessionId,dialect:dialect==='pg'?'postgres':'sqlite',profile:bundle.renderedPolicyVd?.includes('@profile("general")')?'general':'authorization',policyVd:bundle.renderedPolicyVd,tables:db.tables,contextPredicates:bundle.declarations.predicates.filter(p=>p.acceptContext).map(p=>p.name)}); loaded=true;
     const requests=[];
@@ -208,6 +209,11 @@ async function evaluate(bundle) {
       for(const operation of request.operations) {
         const sqlContext={startParameter:1,outerColumn:operation.pairs?`c.${quote(operation.resourceColumn)}`:'c.id',outerPhysicalType:'text',outerActorColumn:operation.pairs?`c.${quote(operation.actorColumn)}`:'c.actor_id',outerActorPhysicalType:'text'};
         const plan=await call({id:`${sessionId}:${serial++}`,op:'compile',sessionId,requestId:request.id,runtimeBindings:request.runtimeBindings,contextFacts:request.contextFacts,operation,...(operation.kind.startsWith('sql.')?{sqlContext}:{})});
+        if(snapshots) {
+          if(!plan.sql && !plan.staticResult) throw Error('Missing plan for '+operation.id);
+          operations.push({id:operation.id,sql:plan.sql ?? '-- <static>',params:plan.params?.length ?? 0});
+          continue;
+        }
         const output=await execute(db,plan,operation);
         if(qualityLog && output.telemetry?.sql.length) {
           const {id,kind,action,args}=operation;

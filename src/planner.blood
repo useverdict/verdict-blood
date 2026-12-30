@@ -85,7 +85,7 @@ priv fn match_field(mut row: Branch, col: Field, value: Field, sqlite: bool) {
         condition = "FALSE"
     }
     if !row.checks.contains(condition) {
-        row.checks.push(condition)
+        comparison_check(mut row,condition,col,value)
     }
 }
 
@@ -176,7 +176,13 @@ priv fn premise(mut plan: Plan, policy: Policy, a: Atom, vars: Map<str,Field>) -
     let specialized = plan.sources.get(id) ?? source
     let test_sql = membership(policy,specialized,inputs,plan.sqlite)
     if !test_sql.is_empty() {
-        return [Branch { fields: inputs, checks: [test_sql] }]
+        let row = Branch { fields: inputs.clone(), checks: [test_sql.clone()] }
+        for input in inputs {
+            if input.known.is_empty() {
+                row.operands.insert(test_sql.clone(),[input.sql.clone()])
+            }
+        }
+        return [row]
     }
     // A closed subgoal depends only on parameters, constants or host
     // columns. Reuse its witness test across sibling alternatives.
@@ -204,12 +210,21 @@ priv struct Binding {
 }
 
 priv fn extend(mut binding: Binding, a: Atom, child: Branch, sqlite: bool) {
+    for name in child.ordered.items_view() {
+        let _added = binding.row.ordered.insert(name.clone())
+    }
+    for key in child.cast_keys.items_view() {
+        let _added = binding.row.cast_keys.insert(key.clone())
+    }
     for source in child.sources {
         binding.row.sources.push(source.clone())
     }
     for check in child.checks {
         if !binding.row.checks.contains(check) {
             binding.row.checks.push(check.clone())
+            if child.operands.lookup(check) is .Some(cols) {
+                binding.row.operands.insert(check.clone(),cols.clone())
+            }
         }
     }
     for guard in child.guards {
@@ -359,7 +374,7 @@ priv fn finish_rule(mut plan: Plan, policy: Policy, target: Source, r: Rule, inp
                 fail .Invalid { message: "identity ordering" }
             }
             if a.choices.is_empty() {
-                row.checks.push(predicate(left,a.op,right,plan.sqlite))
+                comparison_check(mut row,predicate(left,a.op,right,plan.sqlite),left,right)
             } else {
                 let choices: Vec<str> = [predicate(left,a.op,right,plan.sqlite)]
                 for t in a.choices {
@@ -576,6 +591,9 @@ priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) ->
         plan.walks.insert(cache_key,name.clone())
     }
     let walk = walk_row(source,name,if group.len() > 1 { "0" } else { "" },plan.proof)
+    if plan.sqlite {
+        let _added = walk.ordered.insert(name.clone())
+    }
     for col in mut walk.fields {
         col.default_collation = !policy.schema
     }
@@ -677,7 +695,7 @@ priv fn build_walk(mut plan: Plan, policy: Policy, group: Vec<str>, name: str, i
     if plan.sqlite {
         sqlite_compound_limit(start.len()+steps.len())?
     }
-    let separator = if plan.sqlite { " UNION " } else { "\nUNION\n" }
+    let separator = "\nUNION\n"
     let sql = std.text.join(start,separator)
     if !steps.is_empty() {
         sql.push(separator)
@@ -846,7 +864,8 @@ priv fn decision(mut plan: Plan, policy: Policy, op: Operation, k: str, resource
                 let actor_output = project(row.fields[0],plan.actor_cast,plan.sqlite)
                 output = "$actor_output AS actor_id, $output"
             }
-            branches.push(select_sql(row,"$output AS v0"))
+            let columns = if op.kind == "authorize" || (op.kind == "sql.exists" && !semi) { "1" } else { "$output AS v0" }
+            branches.push(select_sql(row,columns))
         }
     }
     if branches.is_empty() {
@@ -927,7 +946,9 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
         let deny = decision(mut plan,policy,op,"deny/3",resource)?
         sql = allow.clone()
         if !allow.is_empty() && !deny.is_empty() {
-            sql = if plan.sqlite { sqlite_difference(allow,deny,if op.kind == "sql.exists" && !op.pairs.is_empty() && !op.correlated { "actor_id, v0" } else { "v0" }) } else { "$allow EXCEPT ($deny)" }
+            let boolean = op.kind == "authorize" || (op.kind == "sql.exists" && op.correlated)
+            let columns = if boolean { "1" } else if op.kind == "sql.exists" && !op.pairs.is_empty() { "actor_id, v0" } else { "v0" }
+            sql = if plan.sqlite { sqlite_difference(allow,deny,columns) } else { "$allow\nEXCEPT ($deny)" }
             if op.kind != "authorize" && op.kind != "sql.exists" {
                 for r in policy.rules {
                     if r.head.name.starts_with("deny#") && r.head.args.len() == 3 && r.head.args[2].name == "_" {

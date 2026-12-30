@@ -97,7 +97,7 @@ priv fn proof_variants(policy: Policy, op: Operation, name: str, mut casts: Vec<
     keys
 }
 
-priv fn proof_goal(mut plan: Plan, policy: Policy, op: Operation, keys: Vec<str>, casts: Vec<str>, authorize: bool) -> str fails { Problem } {
+priv fn proof_goal(mut plan: Plan, policy: Policy, op: Operation, keys: Vec<str>, casts: Vec<str>, authorize: bool, denied: bool) -> str fails { Problem } {
     let branches: Vec<str> = []
     for k in keys {
         let inputs: Vec<Field> = []
@@ -113,7 +113,7 @@ priv fn proof_goal(mut plan: Plan, policy: Policy, op: Operation, keys: Vec<str>
             if authorize {
                 path = proof_append(path,proof_fact("authorize",inputs,plan.sqlite),plan.sqlite)
             }
-            branches.push(select_sql(row,"$path AS steps"))
+            branches.push(select_sql(row,if denied { "1" } else { "$path AS steps" }))
         }
     }
     if plan.sqlite {
@@ -138,13 +138,13 @@ priv fn proof_template(policy: Policy, op: Operation, context: SqlContext) -> Te
         return Template { sql: "",origins: [],casts: [],types: [],result: "proof" }
     }
     let denies: Vec<str> = if authorization { proof_variants(policy,op,"deny",mut casts) } else { [] }
-    let goal = proof_goal(mut plan,policy,op,keys,casts,authorization)?
+    let goal = proof_goal(mut plan,policy,op,keys,casts,authorization,false)?
     let guard = ""
     if !denies.is_empty() {
-        let denied = proof_goal(mut plan,policy,op,denies,casts,false)?
+        let denied = proof_goal(mut plan,policy,op,denies,casts,false,true)?
         guard = " WHERE NOT EXISTS ($denied)"
     }
-    let prefix = if plan.ctes.is_empty() { "" } else { "WITH RECURSIVE ${std.text.join(plan.ctes,", ")} " }
+    let prefix = if plan.ctes.is_empty() { "" } else { "WITH RECURSIVE ${std.text.join(plan.ctes,",\n")}\n" }
     if plan.sqlite {
         let best = "SELECT steps FROM ($goal) AS paths$guard ORDER BY json_array_length(steps), steps LIMIT 1"
         let sql = "${prefix}SELECT steps IS NOT NULL AS value, COALESCE(steps,'[]') AS steps FROM (SELECT ($best) AS steps) AS proof"

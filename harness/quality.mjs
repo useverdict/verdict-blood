@@ -20,7 +20,7 @@ export function depthAndBytes(samples) {
 // Keep quoted tokens intact and isolate SELECT scopes before inspecting predicates.
 function groups(sql) {
   const stack = [[]];
-  const tokens = /--[^\n]*|\/\*[\s\S]*?\*\/|(?:[eE])?'(?:''|\\.|[^'])*'|"(?:[^"]|"")*"|[$?]\d+|::|[\w]+|[^\s]/g;
+  const tokens = /--[^\n]*|\/\*[\s\S]*?\*\/|(?:[eE])?'(?:''|\\.|[^'])*'|"(?:[^"]|"")*"|[$?]\d+|::|!=|<=|>=|[\w]+|[^\s]/g;
   for (const token of sql.match(tokens) ?? []) {
     if (token.startsWith('--') || token.startsWith('/*')) continue;
     if (token === '(') {
@@ -39,16 +39,20 @@ const bind = token => typeof token === 'string' && /^[$?]\d+$/.test(token);
 const literal = token => typeof token === 'string' && /^e?'/i.test(token)
   ? token.replace(/^e?'/i,'').slice(0,-1).replaceAll("''","'") : undefined;
 
-function operands(tokens) {
+function operands(tokens, preserve=false) {
   const result = [];
   for (let i=0; i<tokens.length; i++) {
     const token = tokens[i];
-    if (token === 'collate' || token === '::') {
+    if (token === '::' && preserve) {
+      result[result.length-1] = null;
+      i++;
+    } else if (token === 'collate' || token === '::') {
       i++;
     } else if (token === '.') {
       result[result.length-1] += '.' + name(tokens[++i]);
     } else if (Array.isArray(token) && !token.includes('select') && !token.includes('with')) {
-      result.push(...operands(token));
+      if (preserve) result.push(operands(token,true));
+      else result.push(...operands(token));
     } else {
       result.push(token);
     }
@@ -56,15 +60,50 @@ function operands(tokens) {
   return result;
 }
 
+// Flatten AND groups only. An OR arm cannot prove a sibling non-null.
+function redundantNulls(tokens) {
+  const arms = [];
+  let start = 0;
+  for (let i=0; i<tokens.length; i++) {
+    if (tokens[i] === 'or') {
+      arms.push(tokens.slice(start,i));
+      start = i+1;
+    }
+  }
+  if (arms.length) {
+    arms.push(tokens.slice(start));
+    return arms.reduce((sum,arm) => sum+redundantNulls(arm),0);
+  }
+  const strict = new Set();
+  const checks = [];
+  let nested = 0;
+  function collect(parts) {
+    for (let i=0; i<parts.length; i++) {
+      const token = parts[i];
+      if (Array.isArray(token) && (i===0 || parts[i-1]==='and') && !token.includes('select') && !token.includes('with')) {
+        if (token.includes('or')) nested += redundantNulls(token);
+        else collect(token);
+        continue;
+      }
+      if (token==='is' && parts[i+1]==='not' && parts[i+2]==='null') checks.push(name(parts[i-1]));
+      if (!['=','!=','<','<=','>','>=','in'].includes(token)) continue;
+      if (column(parts[i-1])) strict.add(name(parts[i-1]));
+      if (token!=='in' && column(parts[i+1])) strict.add(name(parts[i+1]));
+    }
+  }
+  collect(tokens);
+  return nested + checks.filter(col => strict.has(col)).length;
+}
+
 function filters(query, sources, action, counts) {
   const start = query.indexOf('where');
   const end = query.findIndex((t,i) => i>start && ['limit','offset','order','group','having'].includes(t));
-  const where = start < 0 ? [] : operands(query.slice(start+1,end<0 ? undefined : end));
+  const raw = start < 0 ? [] : query.slice(start+1,end<0 ? undefined : end);
+  const where = operands(raw);
   const equalities = new Map();
-  const nonNull = new Set();
+  counts.redundantPredicates += redundantNulls(operands(raw,true));
   for (let i=1; i<where.length; i++) {
     const left = where[i-1], right = where[i+1];
-    if (where[i] === 'is' && right === 'not' && where[i+2] === 'null') nonNull.add(name(left));
     if (where[i] !== '=') continue;
     const a = literal(left), b = literal(right);
     if ((a !== undefined && a === b) ||
@@ -83,7 +122,6 @@ function filters(query, sources, action, counts) {
     }
   }
   for (const [column,param] of equalities) {
-    if (nonNull.has(column)) counts.redundantPredicates++;
     if (inherited.get(column) === param) counts.redundantPredicates++;
     inherited.set(column,param);
   }
@@ -105,10 +143,10 @@ function filters(query, sources, action, counts) {
 export function analyzeSql(sql, {dialect, kind, ground, action, mode} = {}) {
   const counts = {
     leafFences:0, redundantPredicates:0, wrapperSelects:0, nonRecursiveLaterals:0,
-    unprunedBooleans:0, opaqueAliases:0, unformatted:Number(sql.length>80 && !sql.includes('\n'))
+    unnecessaryEscapeStrings:0, unprunedBooleans:0, opaqueAliases:0, unformatted:Number(sql.length>80 && !sql.includes('\n'))
   };
   const semiJoin = kind === 'sql.exists' && mode === 'semi-join';
-  function visit(tokens, recursive, top=false, semiWrapper=false, recursiveStatement=false) {
+  function visit(tokens, recursive, top=false, semiWrapper=false, recursiveStatement=false, exists=false) {
     const withRecursive = tokens[0] === 'with' && tokens[1] === 'recursive';
     const ctes = new Set();
     const sources = new Map();
@@ -122,7 +160,12 @@ export function analyzeSql(sql, {dialect, kind, ground, action, mode} = {}) {
         branch = [];
         continue;
       }
+      if (dialect==='pg' && typeof token==='string' && /^e'/i.test(token) && !token.includes('\\')) counts.unnecessaryEscapeStrings++;
       if (token === 'select') {
+        if (exists) {
+          const end = tokens.findIndex((t,j) => j>i && ['from','where','union','except','intersect','limit','order'].includes(t));
+          if (tokens.slice(i+1,end<0 ? undefined : end).includes('as')) counts.unprunedBooleans++;
+        }
         if (next === '*' && tokens[i+2] === 'from' && Array.isArray(tokens[i+3])) counts.wrapperSelects++;
         if (top && (kind === 'authorize' || ground) && next === 'distinct' &&
             tokens[i+2] === '1' && tokens[i+3] === 'from' && Array.isArray(tokens[i+4])) counts.unprunedBooleans++;
@@ -140,7 +183,7 @@ export function analyzeSql(sql, {dialect, kind, ground, action, mode} = {}) {
         if (cte) ctes.add(name(tokens[i-2]));
         const wrapper = semiJoin && (tokens[i-1] === 'in' ||
           (tokens[i-1] === 'from' && tokens[0] === 'select' && tokens[1] === '1'));
-        const child = visit(token,recursive || (cte && withRecursive),false,wrapper,recursiveStatement || withRecursive);
+        const child = visit(token,recursive || (cte && withRecursive),false,wrapper,recursiveStatement || withRecursive,tokens[i-1]==='exists');
         if (['from','join','lateral'].includes(tokens[i-1])) {
           sources.set(name(tokens[i+(next === 'as' ? 2 : 1)]), child);
         }
@@ -222,7 +265,7 @@ export function analyzeQuality(samples, dialect) {
       totals[key] = (totals[key] ?? 0) + count;
     }
   }
-  const {leafFences,redundantPredicates,wrapperSelects,nonRecursiveLaterals,unprunedBooleans,opaqueAliases,unformatted} = totals;
+  const {leafFences,redundantPredicates,wrapperSelects,nonRecursiveLaterals,unprunedBooleans,opaqueAliases,unformatted,unnecessaryEscapeStrings=0} = totals;
   const gates = {
     depthAndBytes:depth,
     ...compactness(samples,depth.p95SqlBytes),
@@ -230,8 +273,8 @@ export function analyzeQuality(samples, dialect) {
     redundantPredicates:{redundantPredicates,pass:redundantPredicates===0},
     flatJoinsAndPruning:{wrapperSelects,nonRecursiveLaterals,unprunedBooleans,
       pass:wrapperSelects+nonRecursiveLaterals+unprunedBooleans===0},
-    readability:{opaqueAliases,nonTrivial,formattedPercent:nonTrivial ? 100*(nonTrivial-unformatted)/nonTrivial : 100,
-      pass:opaqueAliases===0 && unformatted===0}
+    readability:{opaqueAliases,unnecessaryEscapeStrings,nonTrivial,formattedPercent:nonTrivial ? 100*(nonTrivial-unformatted)/nonTrivial : 100,
+      pass:unnecessaryEscapeStrings===0 && opaqueAliases===0 && unformatted===0}
   };
   return {statements:samples.length,...gates,pass:Object.values(gates).every(g => g.pass)};
 }
