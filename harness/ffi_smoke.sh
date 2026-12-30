@@ -6,7 +6,7 @@ HEADER_DIR=${HEADER_DIR:-"$PWD/bin"}
 smoke_dir=$(mktemp -d)
 trap 'rm -rf "$smoke_dir"' EXIT HUP INT TERM
 clang -std=c11 -Wall -Wextra -Werror -pthread -I"$HEADER_DIR" harness/ffi_smoke.c \
-    "$LIB_PATH" -Wl,-rpath,"$(dirname "$LIB_PATH")" -o "$smoke_dir/ffi_smoke"
+    "$LIB_PATH" -lsqlite3 -lm -Wl,-rpath,"$(dirname "$LIB_PATH")" -o "$smoke_dir/ffi_smoke"
 "$smoke_dir/ffi_smoke"
 
 LIB_PATH="$LIB_PATH" python3 harness/ffi_smoke.py

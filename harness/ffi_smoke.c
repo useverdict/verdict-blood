@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <sqlite3.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -56,9 +57,62 @@ static void compile(uint64_t handle, const char *request, int expected, const ch
     assert(strstr((char *)buf, field));
 }
 
+static void decode(const char *request, int expected, const char *field) {
+    uint8_t buf[4096];
+    uint64_t len;
+    const uint8_t *bytes = (const uint8_t *)request;
+    check(verdict_decode_proof(bytes, strlen(request), NULL, 0, &len), 1);
+    assert(len > 0 && len < sizeof buf);
+    const uint64_t required = len;
+    check(verdict_decode_proof(bytes, strlen(request), buf, required, &len), expected);
+    assert(len == required);
+    buf[len] = 0;
+    assert(strstr((char *)buf, field));
+}
+
+static void prove_path(void) {
+    const char *load =
+        "{\"dialect\":\"sqlite\",\"policyVd\":\"@table(\\\"edges\\\", src: \\\"integer\\\", dst: \\\"integer\\\") "
+        "declare edge(int,int); path(x,y) if edge(x,y); path(x,z) if path(x,y) and edge(y,z);\"}";
+    const char *prove =
+        "{\"operation\":{\"kind\":\"prove\",\"predicate\":\"path\",\"terms\":["
+        "{\"kind\":\"int\",\"value\":\"1\"},{\"kind\":\"int\",\"value\":\"3\"}]}}";
+    uint64_t handle, len;
+    uint8_t buf[8192];
+    check(verdict_session_load((const uint8_t *)load, strlen(load), &handle, buf, sizeof buf, &len), 0);
+    check(verdict_session_compile(handle, (const uint8_t *)prove, strlen(prove), buf, sizeof buf, &len), 0);
+    check(verdict_session_free(handle), 0);
+    sqlite3 *db;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    assert(sqlite3_exec(db, "CREATE TABLE edges(src INTEGER, dst INTEGER);"
+                           "INSERT INTO edges VALUES (1,2),(2,3),(3,1)", NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_stmt *plan;
+    assert(sqlite3_prepare_v2(db, "SELECT json_extract(?1,'$.sql'), json_extract(?1,'$.params[0].value'),"
+                                  "json_extract(?1,'$.params[1].value') WHERE json_extract(?1,'$.resultKind')='proofEdges'",
+                              -1, &plan, NULL) == SQLITE_OK);
+    assert(sqlite3_bind_text(plan, 1, (const char *)buf, (int)len, SQLITE_STATIC) == SQLITE_OK);
+    assert(sqlite3_step(plan) == SQLITE_ROW);
+    char *sql = sqlite3_mprintf("SELECT json_object('rows',json_group_array(json_object("
+                               "'vertex',vertex,'premises',premises))) FROM (%s)", sqlite3_column_text(plan, 0));
+    sqlite3_stmt *query;
+    assert(sqlite3_prepare_v2(db, sql, -1, &query, NULL) == SQLITE_OK);
+    sqlite3_free(sql);
+    for (int i = 1; i <= 2; ++i)
+        assert(sqlite3_bind_int64(query, i, sqlite3_column_int64(plan, i)) == SQLITE_OK);
+    assert(sqlite3_finalize(plan) == SQLITE_OK);
+    assert(sqlite3_step(query) == SQLITE_ROW);
+    decode((const char *)sqlite3_column_text(query, 0),
+           0, "\"value\":true,\"steps\":[{\"predicate\":\"edge\"");
+    assert(sqlite3_finalize(query) == SQLITE_OK);
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
 int main(void) {
     assert(verdict_rt_thread_enter() == 0);
     assert(verdict_protocol_version() == 1);
+    decode("{", -2, "INVALID_JSON");
+    decode("{\"rows\":[{\"vertex\":null,\"premises\":42}]}", -2, "INVALID_JSON");
+    prove_path();
     uint64_t handle = 0, len;
     uint8_t buf[256];
     for (int i = 0; i < 100; ++i) {

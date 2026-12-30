@@ -21,7 +21,7 @@ const rule = (id, head, ...items) => ({
 });
 
 export function proveFixtures(dialect) {
-  return ["diamond", "cycle", "mutual"].map((workload) => fixture(dialect, workload));
+  return ["diamond", "cycle", "cycle96", "mutual"].map((workload) => fixture(dialect, workload));
 }
 
 function fixture(dialect, workload) {
@@ -59,9 +59,10 @@ function fixture(dialect, workload) {
     layer = next;
   }
   for (const a of layer) edge(a, "end");
-  for (let i = 0; i < 16; i++) edge("c" + i, "c" + (i + 1));
-  edge("c16", "c3");
-  if (workload === "cycle") for (let i = 0; i < 1024; i++) edge("other", "leaf" + i);
+  const size = workload === "cycle96" ? 96 : 16;
+  for (let i = 0; i < size; i++) edge("c" + i, "c" + (i + 1));
+  edge("c" + size, "c3");
+  if (workload.startsWith("cycle")) for (let i = 0; i < 1024; i++) edge("other", "leaf" + i);
   for (const [a, b] of [
     ["end", "doc"],
     ["start", "end"],
@@ -78,6 +79,7 @@ function fixture(dialect, workload) {
     prove("diamond", "reach", "start", "end"),
     prove("miss", "reach", "start", "absent"),
     prove("cycle", "reach", "c0", "c16"),
+    prove("cycle96", "reach", "c0", "c96"),
     prove("lineage", "lineage", "start", "doc"),
     prove("direct", "lineage", "start", "direct"),
     {
@@ -110,7 +112,7 @@ function fixture(dialect, workload) {
         contextFacts: [],
         runtimeBindings: {},
         operations: operations.filter((op) =>
-          workload === "diamond" ? op.id !== "cycle" : op.id === workload,
+          workload === "diamond" ? !op.id.startsWith("cycle") : op.id === workload,
         ),
       },
     ],
@@ -169,13 +171,17 @@ export async function runProve({ compilerPath, postgresUrl, dialect, seeds }) {
           fuzz++;
           continue;
         }
-        const { explain, sql, executionMs } = telemetry;
+        if (goal.id === "cycle96" && result.steps.length !== 193)
+          throw Error("Expected 96 edges and 96 reach facts plus origin");
+        const { explain, sql, executionMs, wireRows, wireBytes } = telemetry;
         const plan = explain[0];
         if (goal.id === "diamond" && dialect === "pg" && actualRows(plan.Plan) > 5000)
           throw Error("Diamond exceeded the 5000-row plan budget");
         cases.push({
           name: goal.id,
           steps: result.steps.length,
+          wireRows,
+          wireBytes,
           bytes: Buffer.byteLength(sql[0]),
           ms: executionMs,
           ...(dialect === "pg"

@@ -22,17 +22,17 @@ pnpm --dir harness test
 node harness/score.mjs [options]
 ```
 
-| Option | Default | Description |
-| --- | --- | --- |
-| `--suite <name>` | `scenarios` | Conformance or quality suite: `scenarios`, `level1`, `level2`, `negative`, `quality` (`scenarios` + SQL quality gates, plus PG fan-out on `--dialect pg`), `snapshots` (compare compiler SQL), `fanout` (`pg` only), or `prove-fanout` (proof benchmarks and extended fuzzing). |
-| `--update-snapshots` | off | Regenerate the selected dialect’s snapshots with `--suite snapshots`. |
-| `--dialect <name>` | `pg` | Target dialect: `pg` or `sqlite` (not passed to the CLI for `negative`; `fanout` requires `pg`). |
-| `--seeds <N>` | `25` | Positive integer seed count passed for `level1`, `level2`, `negative`, and `prove-fanout`. |
-| `--skip-build` | off | Reuse existing `bin/verdict-blood` instead of running `blood build --dev -o bin/verdict-blood`. |
-| `--postgres-url <URL>` | unset | PostgreSQL connection URL forwarded to `worker.mjs`, overriding `VERDICT_PG_TEST_URL`. |
-| `--conformance-cli <PATH>` | `harness/node_modules/@useverdict/conformance/dist/cli.js` | Path to the `@useverdict/conformance` CLI entrypoint (also overridable via `VERDICT_CONFORMANCE_CLI`). |
-| `--json` | off | Print the raw JSON report (conformance, quality, and/or fan-out results) instead of the human-readable summary. |
-| `--help` | off | Print usage and exit. |
+| Option                     | Default                                                    | Description                                                                                                                                                                                                                                                                     |
+| -------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--suite <name>`           | `scenarios`                                                | Conformance or quality suite: `scenarios`, `level1`, `level2`, `negative`, `quality` (`scenarios` + SQL quality gates, plus PG fan-out on `--dialect pg`), `snapshots` (compare compiler SQL), `fanout` (`pg` only), or `prove-fanout` (proof benchmarks and extended fuzzing). |
+| `--update-snapshots`       | off                                                        | Regenerate the selected dialect’s snapshots with `--suite snapshots`.                                                                                                                                                                                                           |
+| `--dialect <name>`         | `pg`                                                       | Target dialect: `pg` or `sqlite` (not passed to the CLI for `negative`; `fanout` requires `pg`).                                                                                                                                                                                |
+| `--seeds <N>`              | `25`                                                       | Positive integer seed count passed for `level1`, `level2`, `negative`, and `prove-fanout`.                                                                                                                                                                                      |
+| `--skip-build`             | off                                                        | Reuse existing `bin/verdict-blood` instead of running `blood build --dev -o bin/verdict-blood`.                                                                                                                                                                                 |
+| `--postgres-url <URL>`     | unset                                                      | PostgreSQL connection URL forwarded to `worker.mjs`, overriding `VERDICT_PG_TEST_URL`.                                                                                                                                                                                          |
+| `--conformance-cli <PATH>` | `harness/node_modules/@useverdict/conformance/dist/cli.js` | Path to the `@useverdict/conformance` CLI entrypoint (also overridable via `VERDICT_CONFORMANCE_CLI`).                                                                                                                                                                          |
+| `--json`                   | off                                                        | Print the raw JSON report (conformance, quality, and/or fan-out results) instead of the human-readable summary.                                                                                                                                                                 |
+| `--help`                   | off                                                        | Print usage and exit.                                                                                                                                                                                                                                                           |
 
 `score.mjs` exits with a non-zero status on any conformance, SQL quality, or fan-out gate failure (as well as invalid arguments, such as `--suite fanout --dialect sqlite`).
 
@@ -43,20 +43,26 @@ node harness/score.mjs --suite prove-fanout --dialect pg
 node harness/score.mjs --suite prove-fanout --dialect sqlite
 ```
 
+The proof fixtures report median query time over seven executions (`ms`), excluding witness assembly and verification. PostgreSQL also reports the median `EXPLAIN ANALYZE` execution time and the sum of Actual Rows across that plan. `bytes` measures SQL text. `wireRows` counts returned rows and `wireBytes` estimates the UTF-8 size of column values, serializing decoded JSON without whitespace and excluding protocol framing. The worker sends [proof edges](../SPEC.md#proof-results) to the compiler with `decodeProof` before checking the witness.
+
 The suite checks grounded witnesses against `verifyProofWitness`. For denied authorization it checks the oracle's authorization decision and requires an empty witness. It runs both conformance generators with extended operations enabled for seeds 1 through `--seeds`.
 
-PostgreSQL 18 reports the sum of each plan node's `Actual Rows` once, including fractional averages, and the server's analyzed execution time. The diamond must stay below 5,000 summed rows. SQLite reports the query plan and elapsed time for preparation and execution. The results below are single runs on PostgreSQL 18.1 and Node 24.18.1. Timing varies with host load.
+PostgreSQL 18 reports the sum of each plan node's `Actual Rows` once, including fractional averages (`actualRows`), and the server's analyzed execution time (`executionMs`). The diamond must stay below 5,000 summed rows. SQLite reports the query plan and elapsed time for preparation and execution (`ms`).
 
-| Workload | PG rows | PG ms | SQLite ms | PG SQL bytes | SQLite SQL bytes |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| diamond | 23,466 → 1,152 | 590.71 → 1.31 | 856.34 → 0.91 | 3,597 → 4,706 | 4,297 → 4,511 |
-| miss | 15,270 → 105 | 601.68 → 0.43 | 706.69 → 0.42 | 3,597 → 4,706 | 4,297 → 4,511 |
-| lineage | 64,594 → 1,438 | 973.98 → 4.40 | 977.53 → 0.87 | 6,064 → 6,429 | 7,082 → 6,441 |
-| direct | 39,856 → 221 | 599.46 → 0.27 | 827.16 → 6.34 | 6,064 → 6,429 | 7,082 → 6,441 |
-| denied | 10,384 → 155 | 398.69 → 0.35 | 963.44 → 2.92 | 9,661 → 8,614 | 10,562 → 8,623 |
-| cycle | 1,179 → 3,953 | 3.25 → 8.38 | 1.59 → 2.46 | 3,597 → 4,706 | 4,297 → 4,511 |
+The table compares recursive edge replay gated on any matching goal with candidate-gated replay across all eight fixtures on PostgreSQL 18.1 and Node 24.18.1 (`ms` and `executionMs` are seven-run medians; timing varies with host load). Candidate gating tags each `proof_goals` row with its candidate index and restricts each recursive proof edge arm to candidates that reference the walk directly or through another walk. On `direct`, where only the non-recursive `share` candidate matches, wire rows drop from 49 to 1 and PostgreSQL `actualRows` from 402.38 to 137.38.
 
-The arrows compare the original path enumeration with native reachability and predecessor recovery. The 12-layer diamond has 4,096 paths to one goal. The cyclic chain has 16 hops and 1,024 disconnected edges. The depth pass bounds recovery by the number of reachable keys, so cycles can revisit a key at different depths. The mutual recursion case was added after the baseline.
+| Workload |       PG ms | PG executionMs |   PG actualRows |  PG SQL bytes |   SQLite ms | SQLite SQL bytes | Wire rows |
+| -------- | ----------: | -------------: | --------------: | ------------: | ----------: | ---------------: | --------: |
+| diamond  | 0.56 → 0.57 |  0.192 → 0.199 | 374.38 → 375.38 | 2,295 → 2,368 | 0.18 → 0.18 |    2,184 → 2,257 |   49 → 49 |
+| miss     | 0.27 → 0.27 |  0.087 → 0.088 | 104.38 → 104.38 | 2,295 → 2,368 | 0.11 → 0.12 |    2,184 → 2,257 |     0 → 0 |
+| lineage  | 0.53 → 0.67 |  0.205 → 0.263 | 402.38 → 403.38 | 2,991 → 3,080 | 0.21 → 0.21 |    2,835 → 2,924 |   49 → 49 |
+| direct   | 0.49 → 0.62 |  0.204 → 0.179 | 402.38 → 137.38 | 2,991 → 3,080 | 0.20 → 0.16 |    2,835 → 2,924 |    49 → 1 |
+| denied   | 0.42 → 0.72 |  0.091 → 0.149 | 123.21 → 123.21 | 4,042 → 4,131 | 0.27 → 0.26 |    3,799 → 3,888 |     0 → 0 |
+| cycle    | 0.92 → 1.18 |  1.018 → 1.149 |   2,293 → 2,294 | 2,295 → 2,368 | 0.47 → 0.45 |    2,184 → 2,257 |   18 → 18 |
+| cycle96  | 4.37 → 4.77 |  6.000 → 6.252 |   2,933 → 2,934 | 2,295 → 2,368 | 0.84 → 0.56 |    2,184 → 2,257 |   98 → 98 |
+| mutual   | 1.00 → 1.29 |  0.618 → 0.741 | 991.32 → 992.32 | 3,690 → 3,809 | 0.42 → 0.31 |    3,550 → 3,669 | 148 → 148 |
+
+The 12-layer diamond has 4,096 paths to one goal. `cycle` and `cycle96` are 16-hop and 96-hop cyclic chains with 1,024 disconnected edges. `mutual` covers mutually recursive `reach` and `mirror` rules. Wire rows match between PostgreSQL and SQLite for every workload.
 
 ### Scenario SQL snapshots
 

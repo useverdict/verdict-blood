@@ -218,53 +218,6 @@ priv fn sqlite_context(mut row: Branch, m: Mapping, params: Vec<str>, serial: u6
 }
 
 // Shared premises appear once, at their first derivation.
-priv fn sqlite_proof_term(v: Field) -> str {
-    let sql = v.sql
-    if entity(v.typ) {
-        return "json_object('kind','identity','entityType','${v.typ}','id',$sql)"
-    }
-    if v.typ == "boolean" {
-        return "json_object('kind','bool','value',json(CASE WHEN $sql THEN 'true' ELSE 'false' END))"
-    }
-    let value = if v.typ == "int" { "printf('%lld',$sql)" } else { sql.clone() }
-    "json_object('kind','${v.typ}','value',$value)"
-}
-
-// Preserve premise order across independent branches and keep each fact once.
-priv fn sqlite_proof_path(paths: Vec<str>) -> str fails { Problem } {
-    if paths.len() < 2 {
-        return std.text.join(paths,"")
-    }
-    sqlite_compound_limit(paths.len())?
-    let branches: Vec<str> = []
-    for i in 0..paths.len() {
-        branches.push("SELECT value AS step, printf('%010d:%010d',$i,key) AS position FROM json_each(${paths[i]})")
-    }
-    let history = std.text.join(branches," UNION ALL ")
-    "(SELECT json_group_array(json(step)) FROM (SELECT step FROM ($history) AS history GROUP BY step ORDER BY min(position)) AS ordered)"
-}
-
-priv fn sqlite_proof_collect(fragments: str) -> str {
-    "SELECT json_group_array(json(step)) FROM (SELECT value AS step FROM ($fragments) AS parts CROSS JOIN json_each(part) GROUP BY value ORDER BY min(printf('%010d:%010d',2147483647-pos,key))) AS ordered"
-}
-
-priv fn sqlite_proof_fact(name: str, fields: Vec<Field>) -> str {
-    let terms: Vec<str> = []
-    for v in fields {
-        terms.push(sqlite_proof_term(v))
-    }
-    "json_object('predicate','$name','terms',json_array(${std.text.join(terms,", ")}))"
-}
-
-priv fn sqlite_proof_result(prefix: str, goal: str, guard: str, rank: bool) -> str {
-    let best = "SELECT steps FROM ($goal) AS paths$guard"
-    if rank {
-        best.push(" ORDER BY json_array_length(steps) = 0, json_array_length(steps), steps LIMIT 1")
-    }
-    let sql = "${prefix}SELECT steps IS NOT NULL AS value, COALESCE(steps,'[]') AS steps FROM (SELECT ($best) AS steps) AS proof"
-    sql
-}
-
 priv fn sqlite_query(branches: Vec<str>, types: Vec<str>, tagged: bool) -> str {
     // SQLite's merge UNION can favor an output-order index over a join
     // key. Keep branch scans independent and deduplicate the result once.

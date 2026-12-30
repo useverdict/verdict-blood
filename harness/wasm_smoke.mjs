@@ -20,7 +20,9 @@ function read64(ptr) {
 }
 
 function call(fn, args, request, expected = 0) {
-  const input = request && new TextEncoder().encode(JSON.stringify(request));
+  const input =
+    request &&
+    new TextEncoder().encode(typeof request === "string" ? request : JSON.stringify(request));
   const ptr = input ? alloc(input.length) : 0;
   try {
     if (input) {
@@ -64,8 +66,14 @@ const operation = {
 const handleSlot = alloc(16);
 const lengthSlot = handleSlot + 8;
 try {
+  for (const invalid of ["{", { rows: [{ vertex: null, premises: 42 }] }]) {
+    assert.equal(call(e.verdict_decode_proof, [], invalid, -2).error.code, "INVALID_JSON");
+  }
   for (const dialect of ["postgres", "sqlite"]) {
-    const loaded = call(e.verdict_session_load, [], { dialect, policyVd });
+    const paths =
+      '@table("edges", src: "integer", dst: "integer") declare edge(int,int); ' +
+      "path(x,y) if edge(x,y); path(x,z) if path(x,y) and edge(y,z);";
+    const loaded = call(e.verdict_session_load, [], { dialect, policyVd: policyVd + " " + paths });
     const handle = read64(handleSlot);
     assert.notEqual(handle, 0n);
     try {
@@ -107,6 +115,23 @@ try {
           assert.equal(query.get(params).allowed, 0);
           db.exec("INSERT INTO docs VALUES ('d')");
           assert.equal(query.get(params).allowed, 1);
+          db.exec(
+            "CREATE TABLE edges(src INTEGER, dst INTEGER); INSERT INTO edges VALUES (1,2),(2,3),(3,1)",
+          );
+          const terms = ["1", "3"].map((value) => ({ kind: "int", value }));
+          const proof = compile({ kind: "prove", predicate: "path", terms });
+          assert.equal(proof.resultKind, "proofEdges");
+          const binds = Object.fromEntries(
+            proof.params.map((p, i) => ["?" + (i + 1), BigInt(p.value)]),
+          );
+          const rows = db.prepare(proof.sql).all(binds);
+          const { result } = call(e.verdict_decode_proof, [], { rows });
+          assert.equal(result.value, true);
+          assert.deepEqual(
+            result.steps.map((step) => step.predicate),
+            ["edge", "path", "edge", "path"],
+          );
+          assert.deepEqual(result.steps.at(-1).terms, terms);
         } finally {
           db.close();
         }

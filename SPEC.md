@@ -18,7 +18,7 @@ Verdict compiles declarative `.vd` policies (defined in [`LANGUAGE.md`](LANGUAGE
   bin/verdict-blood (Pure Blood binary: .vd parser, validator, SQL compiler, template cache)
 ```
 
-- **In scope (Blood binary, C shared library, and WebAssembly module):** `.vd` lexing, parsing, static validation, negative malformed-input rejection, authorization profile composition (`authorize = allow and not deny`), policy introspection (`describe`), deductive and physical SQL compilation, session-scoped template caching, typed parameter binding extraction, and the C shared library (`cdylib`) and WebAssembly (`wasm32`) ABIs.
+- **In scope (Blood binary, C shared library, and WebAssembly module):** `.vd` lexing, parsing, static validation, negative malformed-input rejection, authorization profile composition (`authorize = allow and not deny`), policy introspection (`describe`), deductive and physical SQL compilation, session-scoped template caching, typed parameter binding extraction, proof witness decoding, and the C shared library (`cdylib`) and WebAssembly (`wasm32`) ABIs.
 - **Out of scope (Blood binary, C shared library, and WebAssembly module):** Database drivers or connection pools (owned by `harness/worker.mjs` or host-language bindings), AOT client code generation, host-SQL `.sql` template rewriting (`sqlgen`), and server/serverless runtimes.
 
 ## 2. Compile Boundary (Blood NDJSON Stdio Protocol)
@@ -244,8 +244,30 @@ Response (success — explicitly unsupported operation):
 - `"boolean"` (`authorize`): `authorize` emits `SELECT EXISTS (...) AS allowed`, which returns 1 row whose first column (`allowed`) is a boolean (`true`/`false` in PostgreSQL; `1`/`0` in SQLite). Decode as `false` when 0 rows are returned or the first column is null/falsy (`false`, `0`, `"f"`, `"false"`, `"0"`), and `true` only when a row is returned and its first column is truthy (`true`, non-zero integer `1`, `"t"`, `"true"`, `"1"`). Do not treat row presence alone (`>= 1` row) as `true` without inspecting the column value.
 - `"values"` (`enumerate`, `filter`, `sql.enumerate`): query returns rows with the projected value column (`t0_value`, `resultColumn` if present, `"v0"`, or column 0), decoded according to `resultTypes[0]` (or `t0_tag` if mixed/tagged). Identities are values carrying an entity type in `resultTypes` (or `t0_tag`); the current compiler never emits `"identities"` as `resultKind`. For `filter`, the host preserves candidate order and multiplicity matching the returned allowed set (or returned `candidate_index` column).
 - `"tuples"` (`query`): query returns one column per free variable in left-to-right order (decoded using `resultTypes` or `(tN_tag, tN_value)` pairs for polymorphic variables).
-- `"proof"` (`prove`): query returns a single row with boolean `value` and JSON array `steps` (returned as JSON text in SQLite and `json` in PostgreSQL; parse from text if the driver does not auto-decode PostgreSQL `json`).
+- `"proofEdges"` (`prove`): pass the complete row set to `decodeProof` or `verdict_decode_proof`.
 - `"predicate"` (`sql.exists`): `sql` is a SQL boolean expression embedded by the host inside `SELECT c.id FROM (VALUES ...) AS c(id) WHERE <sql>` (or paired `(actor, resource)` `VALUES` when `pairs` is present).
+
+#### Proof results
+
+For a dynamic `prove`, the compiler returns `resultKind: "proofEdges"` and one SQL statement. A static miss still returns the final proof directly in `staticResult`.
+
+The statement returns at most one matching goal per compiled alternative and all derivations for the planned walks when any goal matches. Each row has two columns. `vertex` is null for a matching goal and an opaque string for a derived fact. `premises` is an ordered JSON array (JSON text on SQLite or a JSON array or string on PostgreSQL). Each item is either a vertex reference or a grounded fact encoded as `[predicate, type, value, ...]` with one type and value pair per argument. Types are entity names or scalar types. Integer values are decimal strings. A vertex key consists of a walk alias, a colon and a JSON array of native values cast to text, with the branch number as the first array element for mutual recursion.
+
+A miss or denial returns zero rows. A goal with empty premises represents a successful decision without a positive witness. For each walk, start breadth-first search at derivations without a reference to the same walk. Follow links from premises to heads, choosing the first depth and breaking ties by the lexicographically smallest compact JSON serialization in UTF-16 code unit order of the premises. Expand references in premise order and retain each fact at its first occurrence. Prefer the shortest nonempty goal witness, breaking ties by the serialized sequence of fact tuples. Return `{ kind: "proof", value, steps }` with `value` true if a goal row exists.
+
+#### `decodeProof` — assemble a witness without a session
+
+Send every row as an object with both `vertex` and `premises`. A string in `premises` must encode the same array that a driver may return directly. The decoder returns the proof in `result`. Each step has a `predicate` and a `terms` array of grounded values in argument order.
+
+```json
+{"id":"p1","op":"decodeProof","rows":[{"vertex":null,"premises":[["edge","int","1","int","2"]]}]}
+```
+
+```json
+{"id":"p1","ok":true,"result":{"kind":"proof","value":true,"steps":[{"predicate":"edge","terms":[{"kind":"int","value":"1"},{"kind":"int","value":"2"}]}]}}
+```
+
+The C and WebAssembly exports take the same request with optional `id` and `op`. Invalid JSON, malformed rows, and missing derivations during expansion return `INVALID_JSON` with `ok: false`. The exports return status `-2` when the error fits in the output buffer and `1` with the required length otherwise.
 
 #### `unload` — release a loaded session
 
@@ -281,6 +303,7 @@ blood build --dev --emit cdylib --emit-header bin/verdict.h --rt-prefix verdict_
 
 - `uint32_t verdict_protocol_version(void)` — returns the protocol version (`1`).
 - `int32_t verdict_session_load(const uint8_t *req_json_ptr, size_t req_json_len, uint64_t *out_handle, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_len)`
+- `int32_t verdict_decode_proof(const uint8_t *req_json_ptr, size_t req_json_len, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_len)`
 - `int32_t verdict_session_compile(uint64_t handle, const uint8_t *req_json_ptr, size_t req_json_len, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_len)`
 - `int32_t verdict_session_describe(uint64_t handle, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_len)`
 - `int32_t verdict_session_free(uint64_t handle)`
@@ -317,6 +340,7 @@ blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o b
   - `__blood_last_trap_ptr() -> i32` — runtime internal.
   - `verdict_protocol_version() -> i32` — returns the protocol version (`1`).
   - `verdict_session_load(req_json_ptr: i32, req_json_len: i32, out_handle_ptr: i32, out_buf_ptr: i32, out_buf_len: i32, out_len_ptr: i32) -> i32`
+  - `verdict_decode_proof(req_json_ptr: i32, req_json_len: i32, out_buf_ptr: i32, out_buf_len: i32, out_len_ptr: i32) -> i32`
   - `verdict_session_compile(handle: i64, req_json_ptr: i32, req_json_len: i32, out_buf_ptr: i32, out_buf_len: i32, out_len_ptr: i32) -> i32`
   - `verdict_session_describe(handle: i64, out_buf_ptr: i32, out_buf_len: i32, out_len_ptr: i32) -> i32`
   - `verdict_session_free(handle: i64) -> i32`

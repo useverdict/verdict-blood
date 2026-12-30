@@ -110,44 +110,6 @@ priv fn postgres_context(mut row: Branch, m: Mapping, params: Vec<str>, name: st
     row.sources.push("unnest(${std.text.join(params,", ")}) AS $name(${std.text.join(cols,", ")})")
 }
 
-priv fn postgres_proof_path(paths: Vec<str>) -> str {
-    let path = std.text.join(paths," || ")
-    if paths.len() < 2 {
-        return path
-    }
-    "ARRAY(SELECT history.steps[n] FROM (SELECT $path AS steps) AS history CROSS JOIN generate_subscripts(history.steps,1) AS n GROUP BY history.steps[n] ORDER BY min(n))"
-}
-
-priv fn postgres_proof_collect(fragments: str) -> str {
-    "SELECT array_agg(step ORDER BY position) FROM (SELECT part[n] AS step, min(ARRAY[-pos,n]) AS position FROM ($fragments) AS parts CROSS JOIN generate_subscripts(part,1) AS n GROUP BY part[n]) AS ordered"
-}
-
-priv fn postgres_proof_fact(name: str, fields: Vec<Field>) -> str {
-    let terms: Vec<str> = []
-    for v in fields {
-        let sql = v.sql
-        if entity(v.typ) {
-            terms.push("jsonb_build_object('kind','identity','entityType','${v.typ}','id',$sql)")
-        } else if v.typ == "boolean" {
-            terms.push("jsonb_build_object('kind','bool','value',$sql)")
-        } else if v.typ == "timestamptz" {
-            terms.push("jsonb_build_object('kind','timestamptz','epochMicros',format('%s',(extract(epoch FROM $sql)*1000000)::bigint),'iso',replace(to_char($sql,'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),'.000000Z','Z'))")
-        } else {
-            terms.push("jsonb_build_object('kind','${v.typ}','value',format('%s',$sql))")
-        }
-    }
-    "jsonb_build_object('predicate','$name','terms',jsonb_build_array(${std.text.join(terms,", ")}))"
-}
-
-priv fn postgres_proof_result(prefix: str, goal: str, guard: str, rank: bool) -> str {
-    let best = "SELECT steps FROM ($goal) AS paths$guard"
-    if rank {
-        best.push(" ORDER BY cardinality(steps) = 0, cardinality(steps), steps LIMIT 1")
-    }
-    let sql = "${prefix}SELECT steps IS NOT NULL AS value, COALESCE(array_to_json(steps),'[]'::json) AS steps FROM (SELECT ($best) AS steps) AS proof"
-    sql
-}
-
 priv fn postgres_membership(plan: Plan, sql: str, paired: bool) -> str {
     let context = plan.context
     let outer = context.outerColumn.clone()
