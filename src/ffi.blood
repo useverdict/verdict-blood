@@ -25,9 +25,9 @@ priv fn invalid_handle(mut buf: [u8], mut len: u64) -> i32 {
     write_response("{\"ok\":false,\"error\":{\"code\":\"UNKNOWN_SESSION\",\"message\":\"invalid or busy handle\"}}",-1,mut buf,mut len)
 }
 
-priv fn invalid_json_response(detail: str) -> str {
+priv fn invalid_json_response(detail: str, id: str = "null") -> str {
     let message = std.json.encode("invalid request: $detail")
-    "{\"id\":null,\"ok\":false,\"error\":{\"code\":\"INVALID_JSON\",\"message\":$message}}"
+    "{\"id\":$id,\"ok\":false,\"error\":{\"code\":\"INVALID_JSON\",\"message\":$message}}"
 }
 
 priv fn compiler_error(id: str, message: str, mut buf: [u8], mut len: u64) -> i32 {
@@ -81,4 +81,16 @@ pub fn verdict_session_compile(handle: u64, req_json: [u8], mut out_buf: [u8], m
         .Ok(json) => write_response(json,0,mut out_buf,mut out_len)
         .Err(Problem.Invalid { message }) => compiler_error(req.id,message,mut out_buf,mut out_len)
     }
+}
+
+@export("verdict_decode_proof")
+pub fn verdict_decode_proof(req_json: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 {
+    let req = std.json.decode_bytes<Request>(req_json) catch {
+        e => { return write_response(invalid_json_response(e.format()),-2,mut out_buf,mut out_len) }
+    }
+    let id = std.json.encode(req.id)
+    let proof = decode_proof(req.rows) catch {
+        Problem.Invalid { message } => { return write_response(invalid_json_response(message,id),-2,mut out_buf,mut out_len) }
+    }
+    write_response("{\"id\":$id,\"ok\":true,\"result\":$proof}",0,mut out_buf,mut out_len)
 }

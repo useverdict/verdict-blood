@@ -123,6 +123,12 @@ extern int32_t verdict_session_compile(
     uint64_t *out_len
 );
 
+extern int32_t verdict_decode_proof(
+    const uint8_t *req_json_ptr, size_t req_json_len,
+    uint8_t *out_buf_ptr, size_t out_buf_len,
+    uint64_t *out_len
+);
+
 extern int32_t verdict_session_describe(
     uint64_t handle,
     uint8_t *out_buf_ptr, size_t out_buf_len,
@@ -145,19 +151,19 @@ extern int32_t verdict_rt_cdylib_last_trap(void);
 
 ### 3.2 Status Codes and Buffer-Retry Pattern
 
-Every session function returns an `int32_t` status code:
+Each session function and the proof decoder returns an `int32_t` status code:
 
 | Status | Meaning | `out_buf` / `out_len` behavior |
 | --- | --- | --- |
 | `0` | Success | JSON response written to `out_buf[0..*out_len]` (UTF-8, no trailing newline or NUL terminator). |
 | `1` | Output buffer too small | `*out_len` is set to the required byte count (for either a success or error JSON payload). Reallocate `out_buf` to at least `*out_len` bytes and retry. On `verdict_session_load`, `*out_handle` is set to `0` and no handle is allocated or leaked when `1` is returned. |
 | `-1` | Invalid handle | Handle is unknown, already freed, or currently held by another thread. |
-| `-2` | Invalid request or compiler error | JSON error object (`{"id":...,"ok":false,"error":{"code":"...","message":"..."}}`, with `"id":null` for invalid JSON and the request `"id"` for compiler errors) is written to `out_buf[0..*out_len]` (or status `1` is returned if `out_buf` is too small). |
+| `-2` | Invalid request or compiler error | JSON error object (`{"id":...,"ok":false,"error":{"code":"...","message":"..."}}`, with `"id":null` for an unreadable request and the request `"id"` for invalid proof rows or compiler errors) is written to `out_buf[0..*out_len]` (or status `1` is returned if `out_buf` is too small). |
 | `-3` | Handle allocation failure | The runtime could not allocate a session handle. |
 
 A standard call loop starts with a modest stack or heap buffer (for example, 4 KiB) and resizes once if the call returns `1`:
 
-1. Call the `verdict_session_*` function with `(buf, buf_len, &out_len)`.
+1. Call the function with `(buf, buf_len, &out_len)`.
 2. Immediately check `verdict_rt_last_trap_code()` on the same OS thread; if non-zero, read `verdict_rt_last_trap_msg()` (if non-null) and abort or raise a fatal FFI error.
 3. If the status is `1`, grow `buf` to `out_len` bytes and call again.
 4. If the status is `< 0`, decode `buf[0..out_len]` as UTF-8 JSON (if `out_len > 0`) for the structured error message.
@@ -264,10 +270,34 @@ Before touching the database, inspect the compile response:
 | `"boolean"` | `authorize` | `authorize` emits `SELECT EXISTS (...) AS allowed` (1 row, 1 column). Return `false` when 0 rows are returned or the first column is null/falsy (`false`, `0`, `"f"`, `"false"`, `"0"`). Return `true` only when a row is returned and its first column is truthy (`true`, non-zero integer `1`, `"t"`, `"true"`, `"1"`). Never treat row presence alone as `true`. |
 | `"values"` | `enumerate`, `filter`, `sql.enumerate` | One value per row (primitives or entity identities). Read `t0_value`, `resultColumn` (if present), `"v0"`, or column 0; determine type from `t0_tag` (when polymorphic/tagged) or `resultTypes[0]` (policy type name: entity type like `"Document"`, or primitive `"int"`, `"boolean"`, `"string"`, `"timestamptz"`). Identities are decoded from `"values"` via their entity type—the current compiler never emits `"identities"` as `resultKind`. |
 | `"tuples"` | `query` | One column per free variable in left-to-right order (`t{i}_value`, `v{i}`, or column `i`), decoded using `t{i}_tag` or `resultTypes[i]`. |
-| `"proof"` | `prove` | Single row with boolean `value` and JSON array `steps`. SQLite returns `steps` as JSON text; PostgreSQL returns `json` (`COALESCE(array_to_json(steps), '[]'::json)`), which some drivers (such as `node-pg`) auto-parse while others (such as `LibPQ.jl` by default) return as a JSON string—parse strings/bytes as JSON and accept already-parsed arrays directly. |
+| `"proofEdges"` | `prove` | Collect all rows as objects with `vertex` and `premises`. Pass them to the proof decoder and return its `result`. |
 | `"predicate"` | `sql.exists` | `sql` is a composable SQL boolean expression referencing `sqlContext.outerColumn` (and `outerActorColumn` when paired), not a standalone query. Embed it in your host `WHERE` clause (or `SELECT` list) with parameters numbered from `sqlContext.startParameter`. |
 
 When reading `int` columns from SQLite or PostgreSQL, read 64-bit integers natively (without float coercion). For PostgreSQL `timestamptz`, set `SET TIME ZONE 'UTC'` on the connection and format/parse UTC timestamps at microsecond precision.
+
+#### Decode a proof
+
+Return `staticResult` directly when present. Otherwise execute the SQL and pass the complete row set to the decoder, including an empty array for a miss. Keep SQL NULL as JSON `null` and leave vertex strings intact. Each `premises` value can be JSON text from SQLite or an array decoded by a PostgreSQL driver. Convert byte strings to UTF-8 text first.
+
+For example, a goal can reference a derived vertex. The decoder expands the reference and returns the grounded fact.
+
+```json
+{"id":"p1","op":"decodeProof","rows":[{"vertex":null,"premises":["walk:[1]"]},{"vertex":"walk:[1]","premises":"[[\"doc\",\"Document\",\"d1\"]]"}]}
+```
+
+```json
+{"id":"p1","ok":true,"result":{"kind":"proof","value":true,"steps":[{"predicate":"doc","terms":[{"kind":"identity","entityType":"Document","id":"d1"}]}]}}
+```
+
+Use `op: "decodeProof"` and a request ID for NDJSON. C and WebAssembly accept the same object with just `rows`. The decoder needs no session handle. It returns `value: false` for zero rows and `value: true` for a matching goal, even when `steps` is empty. See the [proof contract](SPEC.md#proof-results) for the selection rules.
+
+In C, pass the UTF-8 request and its byte count to `verdict_decode_proof` inside the thread scope from Section 3.3. Use the same retry loop as for compilation.
+
+```c
+int32_t status = verdict_decode_proof(request, request_len, buf, capacity, &out_len);
+```
+
+Check the runtime trap code after each call. On status `1`, retry with at least `out_len` bytes. On status `-2`, read the `INVALID_JSON` error from the buffer. See [the C smoke test](harness/ffi_smoke.c) for a complete SQLite example.
 
 ### 4.4 Preserve `filter` Input Order and Multiplicity
 
@@ -332,6 +362,7 @@ for name, args, res in [
     ("verdict_session_load", [U8P, C.c_size_t, U64P, U8P, C.c_size_t, U64P], C.c_int32),
     ("verdict_session_describe", [C.c_uint64, U8P, C.c_size_t, U64P], C.c_int32),
     ("verdict_session_compile", [C.c_uint64, U8P, C.c_size_t, U8P, C.c_size_t, U64P], C.c_int32),
+    ("verdict_decode_proof", [U8P, C.c_size_t, U8P, C.c_size_t, U64P], C.c_int32),
     ("verdict_session_free", [C.c_uint64], C.c_int32),
     ("verdict_rt_thread_enter", [], C.c_int32),
     ("verdict_rt_thread_leave", [], None),
@@ -391,6 +422,8 @@ def main():
     assert call_raw(lib.verdict_protocol_version) == 1
     db = sqlite3.connect(":memory:")
     db.executescript("""
+        CREATE TABLE edges (src INTEGER, dst INTEGER);
+        INSERT INTO edges VALUES (1,2), (2,3), (3,1);
         CREATE TABLE memberships (user_id TEXT NOT NULL, doc_id TEXT NOT NULL, role TEXT NOT NULL);
         CREATE INDEX idx_memberships_user ON memberships (user_id, doc_id);
         CREATE TABLE documents (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, title TEXT NOT NULL);
@@ -400,13 +433,15 @@ def main():
     policy = (
         '@database("sqlite")\n@table("memberships", user_id: "text", doc_id: "text", role: "text")\n'
         'declare membership(User, Document, string);\n'
+        '@table("edges", src: "integer", dst: "integer") declare edge(int,int);\n'
+        'path(x,y) if edge(x,y); path(x,z) if path(x,y) and edge(y,z);\n'
         'allow(u: User, "read", d: Document) if membership(u, d, "viewer") or membership(u, d, "editor");\n'
     )
     handle = C.c_uint64(0)
-    call_json(lib.verdict_session_load, *json_arg({"dialect": "sqlite", "policyVd": policy, "tables": introspect_sqlite(db, ["memberships"])}), C.byref(handle))
+    call_json(lib.verdict_session_load, *json_arg({"dialect": "sqlite", "policyVd": policy, "tables": introspect_sqlite(db, ["memberships", "edges"])}), C.byref(handle))
     try:
         meta = call_json(lib.verdict_session_describe, handle.value)
-        assert [t["tableName"] for t in meta["tables"]] == ["memberships"] and meta["actions"] == ["read"]
+        assert [t["tableName"] for t in meta["tables"]] == ["edges", "memberships"] and meta["actions"] == ["read"]
         compile_op = lambda body: call_json(lib.verdict_session_compile, handle.value, *json_arg(body))
         actor, doc = {"kind": "identity", "entityType": "User", "id": "alice"}, lambda i: {"kind": "identity", "entityType": "Document", "id": i}
 
@@ -425,8 +460,24 @@ def main():
         assert kept == ["doc2", "doc1", "doc1"]
 
         plan = compile_op({"operation": {"kind": "prove", "predicate": "authorize", "terms": [actor, {"kind": "string", "value": "read"}, doc("doc1")]}})
-        val, steps = db.execute(plan["sql"], bind_params(plan["params"])).fetchone()
-        assert bool(val) and len(json.loads(steps)) > 0
+        def decode_proof(plan):
+            assert plan["resultKind"] == "proofEdges"
+            rows = [{"vertex": v, "premises": p} for v, p in db.execute(plan["sql"], bind_params(plan["params"]))]
+            return call_json(lib.verdict_decode_proof, *json_arg({"rows": rows}), cap=1)["result"]
+
+        proof = decode_proof(plan)
+        assert proof["value"] and proof["steps"]
+        terms = [{"kind": "int", "value": str(i)} for i in (1, 3)]
+        proof = decode_proof(compile_op({"operation": {"kind": "prove", "predicate": "path", "terms": terms}}))
+        assert proof["value"] and [s["predicate"] for s in proof["steps"]] == ["edge", "path", "edge", "path"]
+        assert proof["steps"][-1]["terms"] == terms
+        buf, size = (C.c_uint8 * 256)(), C.c_uint64()
+        for raw in (b"{", b'{"rows":[{"vertex":null,"premises":false}]}'):
+            args = ((C.c_uint8 * len(raw)).from_buffer_copy(raw), len(raw))
+            assert call_raw(lib.verdict_decode_proof, *args, buf, 1, C.byref(size)) == 1
+            assert 1 < size.value <= len(buf)
+            assert call_raw(lib.verdict_decode_proof, *args, buf, size.value, C.byref(size)) == -2
+            assert json.loads(bytes(buf[:size.value]))["error"]["code"] == "INVALID_JSON"
 
         plan = compile_op({"operation": {"kind": "sql.exists", "actor": actor, "action": "read", "correlated": True},
                            "sqlContext": {"startParameter": 2, "outerColumn": "d.id", "outerPhysicalType": "text"}})
@@ -476,6 +527,7 @@ The module requires **zero imports** (`WebAssembly.Module.imports(module)` is em
 | `verdict_protocol_version` | `() -> i32` | Returns `1`. |
 | `verdict_session_load` | `(req_ptr: i32, req_len: i32, out_handle_ptr: i32, out_buf_ptr: i32, out_buf_len: i32, out_len_ptr: i32) -> i32` | Loads a policy session and writes the `u64` handle to `out_handle_ptr`. |
 | `verdict_session_compile` | `(handle: i64, req_ptr: i32, req_len: i32, out_buf_ptr: i32, out_buf_len: i32, out_len_ptr: i32) -> i32` | Compiles one operation against `handle`. |
+| `verdict_decode_proof` | `(req_ptr: i32, req_len: i32, out_buf_ptr: i32, out_buf_len: i32, out_len_ptr: i32) -> i32` | Decodes proof rows without a handle. |
 | `verdict_session_describe` | `(handle: i64, out_buf_ptr: i32, out_buf_len: i32, out_len_ptr: i32) -> i32` | Returns sorted policy metadata JSON. |
 | `verdict_session_free` | `(handle: i64) -> i32` | Releases `handle` (`0` on success, `-1` if unknown or already freed). |
 
@@ -483,7 +535,7 @@ The module requires **zero imports** (`WebAssembly.Module.imports(module)` is em
 
 - **`BigInt` handles (`i64`):** `verdict_session_compile`, `verdict_session_describe`, and `verdict_session_free` take the `i64` session handle as a JavaScript `BigInt`.
 - **Little-endian `u64` out-slots:** Allocate 8-byte slots for `out_handle` and `out_len` with `blood_alloc(8, 16)` and read them as little-endian unsigned 64-bit integers via `new DataView(memory.buffer).getBigUint64(ptr, true)`.
-- **Recreate views after memory growth:** Any `blood_alloc` or `verdict_session_*` call can grow linear memory, detaching existing `Uint8Array` and `DataView` instances. Never cache a view across calls; construct a fresh view from `instance.exports.memory.buffer` immediately before each read or write.
+- **Recreate views after memory growth:** Any `blood_alloc` or `verdict_*` call can grow linear memory, detaching existing `Uint8Array` and `DataView` instances. Never cache a view across calls; construct a fresh view from `instance.exports.memory.buffer` immediately before each read or write.
 - **Buffer-retry loop:** Status codes match Section 3.2 (`0` success, `1` output buffer too small, `-1` invalid handle, `-2` invalid request or compiler error, `-3` handle allocation failure). On status `1`, read the required byte count from `out_len`, free the current output buffer with `blood_free`, allocate a buffer of at least that size, and retry. When `verdict_session_load` returns `1`, it writes `0n` to `out_handle` and leaks no handle.
 
 ### 6.4 Runnable JavaScript Example
@@ -513,7 +565,7 @@ function callJson(fn, prefixArgs, request) {
   try {
     if (reqBytes) new Uint8Array(e.memory.buffer).set(reqBytes, reqPtr);
     const args = fn === e.verdict_session_load ? [...prefixArgs, reqPtr, reqBytes.length, handleSlot]
-      : fn === e.verdict_session_compile ? [...prefixArgs, reqPtr, reqBytes.length] : [...prefixArgs];
+      : reqBytes ? [...prefixArgs, reqPtr, reqBytes.length] : [...prefixArgs];
     for (let cap = 256; ;) {
       const outCap = cap, outPtr = alloc(outCap);
       try {
@@ -538,6 +590,9 @@ try {
       operation: { kind: "authorize", actor: { kind: "identity", entityType: "User", id: "a" },
         action: "read", resource: { kind: "identity", entityType: "Document", id: "d" } },
     });
+    const rows = [{ vertex: null, premises: [["doc", "Document", "d"]] }];
+    const { result } = callJson(e.verdict_decode_proof, [], { rows });
+    console.log(result);
     console.log({ actions: meta.actions, sql: plan.sql, params: plan.params });
   } finally { e.verdict_session_free(handle); }
 } finally { e.blood_free(lengthSlot, 8); e.blood_free(handleSlot, 8); }

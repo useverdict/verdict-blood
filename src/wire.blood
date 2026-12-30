@@ -79,6 +79,7 @@ priv struct Table {
 priv struct Request {
     id: str = ""
     op: str = ""
+    rows: std.json.Value = .Null
     sessionId: str = ""
     policyVd: str = ""
     profile: str = ""
@@ -197,6 +198,12 @@ priv fn response(line: str, negative: bool, mut sessions: Map<str,Session>) -> s
     let id = std.json.encode(req.id)
     if req.id.trim().is_empty() {
         return "{\"id\":$id,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"missing id\"}}\n"
+    }
+    if !negative && req.op == "decodeProof" {
+        let proof = decode_proof(req.rows) catch {
+            Problem.Invalid { message } => { return "${invalid_json_response(message,id)}\n" }
+        }
+        return "{\"id\":$id,\"ok\":true,\"result\":$proof}\n"
     }
     let start = std.perf.now_ns()
     let result = answer(req,negative,mut sessions) catch {

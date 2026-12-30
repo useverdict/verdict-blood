@@ -1,0 +1,213 @@
+namespace verdict
+
+priv struct Premise {
+    reference: str = ""
+    key: str
+    step: str = ""
+}
+
+priv struct Derivation {
+    vertex: str
+    parts: Vec<Premise>
+    order: str
+}
+
+priv fn decode_proof(rows: std.json.Value) -> str fails { Problem } {
+    if !rows.is_array() {
+        fail .Invalid { message: "expected proof rows" }
+    }
+    let goals: Vec<Vec<Premise>> = []
+    let edges: Vec<Derivation> = []
+    let children: Map<str,Vec<u64>> = Map.new()
+    let frontier: Vec<u64> = []
+    for i in 0..rows.len() {
+        let row = rows.at(i) catch { NotFound {} => { fail .Invalid { message: "missing row" } } }
+        let vertex = row.get("vertex") catch { NotFound {} => { fail .Invalid { message: "missing vertex" } } }
+        let raw = row.get("premises") catch { NotFound {} => { fail .Invalid { message: "missing premises" } } }
+        let parts = proof_premises_from_json(raw)?
+        if vertex.is_null() {
+            goals.push(move parts)
+            continue
+        }
+        let .Some(name) = vertex.as_str() else {
+            fail .Invalid { message: "expected vertex string" }
+        }
+        let colon = name.find(":") catch { NotFound {} => { fail .Invalid { message: "missing walk prefix" } } }
+        if colon == 0 || colon+1 == name.len() {
+            fail .Invalid { message: "invalid vertex" }
+        }
+        let parent = ""
+        for part in parts {
+            if part.reference.starts_with(name[0..colon+1]) {
+                if !parent.is_empty() {
+                    fail .Invalid { message: "multiple parents in one walk" }
+                }
+                parent = part.reference.clone()
+            }
+        }
+        let index = edges.len()
+        if parent.is_empty() {
+            frontier.push(index)
+        } else {
+            let slot = children.ensure(move parent,[])
+            children.push_at(slot,index)
+        }
+        let order = premise_order(parts)
+        edges.push(Derivation { vertex: name, parts: move parts, order: order })
+    }
+    let chosen: Map<str,u64> = Map.new()
+    // Resolve all ties at one depth before following any outgoing links.
+    while !frontier.is_empty() {
+        let layer: Map<str,u64> = Map.new()
+        for index in frontier {
+            let edge = edges[index]
+            if chosen.contains(edge.vertex) {
+                continue
+            }
+            if layer.lookup(edge.vertex) is .Some(old) && !earlier(edge.order,edges[old].order) {
+                continue
+            }
+            layer.insert(edge.vertex.clone(),index)
+        }
+        frontier.clear()
+        for name in layer.keys_view() {
+            chosen.insert(name.clone(),layer.lookup(name) ?? 0)
+            if children.get_view(name) is .Some(next) {
+                for index in next {
+                    frontier.push(index)
+                }
+            }
+        }
+    }
+    let best: Vec<Premise> = []
+    for goal in goals {
+        let facts = expand_goal(goal,chosen,edges)?
+        if !facts.is_empty() && (best.is_empty() || facts.len() < best.len() ||
+            (facts.len() == best.len() && earlier(premise_order(facts),premise_order(best)))) {
+            best = move facts
+        }
+    }
+    let steps: Vec<str> = []
+    for fact in best {
+        steps.push(fact.step.clone())
+    }
+    let value = !goals.is_empty()
+    "{\"kind\":\"proof\",\"value\":$value,\"steps\":[${std.text.join(steps,",")}]}"
+}
+
+// Normalize driver text once. Keep tuple keys separate from the public step objects.
+priv fn proof_premises_from_json(raw: std.json.Value) -> Vec<Premise> fails { Problem } {
+    let array = if raw.as_str() is .Some(text) {
+        std.json.Value.parse(text) catch { e => { fail .Invalid { message: e.format() } } }
+    } else {
+        raw.clone()
+    }
+    if !array.is_array() {
+        fail .Invalid { message: "expected premises array" }
+    }
+    let parts: Vec<Premise> = []
+    for i in 0..array.len() {
+        let part = array.at(i) catch { NotFound {} => { fail .Invalid { message: "missing premise" } } }
+        let key = part.encode()
+        if part.as_str() is .Some(name) {
+            if name.is_empty() {
+                fail .Invalid { message: "empty vertex reference" }
+            }
+            parts.push(Premise { reference: name, key: key })
+        } else {
+            parts.push(Premise { key: key, step: proof_step(part)? })
+        }
+    }
+    parts
+}
+
+priv fn premise_order(parts: Vec<Premise>) -> str {
+    let keys: Vec<str> = []
+    for part in parts {
+        keys.push(part.key.clone())
+    }
+    "[${std.text.join(keys,",")}]"
+}
+
+// The wire order uses UTF-16 code units, including for supplementary characters.
+priv fn earlier(a: str, b: str) -> bool {
+    std.slice.cmp(std.utf16.utf8_to_utf16(a),std.utf16.utf8_to_utf16(b)) is .Less
+}
+
+priv fn expand_goal(goal: Vec<Premise>, chosen: Map<str,u64>, edges: Vec<Derivation>) -> Vec<Premise> fails { Problem } {
+    let stack: Vec<Premise> = []
+    let expanded: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    let facts: Vec<Premise> = []
+    push_premises(mut stack,goal)
+    while !stack.is_empty() {
+        let part = stack.pop() catch { NotFound {} => { break } }
+        if !part.reference.is_empty() {
+            let name = part.reference
+            if expanded.insert(name.clone()) {
+                let .Some(index) = chosen.lookup(name) else {
+                    fail .Invalid { message: "missing proof derivation" }
+                }
+                push_premises(mut stack,edges[index].parts)
+            }
+        } else if seen.insert(part.key.clone()) {
+            facts.push(move part)
+        }
+    }
+    facts
+}
+
+priv fn push_premises(mut stack: Vec<Premise>, parts: Vec<Premise>) {
+    for i in 0..parts.len() {
+        stack.push(parts[parts.len()-1-i].clone())
+    }
+}
+
+priv fn proof_step(fact: std.json.Value) -> str fails { Problem } {
+    let fields = std.json.decode<Vec<std.json.Value>>(fact.encode()) catch {
+        e => { fail .Invalid { message: e.format() } }
+    }
+    if fields.len()%2 == 0 || (fields[0].as_str() ?? "").is_empty() {
+        fail .Invalid { message: "invalid proof fact" }
+    }
+    let terms: Vec<str> = []
+    for i in 0..fields.len()/2 {
+        let typ = fields[2*i+1].as_str() ?? ""
+        let value = fields[2*i+2]
+        if typ.is_empty() || value.is_null() || value.is_array() || value.is_object() {
+            fail .Invalid { message: "invalid proof term" }
+        }
+        let raw = value.as_str() ?? value.encode()
+        let encoded = std.json.encode(raw)
+        if one_of(["boolean","bool"],typ) {
+            if !one_of(["true","false","1","0"],raw) {
+                fail .Invalid { message: "invalid boolean" }
+            }
+            let truth = raw == "true" || raw == "1"
+            terms.push("{\"kind\":\"bool\",\"value\":$truth}")
+        } else if one_of(["int","integer","bigint"],typ) {
+            let _number = std.num.parse_i64(raw) catch {
+                std.Malformed {} => { fail .Invalid { message: "invalid integer" } }
+                std.Overflow {} => { fail .Invalid { message: "integer out of range" } }
+            }
+            terms.push("{\"kind\":\"int\",\"value\":$encoded}")
+        } else if one_of(["string","text"],typ) {
+            terms.push("{\"kind\":\"string\",\"value\":$encoded}")
+        } else if typ == "timestamptz" {
+            let time = std.time.parse_rfc3339(raw) catch { std.Malformed {} => { fail .Invalid { message: "invalid timestamp" } } }
+            let micros = time.ns/1000
+            let iso = std.time.format_rfc3339(time)
+            if iso.contains(".") {
+                let base = iso.split(".")[0]
+                let fraction = iso[base.len()+1..iso.len()-1].clone()
+                iso = "$base."
+                std.text.push_pad_end(mut iso,fraction,6,std.text.Char('0'))
+                iso.push("Z")
+            }
+            terms.push("{\"kind\":\"timestamptz\",\"epochMicros\":\"$micros\",\"iso\":\"$iso\"}")
+        } else {
+            terms.push("{\"kind\":\"identity\",\"entityType\":${std.json.encode(typ)},\"id\":$encoded}")
+        }
+    }
+    "{\"predicate\":${fields[0].encode()},\"terms\":[${std.text.join(terms,",")}]}"
+}

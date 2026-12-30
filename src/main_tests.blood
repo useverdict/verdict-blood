@@ -142,8 +142,10 @@ test "prove returns a grounded path and rejects cycles" {
     let session = load(Request { policyVd: "edge(1,2); edge(2,1); path(x,y) if edge(x,y); path(x,z) if path(x,y) and edge(y,z);" })?
     let op = Operation { kind: "prove",relation: "path",terms: [Ground { kind: "int",value: .Str("1") },Ground { kind: "int",value: .Str("2") }] }
     let result = compile(mut session,Request { operation: op })?
-    assert result.contains("resultKind\":\"proof")
-    assert result.contains(" AS depth")
+    assert result.contains("resultKind\":\"proofEdges")
+    assert result.contains(" AS premises")
+    assert result.contains("rel_path_1:")
+    assert !result.contains(" AS depth")
     assert !result.contains("ANY(")
     assert !result.contains("ORDER BY cardinality")
 }
@@ -172,10 +174,12 @@ test "SQLite prove selects the shortest cycle-free witness" {
     let op = Operation { kind: "prove",relation: "path",terms: [Ground { kind: "int",value: .Str("1") },Ground { kind: "int",value: .Str("2") }] }
     let result = compile(mut session,Request { operation: op })?
     assert result.contains("WITH RECURSIVE")
-    assert result.contains(" AS depth")
+    assert result.contains(" AS premises")
+    assert result.contains("rel_path_1:")
+    assert !result.contains(" AS depth")
     assert !result.contains("SELECT 1 FROM json_each(")
     assert !result.contains("ORDER BY json_array_length(steps)")
-    assert result.contains("json_object(")
+    assert result.contains("json_array(")
     assert !result.contains("::")
     assert !result.contains("LATERAL")
 }
@@ -210,4 +214,48 @@ test "invalid field type includes JSON diagnostic" {
         assert output.contains("INVALID_JSON")
         assert output.contains("expected")
     }
+}
+
+test "decodeProof distinguishes a miss from an empty witness" {
+    let sessions: Map<str,Session> = Map.new()
+    let miss = response("{\"id\":\"1\",\"op\":\"decodeProof\",\"rows\":[]}",false,mut sessions)
+    assert miss.contains("{\"kind\":\"proof\",\"value\":false,\"steps\":[]}")
+    let hit = response("{\"id\":\"2\",\"op\":\"decodeProof\",\"rows\":[{\"vertex\":null,\"premises\":\"[]\"}]}",false,mut sessions)
+    assert hit.contains("{\"kind\":\"proof\",\"value\":true,\"steps\":[]}")
+}
+
+test "decodeProof chooses the shortest mutual recursion path through a cycle" {
+    let sessions: Map<str,Session> = Map.new()
+    let output = response("{\"id\":\"x\",\"op\":\"decodeProof\",\"rows\":[{\"vertex\":null,\"premises\":[\"w:[0,\\\"c\\\"]\"]},{\"vertex\":\"w:[0,\\\"c\\\"]\",\"premises\":[\"w:[1,\\\"b\\\"]\",[\"end\"]]},{\"vertex\":\"w:[1,\\\"b\\\"]\",\"premises\":[\"w:[0,\\\"a\\\"]\",[\"middle\"]]},{\"vertex\":\"w:[0,\\\"a\\\"]\",\"premises\":[\"w:[0,\\\"c\\\"]\",[\"cycle\"]]},{\"vertex\":\"w:[0,\\\"a\\\"]\",\"premises\":[[\"start\"]]},{\"vertex\":\"w:[0,\\\"c\\\"]\",\"premises\":[\"w:[0,\\\"a\\\"]\",[\"short\"]]}]}",false,mut sessions)
+    assert output.contains("\"steps\":[{\"predicate\":\"start\",\"terms\":[]},{\"predicate\":\"short\",\"terms\":[]}]")
+}
+
+test "decodeProof breaks frontier and goal ties and retains the first fact" {
+    let sessions: Map<str,Session> = Map.new()
+    let output = response("{\"id\":\"x\",\"op\":\"decodeProof\",\"rows\":[{\"vertex\":null,\"premises\":[]},{\"vertex\":null,\"premises\":[[\"z\"],[\"long\"],[\"extra\"]]},{\"vertex\":null,\"premises\":[[\"z\"],[\"x\"]]},{\"vertex\":null,\"premises\":[\"v:[1]\",[\"a\"],\"w:[0,\\\"a\\\"]\"]},{\"vertex\":\"v:[1]\",\"premises\":[\"w:[0,\\\"a\\\"]\",[\"b\"]]},{\"vertex\":\"w:[0,\\\"a\\\"]\",\"premises\":[[\"z\"]]},{\"vertex\":\"w:[0,\\\"a\\\"]\",\"premises\":\"[[\\\"a\\\"]]\"}]}",false,mut sessions)
+    assert output.contains("\"steps\":[{\"predicate\":\"a\",\"terms\":[]},{\"predicate\":\"b\",\"terms\":[]}]")
+}
+
+test "decodeProof rejects a dangling reference" {
+    let sessions: Map<str,Session> = Map.new()
+    let output = response("{\"id\":\"x\",\"op\":\"decodeProof\",\"rows\":[{\"vertex\":null,\"premises\":[\"w:[0,\\\"a\\\"]\"]}]}",false,mut sessions)
+    assert output.contains("INVALID_JSON")
+}
+
+test "decodeProof rejects a malformed tuple" {
+    let sessions: Map<str,Session> = Map.new()
+    let output = response("{\"id\":\"x\",\"op\":\"decodeProof\",\"rows\":[{\"vertex\":null,\"premises\":[[\"p\",\"int\"]]}]}",false,mut sessions)
+    assert output.contains("INVALID_JSON")
+}
+
+test "decodeProof rejects missing vertex" {
+    let sessions: Map<str,Session> = Map.new()
+    let output = response("{\"id\":\"x\",\"op\":\"decodeProof\",\"rows\":[{\"premises\":[]}]}",false,mut sessions)
+    assert output.contains("INVALID_JSON")
+}
+
+test "decodeProof preserves scalar and identity terms" {
+    let sessions: Map<str,Session> = Map.new()
+    let output = response("{\"id\":\"x\",\"op\":\"decodeProof\",\"rows\":[{\"vertex\":null,\"premises\":[[\"p\",\"boolean\",1,\"int\",\"9223372036854775807\",\"User\",\"a\",\"timestamptz\",\"1969-12-31T23:59:59.123000Z\"]]}]}",false,mut sessions)
+    assert output.contains("\"epochMicros\":\"-877000\",\"iso\":\"1969-12-31T23:59:59.123000Z\"")
 }

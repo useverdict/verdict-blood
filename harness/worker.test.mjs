@@ -15,6 +15,9 @@ test("executes and decodes SQLite plans with telemetry", async () => {
       mock,
       `#!/usr/bin/env node
 import {createInterface} from 'node:readline';
+function assertRow(row) {
+ if(row.vertex!==null || row.premises!=='[["p","int","9223372036854775807"]]') throw Error('unexpected proof rows');
+}
 for await (const line of createInterface({input:process.stdin})) {
  const r=JSON.parse(line); let x={id:r.id,ok:true};
  if(r.op==='compile' && r.operation.kind!=='prove') {
@@ -32,10 +35,14 @@ for await (const line of createInterface({input:process.stdin})) {
      'sql.enumerate':{sql:'SELECT id AS v0 FROM docs WHERE id IN (SELECT value FROM json_each(?1))',params:[{kind:'json',value:'["a","b"]'}],resultKind:'values',resultTypes:['Document']}
    };
    Object.assign(x, plans[r.operation.id] ?? {sql:'SELECT id AS v0 FROM docs',resultKind:'values',resultTypes:['Document']});
+ } else if(r.op==='decodeProof') {
+   const yes=r.rows.length>0;
+   if(yes) assertRow(r.rows[0]);
+   const steps=yes?[{predicate:'p',terms:[{kind:'int',value:'9223372036854775807'}]}]:[];
+   x.result={kind:'proof',value:yes,steps};
  } else if(r.operation?.kind==='prove') {
    const yes=r.operation.predicate==='p';
-   const steps=yes?[{predicate:'p',terms:[{kind:'int',value:'9223372036854775807'}]}]:[];
-   Object.assign(x,{sql:"SELECT "+Number(yes)+" AS value, '"+JSON.stringify(steps)+"' AS steps",params:[],resultKind:'proof'});
+   Object.assign(x,{sql:"SELECT NULL AS vertex, '[[\\"p\\",\\"int\\",\\"9223372036854775807\\"]]' AS premises WHERE "+Number(yes),params:[],resultKind:'proofEdges'});
  }
  console.log(JSON.stringify(x));
 }`,

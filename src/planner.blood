@@ -582,10 +582,10 @@ priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) ->
         build_walk(mut plan,policy,group,name,inputs,reverse)?
         plan.walks.insert(cache_key,name.clone())
     }
-    let walk = walk_row(source,name,if group.len() > 1 { "0" } else { "" })
+    let tag = if group.len() > 1 { "0" } else { "" }
+    let walk = walk_row(source,name,tag)
     if plan.proof {
-        let empty = proof_empty_path(plan.dialect)
-        walk.facts = [ProofFact { path: plan.witnesses.get(name) ?? empty }]
+        walk.facts = [ProofFact { walk: name.clone(),reference: proof_reference(name,walk.fields,tag,plan.dialect) }]
     }
     order_walk(mut walk,plan.dialect,name)
     for col in mut walk.fields {
@@ -623,7 +623,11 @@ priv fn build_walk(mut plan: Plan, policy: Policy, group: Vec<str>, name: str, i
         let tag = if group.len() > 1 { "$i" } else { "" }
         // Keep the invariant constraint visible to the recursive planner.
         // Its selectivity guides the choice of an indexed edge lookup.
-        plan.working.insert(group[i].clone(),walk_row(node,name,tag))
+        let prior = walk_row(node,name,tag)
+        if plan.proof {
+            prior.facts = [ProofFact { walk: name.clone(),reference: proof_reference(name,prior.fields,tag,plan.dialect) }]
+        }
+        plan.working.insert(group[i].clone(),prior)
     }
     for i in 0..group.len() {
         let node = plan.sources.get(group[i]) ?? { fail .Invalid { message: "missing node" } }
@@ -684,7 +688,7 @@ priv fn build_walk(mut plan: Plan, policy: Policy, group: Vec<str>, name: str, i
     for i in 0..step_rows.len() {
         let row = step_rows[i]
         if plan.proof {
-            edges.push(ProofEdge { row: row.clone(),node: step_nodes[i].clone(),tag: tags[i].clone(),recursive: true })
+            edges.push(ProofEdge { row: row.clone(),node: step_nodes[i].clone(),tag: tags[i].clone() })
         }
         prepare_step(mut row,plan.dialect,name,step_rows.len())
         steps.push(walk_select(row,step_nodes[i],tags[i],plan.dialect,policy.schema))
@@ -692,7 +696,7 @@ priv fn build_walk(mut plan: Plan, policy: Policy, group: Vec<str>, name: str, i
     let sql = walk_sql(plan.dialect,name,start,steps)?
     plan.ctes.push("$name AS (\n$sql\n)")
     if plan.proof && !edges.is_empty() {
-        proof_walk(mut plan,name,edges,policy.schema)?
+        proof_walk(mut plan,name,edges,policy.schema)
     }
 }
 
@@ -1137,7 +1141,7 @@ priv fn compile(mut session: Session, req: Request) -> str fails { Problem } {
 }
 
 priv fn empty_result(result: str) -> str {
-    if result == "proof" {
+    if result == "proofEdges" {
         return "{\"kind\":\"proof\",\"value\":false,\"steps\":[]}"
     }
     if result == "boolean" {

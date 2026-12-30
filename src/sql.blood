@@ -68,7 +68,9 @@ priv struct Plan {
     dialect: Dialect
     proof: bool = false
     needs_decision: bool = false
-    witnesses: Map<str,str> = Map.new()
+    edges: Vec<ProofArm> = []
+    proof_graph: Map<str,Vec<str>> = Map.new()
+    proof_candidates: Vec<Set<str>> = []
     decision: bool = false
     guards: Map<str,str> = Map.new()
     context: SqlContext
@@ -516,42 +518,6 @@ priv fn check_limits(dialect: Dialect, sql: str, start: u64, count: u64) fails {
     match dialect {
         .Postgres => ()
         .Sqlite => sqlite_limits(sql,start,count)?
-    }
-}
-
-priv fn empty_proof(dialect: Dialect) -> str {
-    match dialect {
-        .Postgres => postgres_typed_null("jsonb[]")
-        .Sqlite => "NULL"
-    }
-}
-
-priv fn proof_fact(k: str, fields: Vec<Field>, dialect: Dialect) -> str {
-    let name = k.split("#")[0].split("/")[0]
-    match dialect {
-        .Postgres => postgres_proof_fact(name,fields)
-        .Sqlite => sqlite_proof_fact(name,fields)
-    }
-}
-
-priv fn proof_array(items: str, dialect: Dialect) -> str {
-    match dialect {
-        .Postgres => "ARRAY[$items]"
-        .Sqlite => "json_array($items)"
-    }
-}
-
-priv fn proof_empty_path(dialect: Dialect) -> str {
-    match dialect {
-        .Postgres => "ARRAY[]::jsonb[]"
-        .Sqlite => "'[]'"
-    }
-}
-
-priv fn proof_result(dialect: Dialect, prefix: str, goal: str, guard: str, rank: bool) -> str {
-    match dialect {
-        .Postgres => postgres_proof_result(prefix,goal,guard,rank)
-        .Sqlite => sqlite_proof_result(prefix,goal,guard,rank)
     }
 }
 

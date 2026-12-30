@@ -14,6 +14,7 @@ for name, args, res in [
     ("verdict_session_load", [U8P, C.c_size_t, U64P, U8P, C.c_size_t, U64P], C.c_int32),
     ("verdict_session_describe", [C.c_uint64, U8P, C.c_size_t, U64P], C.c_int32),
     ("verdict_session_compile", [C.c_uint64, U8P, C.c_size_t, U8P, C.c_size_t, U64P], C.c_int32),
+    ("verdict_decode_proof", [U8P, C.c_size_t, U8P, C.c_size_t, U64P], C.c_int32),
     ("verdict_session_free", [C.c_uint64], C.c_int32),
     ("verdict_rt_thread_enter", [], C.c_int32),
     ("verdict_rt_thread_leave", [], None),
@@ -73,6 +74,8 @@ def main():
     assert call_raw(lib.verdict_protocol_version) == 1
     db = sqlite3.connect(":memory:")
     db.executescript("""
+        CREATE TABLE edges (src INTEGER, dst INTEGER);
+        INSERT INTO edges VALUES (1,2), (2,3), (3,1);
         CREATE TABLE memberships (user_id TEXT NOT NULL, doc_id TEXT NOT NULL, role TEXT NOT NULL);
         CREATE INDEX idx_memberships_user ON memberships (user_id, doc_id);
         CREATE TABLE documents (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, title TEXT NOT NULL);
@@ -82,13 +85,15 @@ def main():
     policy = (
         '@database("sqlite")\n@table("memberships", user_id: "text", doc_id: "text", role: "text")\n'
         'declare membership(User, Document, string);\n'
+        '@table("edges", src: "integer", dst: "integer") declare edge(int,int);\n'
+        'path(x,y) if edge(x,y); path(x,z) if path(x,y) and edge(y,z);\n'
         'allow(u: User, "read", d: Document) if membership(u, d, "viewer") or membership(u, d, "editor");\n'
     )
     handle = C.c_uint64(0)
-    call_json(lib.verdict_session_load, *json_arg({"dialect": "sqlite", "policyVd": policy, "tables": introspect_sqlite(db, ["memberships"])}), C.byref(handle))
+    call_json(lib.verdict_session_load, *json_arg({"dialect": "sqlite", "policyVd": policy, "tables": introspect_sqlite(db, ["memberships", "edges"])}), C.byref(handle))
     try:
         meta = call_json(lib.verdict_session_describe, handle.value)
-        assert [t["tableName"] for t in meta["tables"]] == ["memberships"] and meta["actions"] == ["read"]
+        assert [t["tableName"] for t in meta["tables"]] == ["edges", "memberships"] and meta["actions"] == ["read"]
         compile_op = lambda body: call_json(lib.verdict_session_compile, handle.value, *json_arg(body))
         actor, doc = {"kind": "identity", "entityType": "User", "id": "alice"}, lambda i: {"kind": "identity", "entityType": "Document", "id": i}
 
@@ -107,8 +112,24 @@ def main():
         assert kept == ["doc2", "doc1", "doc1"]
 
         plan = compile_op({"operation": {"kind": "prove", "predicate": "authorize", "terms": [actor, {"kind": "string", "value": "read"}, doc("doc1")]}})
-        val, steps = db.execute(plan["sql"], bind_params(plan["params"])).fetchone()
-        assert bool(val) and len(json.loads(steps)) > 0
+        def decode_proof(plan):
+            assert plan["resultKind"] == "proofEdges"
+            rows = [{"vertex": v, "premises": p} for v, p in db.execute(plan["sql"], bind_params(plan["params"]))]
+            return call_json(lib.verdict_decode_proof, *json_arg({"rows": rows}), cap=1)["result"]
+
+        proof = decode_proof(plan)
+        assert proof["value"] and proof["steps"]
+        terms = [{"kind": "int", "value": str(i)} for i in (1, 3)]
+        proof = decode_proof(compile_op({"operation": {"kind": "prove", "predicate": "path", "terms": terms}}))
+        assert proof["value"] and [s["predicate"] for s in proof["steps"]] == ["edge", "path", "edge", "path"]
+        assert proof["steps"][-1]["terms"] == terms
+        buf, size = (C.c_uint8 * 256)(), C.c_uint64()
+        for raw in (b"{", b'{"rows":[{"vertex":null,"premises":false}]}'):
+            args = ((C.c_uint8 * len(raw)).from_buffer_copy(raw), len(raw))
+            assert call_raw(lib.verdict_decode_proof, *args, buf, 1, C.byref(size)) == 1
+            assert 1 < size.value <= len(buf)
+            assert call_raw(lib.verdict_decode_proof, *args, buf, size.value, C.byref(size)) == -2
+            assert json.loads(bytes(buf[:size.value]))["error"]["code"] == "INVALID_JSON"
 
         plan = compile_op({"operation": {"kind": "sql.exists", "actor": actor, "action": "read", "correlated": True},
                            "sqlContext": {"startParameter": 2, "outerColumn": "d.id", "outerPhysicalType": "text"}})

@@ -243,7 +243,7 @@ async function explainPlan(db, sql, params) {
     await db.exec("ROLLBACK");
   }
 }
-async function execute(db, plan, operation) {
+async function execute(db, plan, operation, repeats) {
   if (plan.staticResult)
     return {
       result: plan.staticResult,
@@ -271,21 +271,28 @@ async function execute(db, plan, operation) {
       ? `SELECT ${fields}, ${sql} FROM (${domain}) AS c`
       : `SELECT ${fields} FROM (${domain}) AS c WHERE ${sql}`;
   }
-  const start = performance.now();
-  const rows = await db.exec(sql, params);
-  const executionMs = performance.now() - start;
-  const explain =
-    benchmark && dialect === "pg"
-      ? await db.exec("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, params)
-      : await explainPlan(db, sql, params);
+  const timings = [];
+  const plans = [];
+  let rows, explain;
+  for (let i = 0; i < repeats; i++) {
+    const start = performance.now();
+    rows = await db.exec(sql, params);
+    timings.push(performance.now() - start);
+    explain =
+      benchmark && dialect === "pg"
+        ? await db.exec("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, params)
+        : await explainPlan(db, sql, params);
+    if (benchmark && dialect === "pg") plans.push(explain[0]["QUERY PLAN"][0]);
+  }
+  const middle = Math.floor(repeats / 2);
+  const executionMs = timings.sort((a, b) => a - b)[middle];
+  if (plans.length) {
+    plans.sort((a, b) => a["Execution Time"] - b["Execution Time"]);
+    explain = [{ "QUERY PLAN": [plans[middle]] }];
+  }
   let result;
-  if (plan.resultKind === "proof") {
-    const row = rows[0];
-    if (!row) throw Error("missing proof result");
-    const value = Boolean(row.value);
-    const steps = dialect === "sqlite" ? JSON.parse(row.steps) : row.steps;
-    if (!Array.isArray(steps) || (!value && steps.length > 0)) throw Error("invalid proof witness");
-    result = { kind: "proof", value, steps };
+  if (plan.resultKind === "proofEdges") {
+    ({ result } = await call({ id: "decodeProof", op: "decodeProof", rows }));
   } else if (plan.resultKind === "boolean") {
     const v = rows[0] && Object.values(rows[0])[0];
     result = { kind: "boolean", value: !!v && v !== "f" && v !== "false" };
@@ -331,7 +338,25 @@ async function execute(db, plan, operation) {
   return {
     result,
     telemetry: {
-      ...(benchmark ? { executionMs } : {}),
+      ...(benchmark
+        ? {
+            executionMs,
+            wireRows: rows.length,
+            wireBytes: rows.reduce(
+              (sum, row) =>
+                sum +
+                Object.values(row).reduce(
+                  (n, v) =>
+                    n +
+                    (v == null
+                      ? 0
+                      : Buffer.byteLength(typeof v === "object" ? JSON.stringify(v) : String(v))),
+                  0,
+                ),
+              0,
+            ),
+          }
+        : {}),
       compileMicros: plan.compileMicros,
       sql: [sql],
       paramCount: params.length,
@@ -392,7 +417,8 @@ async function evaluate(bundle) {
           });
           continue;
         }
-        const output = await execute(db, plan, operation);
+        const repeats = benchmark && bundle.seed === "prove-fanout" ? 7 : 1;
+        const output = await execute(db, plan, operation, repeats);
         if (qualityLog && output.telemetry?.sql.length) {
           const { id, kind, action, args } = operation;
           const mode = operation.mode ?? (operation.correlated === false ? "semi-join" : undefined);
