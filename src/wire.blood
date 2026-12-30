@@ -113,8 +113,7 @@ priv struct Session {
 
 priv struct Template {
     sql: str
-    origins: Vec<str>
-    casts: Vec<str>
+    params: Vec<Parameter>
     types: Vec<str>
     result: str
 }

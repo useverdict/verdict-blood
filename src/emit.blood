@@ -1,0 +1,376 @@
+namespace verdict
+
+priv struct Writer {
+    nodes: Vec<Tree>
+    out: std.bytes.Bytes
+    dialect: Dialect
+    start: u64
+    params: Vec<Parameter>
+    order: Vec<u64> = []
+    depth: u64 = 0
+}
+
+// Number only surviving binds, in first-use order. The cached template
+// retains the same permutation for runtime values and physical types.
+priv fn emit(mut plan: Plan, root: Node) -> str {
+    let w = Writer { nodes: std.mem.take(mut plan.nodes), out: std.bytes.Bytes.with_capacity(512),dialect: plan.dialect,start: plan.context.startParameter,params: std.mem.take(mut plan.params) }
+    render(mut w,root,false)
+    for index in w.order {
+        plan.params.push(w.params[index].clone())
+    }
+    w.out.to_str() ?? ""
+}
+
+priv fn line(mut w: Writer) {
+    w.out.push_byte(10)
+    for i in 0..w.depth {
+        w.out.push_str("  ")
+    }
+}
+
+priv fn list(mut w: Writer, items: Vec<Node>, sep: str, multiline: bool) {
+    for i in 0..items.len() {
+        if i > 0 {
+            if multiline {
+                line(mut w)
+            }
+            w.out.push_str(sep)
+            if multiline && (sep == "UNION" || sep == "UNION ALL") {
+                line(mut w)
+            }
+        }
+        render(mut w,items[i],false)
+    }
+}
+
+// A nested EXISTS aligns with its predicate. Other subqueries indent
+// one level from the enclosing query, including CTEs and set operands.
+priv fn block(mut w: Writer, body: Node, nested_exists: bool) {
+    let parent = w.depth
+    if nested_exists && parent > 0 {
+        w.depth += 1
+    }
+    w.out.push_byte(40)
+    w.depth += 1
+    line(mut w)
+    render(mut w,body,false)
+    w.depth -= 1
+    line(mut w)
+    w.out.push_byte(41)
+    w.depth = parent
+}
+
+priv fn collate(mut w: Writer, physical: str) {
+    if physical.is_empty() {
+        return
+    }
+    w.out.push_str(if w.dialect is .Postgres { postgres_collation(physical) } else { sqlite_collation(physical) })
+}
+
+priv fn bind(mut w: Writer, index: u64) {
+    let pos: u64 = 0
+    while pos < w.order.len() && w.order[pos] != index {
+        pos += 1
+    }
+    if pos == w.order.len() {
+        w.order.push(index)
+    }
+    let n = w.start+pos
+    if w.dialect is .Postgres {
+        w.out.push_byte(36)
+        w.out.push_u64(n)
+        w.out.push_str("::")
+        w.out.push_str(w.params[index].physical)
+    } else {
+        w.out.push_byte(63)
+        w.out.push_u64(n)
+    }
+}
+
+priv fn render(mut w: Writer, node: Node, inline: bool) {
+    let pg = w.dialect is .Postgres
+    match w.nodes[node.id] {
+        .Empty => ()
+        .Column(alias,name) => {
+            if !alias.is_empty() {
+                w.out.push_str(alias)
+                w.out.push_byte(46)
+            }
+            w.out.push_str(name)
+        }
+        .MappedColumn(alias,name) => {
+            w.out.push_str(alias)
+            w.out.push_byte(46)
+            w.out.push_str(quote(name))
+        }
+        .Outer(name) => w.out.push_str(name)
+        .Number(value) => w.out.push_str(value)
+        .Truth(value) => w.out.push_str(if value { "TRUE" } else { "FALSE" })
+        .Bind(index) => bind(mut w,index)
+        .Value(typ,value,cast) => {
+            let t = Term { typ: typ.clone(),value: value.clone() }
+            if pg {
+                w.out.push_str(postgres_scalar(t,cast))
+                if cast == "json" {
+                    w.out.push_str("::json")
+                }
+            } else {
+                w.out.push_str(sqlite_literal(t))
+            }
+        }
+        .Null(cast) => {
+            w.out.push_str("NULL")
+            if pg && !cast.is_empty() {
+                w.out.push_str("::")
+                w.out.push_str(cast)
+            }
+        }
+        .Compare(left,op,right,physical) => {
+            render(mut w,left,false)
+            collate(mut w,physical)
+            w.out.push_byte(32)
+            w.out.push_str(op)
+            w.out.push_byte(32)
+            render(mut w,right,false)
+        }
+        .Project(value,physical,cast,default_collation) => {
+            if pg && cast == "uuid" && physical == "text" {
+                safe_uuid_sql(mut w,value)
+            } else {
+                render(mut w,value,false)
+                let text_literal = cast == "text" && physical == "text" && w.nodes[value.id] is .Value(_,_,_)
+                if pg && (cast != physical || text_literal) {
+                    w.out.push_str("::")
+                    w.out.push_str(cast)
+                }
+                if !pg || !default_collation || cast != physical || text_literal {
+                    collate(mut w,cast)
+                }
+            }
+        }
+        .Text(value) => {
+            render(mut w,value,false)
+            w.out.push_str("::text")
+        }
+        .Serialize(value) => {
+            w.out.push_str(if pg { "concat(" } else { "CAST(" })
+            render(mut w,value,false)
+            w.out.push_str(if pg { ")" } else { " AS text)" })
+        }
+        .Epoch(value,scale) => {
+            w.out.push_str("(extract(epoch FROM ")
+            render(mut w,value,false)
+            w.out.push_str(") * ")
+            w.out.push_str(scale)
+            w.out.push_str(")::bigint")
+        }
+        .Bound(value,scale) => {
+            w.out.push_str("to_timestamp(LEAST(253402300800, GREATEST(-62135596801, (")
+            render(mut w,value,false)
+            w.out.push_str("::numeric / ")
+            w.out.push_str(scale)
+            w.out.push_str("))))")
+        }
+        .SafeUuid(value) => safe_uuid_sql(mut w,value)
+        .IsNull(value,neg) => {
+            render(mut w,value,false)
+            w.out.push_str(if neg { " IS NOT NULL" } else { " IS NULL" })
+        }
+        .Range(value,physical) => {
+            render(mut w,value,false)
+            w.out.push_str(if sqlite_collation(physical).is_empty() { " >= -9223372036854775808" } else { " COLLATE BINARY >= ''" })
+        }
+        .InList(value,items,physical) => {
+            render(mut w,value,false)
+            collate(mut w,physical)
+            w.out.push_str(" IN (")
+            list(mut w,items,", ",false)
+            w.out.push_byte(41)
+        }
+        .Member(value,query) => {
+            render(mut w,value,false)
+            w.out.push_str(" IN ")
+            block(mut w,query,false)
+        }
+        .Any(value) => {
+            w.out.push_str("ANY(")
+            render(mut w,value,false)
+            w.out.push_byte(41)
+        }
+        .Tuple(items) => {
+            w.out.push_byte(40)
+            list(mut w,items,", ",false)
+            w.out.push_byte(41)
+        }
+        .JsonTuple(items) => {
+            w.out.push_str(if pg { "json_build_array(" } else { "json_array(" })
+            list(mut w,items,", ",false)
+            w.out.push_byte(41)
+        }
+        .Timestamp(value) => {
+            w.out.push_str("to_char(")
+            render(mut w,value,false)
+            w.out.push_str(",'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")
+        }
+        .Reference(name,value) => {
+            w.out.push_str("('")
+            w.out.push_str(name)
+            w.out.push_str(":' || ")
+            render(mut w,value,false)
+            w.out.push_str(if pg { "::text)" } else { ")" })
+        }
+        .And(items) => list(mut w,items," AND ",false)
+        .Or(items,multi) => list(mut w,items,if multi { "  OR " } else { " OR " },multi)
+        .Group(value) => {
+            w.out.push_byte(40)
+            render(mut w,value,false)
+            w.out.push_byte(41)
+        }
+        .Exists(query,negative) => {
+            w.out.push_str(if negative { "NOT EXISTS " } else { "EXISTS " })
+            block(mut w,query,true)
+        }
+        .Named(value,alias) => {
+            render(mut w,value,false)
+            w.out.push_str(" AS ")
+            w.out.push_str(alias)
+        }
+        .Table(name) => {
+            let parts = name.split(".")
+            for i in 0..parts.len() {
+                if i > 0 {
+                    w.out.push_byte(46)
+                }
+                w.out.push_str(quote(parts[i]))
+            }
+        }
+        .Relation(name) => w.out.push_str(name)
+        .Unnest(items,cols,alias) => {
+            w.out.push_str("unnest(")
+            list(mut w,items,", ",false)
+            w.out.push_str(") AS ")
+            w.out.push_str(alias)
+            w.out.push_byte(40)
+            w.out.push_str(std.text.join(cols,", "))
+            w.out.push_byte(41)
+        }
+        .Each(value) => {
+            w.out.push_str("json_each(")
+            render(mut w,value,false)
+            w.out.push_byte(41)
+        }
+        .Derived(query) => block(mut w,query,false)
+        .Lateral(query) => {
+            w.out.push_str("LATERAL ")
+            block(mut w,query,false)
+        }
+        .Join(source,kind,on) => {
+            w.out.push_str(match kind {
+                .First => "FROM "
+                .Inner => "JOIN "
+                .Cross => "CROSS JOIN "
+            })
+            render(mut w,source,false)
+            if !on.is_empty() {
+                w.out.push_str(" ON ")
+                list(mut w,on," AND ",false)
+            }
+        }
+        .Inline(value) => render(mut w,value,true)
+        .Coalesce(value) => {
+            w.out.push_str("COALESCE(")
+            render(mut w,value,false)
+            w.out.push_str(", FALSE)")
+        }
+        .Star(alias) => {
+            w.out.push_str(alias)
+            w.out.push_str(".*")
+        }
+        .Select(columns,joins,checks,distinct) => {
+            w.out.push_str(if distinct { "SELECT DISTINCT " } else { "SELECT " })
+            list(mut w,columns,", ",false)
+            for join in joins {
+                if inline {
+                    w.out.push_byte(32)
+                } else {
+                    line(mut w)
+                }
+                render(mut w,join,false)
+            }
+            if !checks.is_empty() {
+                if inline {
+                    w.out.push_byte(32)
+                } else {
+                    line(mut w)
+                }
+                w.out.push_str("WHERE ")
+                list(mut w,checks,if inline { " AND " } else { "  AND " },!inline)
+            }
+        }
+        .Compound(items,all) => list(mut w,items,if all { "UNION ALL" } else { "UNION" },true)
+        .Except(left,right,multi) => {
+            render(mut w,left,false)
+            if multi {
+                line(mut w)
+            } else {
+                w.out.push_byte(32)
+            }
+            w.out.push_str("EXCEPT")
+            if pg {
+                w.out.push_byte(32)
+                block(mut w,right,false)
+            } else {
+                line(mut w)
+                render(mut w,right,false)
+            }
+        }
+        .LimitOne(query) => {
+            render(mut w,query,false)
+            w.out.push_str(" LIMIT 1")
+        }
+        .Cte(name,query,materialized) => {
+            w.out.push_str(name)
+            w.out.push_str(if materialized { " AS MATERIALIZED " } else { " AS " })
+            block(mut w,query,false)
+        }
+        .With(ctes,query) => {
+            w.out.push_str("WITH RECURSIVE ")
+            for i in 0..ctes.len() {
+                if i > 0 {
+                    w.out.push_byte(44)
+                    line(mut w)
+                }
+                render(mut w,ctes[i],false)
+            }
+            line(mut w)
+            render(mut w,query,false)
+        }
+    }
+}
+
+priv fn safe_uuid_sql(mut w: Writer, value: Node) {
+            w.out.push_str("CASE WHEN ")
+            render(mut w,value,false)
+            w.out.push_str(" ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN ")
+            render(mut w,value,false)
+            w.out.push_str("::uuid END")
+}
+
+priv fn quote(s: str) -> str {
+    "\"${s.replace("\"","\"\"")}\""
+}
+
+// Each fragment is a cached predicate with an independent parameter offset.
+priv fn emit_fragments(expressions: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    for i in 0..expressions.len() {
+        if i > 0 {
+            out.push_str(",\n")
+        }
+        out.push_byte(40)
+        out.push_str(expressions[i])
+        out.push_str(") AS allowed")
+        out.push_u64(i)
+    }
+    out.to_str() ?? ""
+}

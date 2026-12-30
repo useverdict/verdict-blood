@@ -30,15 +30,6 @@ priv fn sqlite_limits(sql: str, start: u64, count: u64) fails { Problem } {
     }
 }
 
-// SQLite can discard IS NOT NULL on a declared non-null key. Use the
-// inclusive lower bound of its storage domain for an unbound index range.
-priv fn sqlite_non_null(col: str, physical: str) -> str {
-    if sqlite_collation(physical).is_empty() {
-        return "$col >= -9223372036854775808"
-    }
-    "$col COLLATE BINARY >= ''"
-}
-
 // When a seed has no lookup value, prefer the index used by a later join
 // on the same relation, including the edge lookup in a recursive step.
 priv fn sqlite_join_key(rules: Vec<Rule>, relation: str) -> u64 {
@@ -92,7 +83,7 @@ priv fn sqlite_range_key(m: Mapping, inputs: Vec<Field>) -> str {
         if !m.indexed.contains(col) {
             continue
         }
-        if !inputs[i].sql.is_empty() || m.head.args[i].literal {
+        if !empty(inputs[i].expr) || m.head.args[i].literal {
             return ""
         }
         if fallback.is_empty() {
@@ -121,10 +112,6 @@ priv fn sqlite_compound_limit(count: u64) fails { Problem } {
 }
 
 // Keep the two independently bounded compounds separate across EXCEPT.
-priv fn sqlite_difference(allow: str, deny: str, columns: str) -> str {
-    "SELECT $columns FROM ($allow) AS granted\nEXCEPT\nSELECT $columns FROM ($deny) AS denied"
-}
-
 priv fn sqlite_schema(mut m: Mapping, tables: Vec<Table>) fails { Problem } {
     for table in tables {
         if table.tableName != m.table {
@@ -159,33 +146,12 @@ priv fn sqlite_schema(mut m: Mapping, tables: Vec<Table>) fails { Problem } {
 }
 
 // Compare logical types before SQLite can apply the column's affinity.
-priv fn sqlite_filter(m: Mapping, name: str, col: str, op: str, value: Field) -> str {
+priv fn sqlite_filter(mut plan: Plan, m: Mapping, name: str, col: Node, op: str, value: Field) -> Node {
     let typ = m.filter_types.get(name) ?? value.typ.clone()
     if typ != value.typ {
-        return if op == "!=" { "$col IS NOT NULL" } else { "FALSE" }
+        return if op == "!=" { add(mut plan, Tree.IsNull(col,true)) } else { add(mut plan, Tree.Truth(false)) }
     }
-    "$col${sqlite_collation(value.physical)} $op ${value.sql}"
-}
-
-priv fn sqlite_membership(sql: str, context: SqlContext, paired: bool) -> str {
-    let check = "permitted.v0 = ${context.outerColumn}"
-    if paired {
-        check.push(" AND permitted.actor_id = ${context.outerActorColumn}")
-    }
-    // Keep the semi-join input independent of the host row.
-    "EXISTS (SELECT 1 FROM ($sql LIMIT -1) AS permitted\nWHERE $check)"
-}
-
-priv fn sqlite_domain(sql: str, slot: str) -> str {
-    "SELECT d.v0 FROM ($sql) AS d WHERE EXISTS (SELECT 1 FROM json_each($slot) AS domain WHERE domain.value = d.v0)"
-}
-
-priv fn sqlite_predicate(left: Field, op: str, right: Field) -> str {
-    "${left.sql}${sqlite_collation(left.physical)} $op ${right.sql}"
-}
-
-priv fn sqlite_project(v: Field, cast: str) -> str {
-    "${v.sql}${sqlite_collation(cast)}"
+    add(mut plan, Tree.Compare(col,op.clone(),value.expr,value.physical.clone()))
 }
 
 priv fn sqlite_mapping(mut row: Branch, m: Mapping, inputs: Vec<Field>, name: str) -> str {
@@ -193,7 +159,7 @@ priv fn sqlite_mapping(mut row: Branch, m: Mapping, inputs: Vec<Field>, name: st
         // An independently constrained index stays usable on either side.
         let independent = false
         for i in 0..m.columns.len() {
-            if m.indexed.contains(m.columns[i]) && (m.head.args[i].literal || (!inputs[i].sql.is_empty() && !inputs[i].local)) {
+            if m.indexed.contains(m.columns[i]) && (m.head.args[i].literal || (!empty(inputs[i].expr) && !inputs[i].local)) {
                 independent = true
             }
         }
@@ -204,56 +170,37 @@ priv fn sqlite_mapping(mut row: Branch, m: Mapping, inputs: Vec<Field>, name: st
     sqlite_range_key(m,inputs)
 }
 
-priv fn sqlite_context(mut row: Branch, m: Mapping, params: Vec<str>, serial: u64) {
+priv fn sqlite_context(mut plan: Plan, mut row: Branch, m: Mapping, params: Vec<Node>, serial: u64) {
     let name = if serial == 1 { "j" } else { "ctx${serial}_j" }
     for i in 0..params.len() {
         let typ = m.head.args[i].typ
         let cast = native(typ)
         let param = params[i]
-        let join = if i == 0 { "" } else { " ON ${name}$i.key = ${name}0.key" }
-        row.sources.push("json_each($param) AS ${name}$i$join")
-        let sql = "${name}$i.value"
-        row.fields.push(Field { sql: sql,typ: typ.clone(),physical: cast,local: true })
+        let alias = "$name$i"
+        let scan = Scan { alias: alias.clone(),body: named(mut plan, add(mut plan, Tree.Each(param)),alias) }
+        if i > 0 {
+            scan.on.push(add(mut plan, Tree.Compare(column(mut plan, alias,"key"),"=",column(mut plan,"${name}0","key"),"")))
+        }
+        row.sources.push(scan)
+        row.fields.push(Field { expr: column(mut plan, alias,"value"),typ: typ.clone(),physical: cast,local: true })
     }
 }
 
-// Shared premises appear once, at their first derivation.
-priv fn sqlite_query(branches: Vec<str>, types: Vec<str>, tagged: bool) -> str {
+priv fn sqlite_query(mut plan: Plan, branches: Vec<Node>, types: Vec<str>, tagged: bool) -> Node {
     // SQLite's merge UNION can favor an output-order index over a join
     // key. Keep branch scans independent and deduplicate the result once.
     if branches.len() > 1 && !types.is_empty() {
-        let columns: Vec<str> = []
+        let columns: Vec<Node> = []
         for i in 0..types.len() {
             if tagged {
-                columns.push("t${i}_tag")
-                columns.push("t${i}_value")
+                columns.push(column(mut plan,"","t${i}_tag"))
+                columns.push(column(mut plan,"","t${i}_value"))
             } else {
-                columns.push("v$i")
+                columns.push(column(mut plan,"","v$i"))
             }
         }
-        return "SELECT DISTINCT ${std.text.join(columns,", ")}\nFROM (\n${std.text.join(branches,"\nUNION ALL\n")}\n) AS matches"
+        let matches = derived(mut plan, compound(mut plan, branches,true),"matches")
+        return add(mut plan, Tree.Select(columns,[add(mut plan, Tree.Join(matches.body,JoinKind.First,[]))],[],true))
     }
-    std.text.join(branches,"\nUNION\n")
-}
-
-priv fn sqlite_walk(start: Vec<str>, steps: Vec<str>) -> str fails { Problem } {
-    sqlite_compound_limit(start.len()+steps.len())?
-    let sql = std.text.join(start,"\nUNION\n")
-    if !steps.is_empty() {
-        sql.push("\nUNION\n")
-        sql.push(std.text.join(steps,"\nUNION\n"))
-    }
-    sql
-}
-
-priv fn sqlite_typed_null(cast: str) -> str {
-    "NULL"
-}
-
-priv fn sqlite_tagged_value(sql: str) -> str {
-    sql.clone()
-}
-
-priv fn sqlite_candidates(slot: str) -> str {
-    "(SELECT value AS v0 FROM json_each($slot)) AS candidates"
+    compound(mut plan, branches,false)
 }

@@ -1,0 +1,234 @@
+namespace verdict
+
+@derive(Copy)
+priv struct Features {
+    native_uuid: bool = false
+    array_inputs: bool = false
+    lateral_steps: bool = false
+    epoch_columns: bool = false
+    index_ranges: bool = false
+    column_affinity: bool = false
+    distinct_compound: bool = false
+    wrap_difference: bool = false
+    restrict_filter: bool = false
+}
+
+priv fn features(dialect: Dialect) -> Features {
+    match dialect {
+        .Postgres => Features { native_uuid: true,array_inputs: true,lateral_steps: true,epoch_columns: true }
+        .Sqlite => Features { index_ranges: true,column_affinity: true,distinct_compound: true,wrap_difference: true,restrict_filter: true }
+    }
+}
+
+@derive(Copy,Eq,Hash)
+priv enum JoinKind {
+    First
+    Inner
+    Cross
+}
+
+@derive(Eq,Hash)
+priv enum Tree {
+    Empty
+    Column(str,str)
+    MappedColumn(str,str)
+    Outer(str)
+    Bind(u64)
+    Value(str,str,str)
+    Number(str)
+    Truth(bool)
+    Null(str)
+    Compare(Node,str,Node,str)
+    Project(Node,str,str,bool)
+    Text(Node)
+    Serialize(Node)
+    Epoch(Node,str)
+    Bound(Node,str)
+    SafeUuid(Node)
+    IsNull(Node,bool)
+    Range(Node,str)
+    InList(Node,Vec<Node>,str)
+    Member(Node,Node)
+    Any(Node)
+    Tuple(Vec<Node>)
+    JsonTuple(Vec<Node>)
+    Timestamp(Node)
+    Reference(str,Node)
+    And(Vec<Node>)
+    Or(Vec<Node>,bool)
+    Group(Node)
+    Exists(Node,bool)
+    Named(Node,str)
+    Table(str)
+    Relation(str)
+    Unnest(Vec<Node>,Vec<str>,str)
+    Each(Node)
+    Derived(Node)
+    Lateral(Node)
+    Join(Node,JoinKind,Vec<Node>)
+    Inline(Node)
+    Coalesce(Node)
+    Star(str)
+    Select(Vec<Node>,Vec<Node>,Vec<Node>,bool)
+    Compound(Vec<Node>,bool)
+    Except(Node,Node,bool)
+    LimitOne(Node)
+    Cte(str,Node,bool)
+    With(Vec<Node>,Node)
+}
+
+@derive(Copy,Eq,Hash)
+priv struct Node {
+    id: u64 = 0
+}
+
+// Each template owns its node pool. Branches can share expressions
+// without cloning subqueries or keeping discarded binds alive.
+priv fn add(mut plan: Plan, move tree: Tree) -> Node {
+    let id = plan.nodes.len()
+    if tree is .Column(_,_) || tree is .MappedColumn(_,_) || tree is .Value(_,_,_) || tree is .Compare(_,_,_,_) || tree is .Truth(_) || tree is .InList(_,_,_) {
+        if plan.interned.lookup(tree) is .Some(existing) {
+            return existing
+        }
+        plan.interned.insert(tree.clone(),Node { id: id })
+    }
+    plan.nodes.push(move tree)
+    Node { id: id }
+}
+
+priv fn empty(n: Node) -> bool {
+    n.id == 0
+}
+
+priv fn column(mut plan: Plan, alias: str, name: str) -> Node {
+    add(mut plan, Tree.Column(alias.clone(),name.clone()))
+}
+
+priv fn named(mut plan: Plan, value: Node, alias: str) -> Node {
+    add(mut plan, Tree.Named(value,alias.clone()))
+}
+
+priv fn number(mut plan: Plan, value: str) -> Node {
+    add(mut plan, Tree.Number(value.clone()))
+}
+
+priv fn relation_scan(mut plan: Plan, name: str) -> Scan {
+    Scan { alias: name.clone(),body: add(mut plan, Tree.Relation(name.clone())) }
+}
+
+priv fn derived(mut plan: Plan, query: Node, alias: str) -> Scan {
+    Scan { alias: alias.clone(),body: named(mut plan, add(mut plan, Tree.Derived(query)),alias) }
+}
+
+@derive(Eq)
+priv struct Scan {
+    alias: str
+    body: Node
+    on: Vec<Node> = []
+}
+
+priv fn select_sql(mut plan: Plan, row: Branch, columns: Vec<Node>) -> Node {
+    let checks = predicates(row)
+    let implied: Vec<Node> = []
+    for check in checks {
+        for col in operands(plan,check) {
+            if !row.cast_keys.contains(col) {
+                implied.push(col)
+            }
+        }
+    }
+    checks = checks.filter { check => !implied_null(plan,check,implied) }
+    let prior: Set<str> = Set.new()
+    let joins: Vec<Node> = []
+    for scan in row.sources {
+        let conditions = scan.on.clone()
+        let promoted: Vec<Node> = []
+        for check in checks {
+            let cols = operands(plan,check)
+            if cols.len() == 2 {
+                let left = qualifier(plan,cols[0])
+                let right = qualifier(plan,cols[1])
+                if (left == scan.alias && prior.contains(right)) || (right == scan.alias && prior.contains(left)) {
+                    promoted.push(check)
+                    conditions.push(check)
+                }
+            }
+        }
+        let kind = if prior.len() == 0 {
+            JoinKind.First
+        } else if conditions.is_empty() || (row.ordered.contains(scan.alias) && !promoted.is_empty()) {
+            JoinKind.Cross
+        } else {
+            JoinKind.Inner
+        }
+        joins.push(add(mut plan, Tree.Join(scan.body,kind,conditions)))
+        if !promoted.is_empty() {
+            checks = checks.filter { check => !promoted.contains(check) }
+        }
+        prior.insert(scan.alias.clone())
+    }
+    add(mut plan, Tree.Select(columns.clone(),joins,checks,false))
+}
+
+priv fn qualifier(plan: Plan, value: Node) -> str {
+    if plan.nodes[value.id] is .Column(alias,_) | .MappedColumn(alias,_) {
+        return alias.clone()
+    }
+    ""
+}
+
+// Only direct conjuncts imply non-null. Nested alternatives and guards
+// can succeed without evaluating every comparison.
+priv fn operands(plan: Plan, check: Node) -> Vec<Node> {
+    if plan.nodes[check.id] is .Compare(left,_,right,_) {
+        return [left,right]
+    }
+    if plan.nodes[check.id] is .InList(col,_,_) {
+        return [col]
+    }
+    []
+}
+
+priv fn exists(mut plan: Plan, row: Branch, negative: bool) -> Node {
+    add(mut plan, Tree.Exists(select_sql(mut plan, row,[number(mut plan,"1")]),negative))
+}
+
+priv fn compound(mut plan: Plan, branches: Vec<Node>, all: bool) -> Node {
+    if branches.len() == 1 {
+        return branches[0]
+    }
+    add(mut plan, Tree.Compound(branches.clone(),all))
+}
+
+priv fn with_ctes(mut plan: Plan, body: Node) -> Node {
+    if plan.ctes.is_empty() {
+        return body
+    }
+    add(mut plan, Tree.With(std.mem.take(mut plan.ctes),body))
+}
+
+priv fn candidate_source(mut plan: Plan, slot: Node) -> Scan {
+    if plan.features.array_inputs {
+        return Scan { alias: "candidates",body: add(mut plan, Tree.Unnest([slot],["v0"],"candidates")) }
+    }
+    let row = Branch { sources: [Scan { alias: "",body: add(mut plan, Tree.Each(slot)) }] }
+    let query = select_sql(mut plan, row,[named(mut plan, column(mut plan,"","value"),"v0")])
+    derived(mut plan, add(mut plan, Tree.Inline(query)),"candidates")
+}
+
+priv fn wildcard_filter(mut plan: Plan, scan: Scan, query: Node, negative: bool) -> Node {
+    let alias = if negative { "blocked" } else { "permitted" }
+    let value = column(mut plan, alias,"v0")
+    let target = column(mut plan, scan.alias,"v0")
+    let condition = add(mut plan, Tree.Or([add(mut plan, Tree.IsNull(value,false)),add(mut plan, Tree.Compare(value,"=",target,""))],false))
+    let child = Branch { sources: [derived(mut plan, query,alias)],checks: [condition] }
+    let row = Branch { sources: [scan.clone()],checks: [add(mut plan, Tree.Exists(add(mut plan, Tree.Inline(select_sql(mut plan, child,[number(mut plan,"1")]))),negative))] }
+    add(mut plan, Tree.Inline(select_sql(mut plan, row,[target])))
+}
+
+priv fn implied_null(plan: Plan, check: Node, implied: Vec<Node>) -> bool {
+    if plan.nodes[check.id] is .IsNull(value,true) {
+        return implied.contains(value)
+    }
+    false
+}

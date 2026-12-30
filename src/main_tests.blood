@@ -259,3 +259,71 @@ test "decodeProof preserves scalar and identity terms" {
     let output = response("{\"id\":\"x\",\"op\":\"decodeProof\",\"rows\":[{\"vertex\":null,\"premises\":[[\"p\",\"boolean\",1,\"int\",\"9223372036854775807\",\"User\",\"a\",\"timestamptz\",\"1969-12-31T23:59:59.123000Z\"]]}]}",false,mut sessions)
     assert output.contains("\"epochMicros\":\"-877000\",\"iso\":\"1969-12-31T23:59:59.123000Z\"")
 }
+
+test "quoted identifiers stay opaque during emission" {
+    let session = load(Request { policyVd: "@table(\"docs\", id: \"text\") declare doc(Document); allow(User:a, \"read\", d) if doc(d);" })?
+    let op = Operation { kind: "sql.exists",actor: Ground { kind: "identity",entityType: "User",id: "a" },action: "read",resource: Ground { kind: "identity",entityType: "Document",id: "d" },correlated: true }
+    let context = SqlContext { outerColumn: "c.\"a AS (SELECT $$99)\"\"(SELECT $$98)\"" }
+    let result = compile(mut session,Request { operation: op,sqlContext: context.clone() })?
+    assert result.contains(std.json.encode(context.outerColumn)[1..std.json.encode(context.outerColumn).len()-1])
+}
+
+test "clause normalization distributes conjunctions and keeps negation local" {
+    let source = "p(1); q(1); r(1); blocked(2); result(x) if p(x) and (q(x) or r(x)) and not blocked(x);"
+    let policy = parse(source,"")?
+    assert policy.rules.len() == 6
+    for i in 4..6 {
+        assert policy.rules[i].body.len() == 3
+        assert policy.rules[i].body[2].neg
+    }
+    let unsafe_rule = try parse("p(1); q(2); result(y) if p(x) and not q(y);","")
+    assert unsafe_rule.is_err()
+}
+
+test "known action demand excludes unrelated rules" {
+    let policy = parse("allow(User:a, \"read\", Doc:d); allow(User:a, \"write\", Doc:d);","")?
+    let plan = Plan { dialect: .Postgres,features: features(.Postgres),context: SqlContext {} }
+    let id = state(mut plan.deduction,policy,Demand { relation: "allow/3",values: ["","read",""] })
+    let source = plan.deduction.sources.get(id)?
+    assert source.rules.len() == 1
+    assert source.rules[0].head.args[1].value == "read"
+}
+
+test "join promotion prunes only directly implied null checks" {
+    let plan = Plan { dialect: .Postgres,features: features(.Postgres),context: SqlContext {} }
+    let a = column(mut plan,"a","id")
+    let b = column(mut plan,"b","id")
+    let c = column(mut plan,"b","other")
+    let row = Branch { sources: [relation_scan(mut plan,"a"),relation_scan(mut plan,"b")] }
+    row.checks.push(add(mut plan,Tree.IsNull(a,true)))
+    row.checks.push(add(mut plan,Tree.IsNull(c,true)))
+    row.checks.push(add(mut plan,Tree.Compare(a,"=",b,"")))
+    let query = select_sql(mut plan,row,[a])
+    let sql = emit(mut plan,query)
+    assert sql == "SELECT a.id\nFROM a\nJOIN b ON a.id = b.id\nWHERE b.other IS NOT NULL"
+}
+
+test "emission numbers only surviving binds in first use order" {
+    for dialect in [Dialect.Postgres,Dialect.Sqlite] {
+        let plan = Plan { dialect: dialect,features: features(dialect),context: SqlContext { startParameter: 4 } }
+        let a = parameter(mut plan,Origin.Actor,"text")
+        let _discarded = parameter(mut plan,Origin.Action,"uuid")
+        let b = parameter(mut plan,Origin.Resource,"bigint")
+        let query = select_sql(mut plan,Branch {},[b,a,b])
+        let sql = emit(mut plan,query)
+        assert plan.params.len() == 2
+        assert plan.params[0].origin is .Resource
+        assert plan.params[1].physical == "text"
+        if plan.features.native_uuid {
+            assert sql == "SELECT $$4::bigint, $$5::text, $$4::bigint"
+        } else {
+            assert sql == "SELECT ?4, ?5, ?4"
+        }
+    }
+}
+
+test "decodeProof emits a shared premise once" {
+    let rows = std.json.Value.parse("[{\"vertex\":null,\"premises\":[\"l:left\",\"r:right\"]},{\"vertex\":\"l:left\",\"premises\":[\"s:shared\",[\"a\"]]},{\"vertex\":\"r:right\",\"premises\":[\"s:shared\",[\"b\"]]},{\"vertex\":\"s:shared\",\"premises\":[[\"root\"]]}]")?
+    let result = decode_proof(rows)?
+    assert result.contains("\"steps\":[{\"predicate\":\"root\",\"terms\":[]},{\"predicate\":\"a\",\"terms\":[]},{\"predicate\":\"b\",\"terms\":[]}]")
+}

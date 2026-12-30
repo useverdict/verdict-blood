@@ -9,100 +9,84 @@ priv fn native(typ: str) -> str {
     }
 }
 
-priv fn quote(s: str) -> str {
-    "\"${s.replace("\"","\"\"")}\""
+priv fn literal(mut plan: Plan, t: Term) -> Node {
+    add(mut plan, Tree.Value(t.typ.clone(),t.value.clone(),native(t.typ)))
 }
 
-priv fn literal(t: Term, dialect: Dialect) -> str {
-    match dialect {
-        .Postgres => postgres_literal(t)
-        .Sqlite => sqlite_literal(t)
-    }
-}
-
-priv fn collation(physical: str, dialect: Dialect) -> str {
-    match dialect {
-        .Postgres => postgres_collation(physical)
-        .Sqlite => sqlite_collation(physical)
-    }
-}
-
-priv fn predicate(left: Field, op: str, right: Field, dialect: Dialect) -> str {
+priv fn predicate(mut plan: Plan, left: Field, op: str, right: Field) -> Node {
     if left.typ != right.typ {
-        return if op == "!=" { "TRUE" } else { "FALSE" }
+        return add(mut plan, Tree.Truth(op == "!="))
     }
-    match dialect {
-        .Postgres => postgres_predicate(left,op,right)
-        .Sqlite => sqlite_predicate(left,op,right)
+    if plan.features.native_uuid {
+        return postgres_predicate(mut plan, left,op,right)
     }
+    add(mut plan, Tree.Compare(left.expr,op.clone(),right.expr,left.physical.clone()))
 }
 
-priv fn project(v: Field, cast: str, dialect: Dialect) -> str {
-    match dialect {
-        .Postgres => postgres_project(v,cast)
-        .Sqlite => sqlite_project(v,cast)
-    }
+priv fn project(mut plan: Plan, v: Field, cast: str) -> Node {
+    add(mut plan, Tree.Project(v.expr,v.physical.clone(),cast.clone(),v.default_collation))
 }
 
-@derive(std.Json)
+@derive(Eq)
 priv struct Field {
-    sql: str = ""
+    expr: Node = Node {}
     typ: str = ""
     physical: str = ""
     default_collation: bool = false
     known: str = ""
     local: bool = false
     wildcard: bool = false
-    epoch: str = ""
+    epoch: Node = Node {}
     scale: str = ""
 }
 
-priv struct Source {
-    types: Vec<str>
-    physical: Vec<str>
-    key: str = ""
-    rules: Vec<Rule> = []
-}
-
 priv struct Plan {
+    nodes: Vec<Tree> = [Tree.Empty]
+    interned: Map<Tree,Node> = Map.new()
     dialect: Dialect
-    proof: bool = false
-    needs_decision: bool = false
+    features: Features
+    deduction: Deduction = Deduction {}
     edges: Vec<ProofArm> = []
     proof_graph: Map<str,Vec<str>> = Map.new()
     proof_candidates: Vec<Set<str>> = []
     decision: bool = false
-    guards: Map<str,str> = Map.new()
+    guards: Vec<Guard> = []
     context: SqlContext
-    graph: Map<str,Vec<str>> = Map.new()
     serial: u64 = 0
-    sources: Map<str,Source> = Map.new()
-    ctes: Vec<str> = []
+    ctes: Vec<Node> = []
     working: Map<str,Branch> = Map.new()
-    walks: Map<str,str> = Map.new()
+    walks: Vec<Walk> = []
     output_cast: str = ""
     actor_cast: str = ""
-    origins: Vec<str> = []
-    casts: Vec<str> = []
+    params: Vec<Parameter> = []
 }
 
-priv fn placeholder(plan: Plan, index: u64, physical: str) -> str {
-    let n = index+plan.context.startParameter
-    match plan.dialect {
-        .Postgres => postgres_placeholder(n,physical)
-        .Sqlite => "?$n"
-    }
+@derive(Eq)
+priv enum Origin {
+    Actor
+    Action
+    Resource
+    Argument(u64)
+    Global(str)
+    Context(str,u64,u64)
+    Domain
 }
 
-priv fn parameter(mut plan: Plan, origin: str, physical: str) -> str {
-    for i in 0..plan.origins.len() {
-        if plan.origins[i] == origin && plan.casts[i] == physical {
-            return placeholder(plan,i,physical)
+priv struct Parameter {
+    origin: Origin
+    physical: str
+    slot: Node
+}
+
+priv fn parameter(mut plan: Plan, origin: Origin, physical: str) -> Node {
+    for param in plan.params {
+        if param.origin == origin && param.physical == physical {
+            return param.slot
         }
     }
-    plan.origins.push(origin.clone())
-    plan.casts.push(physical.clone())
-    placeholder(plan,plan.origins.len()-1,physical)
+    let slot = add(mut plan, Tree.Bind(plan.params.len()))
+    plan.params.push(Parameter { origin: origin.clone(),physical: physical.clone(),slot: slot })
+    slot
 }
 
 priv fn scalar(mut plan: Plan, policy: Policy, t: Term, vars: Map<str,Field>, physical: str) -> Field {
@@ -111,32 +95,28 @@ priv fn scalar(mut plan: Plan, policy: Policy, t: Term, vars: Map<str,Field>, ph
     }
     let value = if t.name.starts_with("$") { policy.globals.get(t.name) ?? Term {} } else { t.clone() }
     let cast = if physical.is_empty() || physical == "integer" { native(value.typ) } else { physical.clone() }
-    let sql = if value.name.is_empty() {
-        match plan.dialect {
-            .Postgres => postgres_scalar(value,cast)
-            .Sqlite => sqlite_literal(value)
-        }
+    let expr = if value.name.is_empty() {
+        add(mut plan, Tree.Value(value.typ.clone(),value.value.clone(),cast.clone()))
     } else {
-        parameter(mut plan,value.name,cast)
+        parameter(mut plan, Origin.Global(value.name.clone()),cast)
     }
-    Field { sql: sql,typ: value.typ.clone(),physical: cast,known: if value.literal && value.typ == "string" { value.value.clone() } else { "" } }
+    Field { expr: expr,typ: value.typ.clone(),physical: cast,known: if value.literal && value.typ == "string" { value.value.clone() } else { "" } }
 }
 
 
 priv struct Branch {
     fields: Vec<Field> = []
-    sources: Vec<str> = []
-    checks: Vec<str> = []
-    operands: Map<str,Vec<str>> = Map.new()
-    cast_keys: Set<str> = Set.new()
+    sources: Vec<Scan> = []
+    checks: Vec<Node> = []
+    cast_keys: Vec<Node> = []
     ordered: Set<str> = Set.new()
-    guards: Vec<str> = []
+    guards: Vec<Node> = []
     facts: Vec<ProofFact> = []
 }
 
 // Aliases are unique per scan. A source shared by every alternative
 // therefore denotes the same binding, including its correlated columns.
-priv fn existence(rows: Vec<Branch>, inputs: Vec<Field>) -> Branch {
+priv fn existence(mut plan: Plan, rows: Vec<Branch>, inputs: Vec<Field>) -> Branch {
     let common = Branch { fields: inputs.clone() }
     for source in rows[0].sources {
         if (rows.all { row => row.sources.contains(source) }) {
@@ -145,46 +125,49 @@ priv fn existence(rows: Vec<Branch>, inputs: Vec<Field>) -> Branch {
     }
     for check in rows[0].checks {
         if (rows.all { row => row.checks.contains(check) }) {
-            common.checks.push(check.clone())
-            if rows[0].operands.lookup(check) is .Some(cols) {
-                common.operands.insert(check.clone(),cols.clone())
-            }
+            common.checks.push(check)
         }
     }
     for guard in rows[0].guards {
         if (rows.all { row => row.guards.contains(guard) }) {
-            common.guards.push(guard.clone())
+            common.guards.push(guard)
         }
     }
-    let groups: Map<str,Vec<Branch>> = Map.new()
+    let keys: Vec<Node> = []
+    let groups: Vec<Vec<Branch>> = []
     for row in rows {
         let rest = Branch { ordered: row.ordered.clone(),cast_keys: row.cast_keys.clone() }
         for name in row.ordered.items_view() {
             let _added = common.ordered.insert(name.clone())
         }
-        for key in row.cast_keys.items_view() {
-            let _added = common.cast_keys.insert(key.clone())
+        for key in row.cast_keys {
+            common.cast_keys.push(key)
         }
-        rest.operands = row.operands.clone()
         rest.sources = row.sources.filter { source => !common.sources.contains(source) }
         rest.checks = row.checks.filter { check => !common.checks.contains(check) }
         rest.guards = row.guards.filter { guard => !common.guards.contains(guard) }
-        let guard = rest.guards.pop() ?? ""
-        let group = groups.get(guard) ?? []
-        group.push(rest)
-        groups.insert(guard,group)
+        let guard = rest.guards.pop() ?? Node {}
+        let index: u64 = 0
+        while index < keys.len() && keys[index] != guard {
+            index += 1
+        }
+        if index == keys.len() {
+            keys.push(guard)
+            groups.push([])
+        }
+        groups[index].push(rest)
     }
-    let alternatives: Vec<str> = []
-    for guard in groups.keys_view() {
-        let terms: Vec<str> = []
-        for rest in groups.get(guard) ?? [] {
-            let condition = ""
+    let alternatives: Vec<Node> = []
+    for i in 0..keys.len() {
+        let guard = keys[i]
+        let terms: Vec<Node> = []
+        for rest in groups[i] {
+            let condition = Node {}
             if !rest.sources.is_empty() {
-                let query = select_sql(rest,"1")
-                condition = "EXISTS ($query)"
+                condition = exists(mut plan, rest,false)
             } else if !rest.checks.is_empty() || !rest.guards.is_empty() {
-                condition = std.text.join(predicates(rest)," AND ")
-            } else if guard.is_empty() {
+                condition = add(mut plan, Tree.And(predicates(rest)))
+            } else if empty(guard) {
                 return common
             } else {
                 terms = []
@@ -194,318 +177,119 @@ priv fn existence(rows: Vec<Branch>, inputs: Vec<Field>) -> Branch {
                 terms.push(condition)
             }
         }
-        let choices = std.text.join(terms,"\n  OR ")
-        if guard.is_empty() {
+        let choices = add(mut plan, Tree.Or(terms.clone(),true))
+        if empty(guard) {
             alternatives.push(choices)
         } else if terms.is_empty() {
-            alternatives.push(guard.clone())
+            alternatives.push(guard)
         } else {
-            alternatives.push("($guard AND ($choices))")
+            alternatives.push(add(mut plan, Tree.Group(add(mut plan, Tree.And([guard,add(mut plan, Tree.Group(choices))])))))
         }
     }
-    let choices = std.text.join(alternatives,"\n  OR ")
-    common.checks.push("($choices)")
+    common.checks.push(add(mut plan, Tree.Group(add(mut plan, Tree.Or(alternatives,true)))))
     common
 }
 
-priv fn predicates(row: Branch) -> Vec<str> {
+priv fn predicates(row: Branch) -> Vec<Node> {
     let checks = row.checks.clone()
     for guard in row.guards {
-        checks.push(guard.clone())
+        checks.push(guard)
     }
     checks
 }
 
-// Only direct conjuncts imply non-null. Keep their operands alongside
-// the rendered predicate so quoted values and nested queries stay opaque.
-priv fn comparison_check(mut row: Branch, check: str, left: Field, right: Field) {
-    row.checks.push(check.clone())
-    if left.typ == right.typ {
-        row.operands.insert(check.clone(),[left.sql.clone(),right.sql.clone()])
-        // A comparison on a cast key cannot replace a native index range.
-        if left.physical == "text" && right.physical == "uuid" {
-            let _added = row.cast_keys.insert(right.sql.clone())
-        }
+priv fn comparison_check(mut row: Branch, check: Node, left: Field, right: Field) {
+    row.checks.push(check)
+    if left.typ == right.typ && left.physical == "text" && right.physical == "uuid" {
+        row.cast_keys.push(right.expr)
     }
-}
-
-priv fn source_name(source: str) -> str {
-    let parts = source.split(" AS ")
-    parts[parts.len()-1].split("(")[0].split(" ")[0].clone()
-}
-
-priv fn select_sql(row: Branch, columns: str) -> str {
-    let sql = "SELECT $columns"
-    let checks = predicates(row)
-    let implied: Set<str> = Set.new()
-    for check in checks {
-        for col in row.operands.get(check) ?? [] {
-            if !row.cast_keys.contains(col) {
-                implied.insert("$col IS NOT NULL")
-            }
-        }
-    }
-    checks = checks.filter { check => !implied.contains(check) }
-    let prior: Set<str> = Set.new()
-    for source in row.sources {
-        let name = source_name(source)
-        let conditions: Vec<str> = []
-        for check in checks {
-            let cols = row.operands.get(check) ?? []
-            if cols.len() == 2 {
-                let left = cols[0].split(".")[0]
-                let right = cols[1].split(".")[0]
-                if (left == name && prior.contains(right)) || (right == name && prior.contains(left)) {
-                    conditions.push(check.clone())
-                }
-            }
-        }
-        if prior.len() == 0 {
-            sql.push("\nFROM $source")
-        } else if !conditions.is_empty() {
-            // SQLite uses CROSS JOIN to preserve the indexed inner scan.
-            let join = if row.ordered.contains(name) { "CROSS JOIN" } else { "JOIN" }
-            let on = if source.starts_with("json_each(") && source.contains(" ON ") { " AND " } else { " ON " }
-            sql.push("\n$join $source$on${std.text.join(conditions," AND ")}")
-            checks = checks.filter { check => !conditions.contains(check) }
-        } else if source.starts_with("json_each(") && source.contains(" ON ") {
-            sql.push("\nJOIN $source")
-        } else {
-            sql.push("\nCROSS JOIN $source")
-        }
-        prior.insert(name)
-    }
-    sql.push(where_sql(checks))
-    sql
 }
 
 priv fn mapping_row(mut plan: Plan, policy: Policy, m: Mapping, inputs: Vec<Field>) -> Branch {
     let row = Branch {}
-    let name = alias(mut plan,m.head.name)
-    let names: Vec<str> = []
-    for part in m.table.split(".") {
-        names.push(quote(part))
-    }
-    row.sources.push("${std.text.join(names,".")} AS $name")
-    let range_key = match plan.dialect {
-        .Postgres => ""
-        .Sqlite => sqlite_mapping(mut row,m,inputs,name)
-    }
+    let name = alias(mut plan, m.head.name)
+    row.sources.push(Scan { alias: name.clone(),body: named(mut plan, add(mut plan, Tree.Table(m.table.clone())),name) })
+    let range_key = if plan.features.index_ranges { sqlite_mapping(mut row,m,inputs,name) } else { "" }
     for i in 0..m.columns.len() {
-        let col = "$name.${quote(m.columns[i])}"
+        let col = add(mut plan, Tree.MappedColumn(name.clone(),m.columns[i].clone()))
         let t = m.head.args[i]
         let physical = m.physical[i]
-        let v = Field { sql: col.clone(),typ: t.typ.clone(),physical: physical.clone(),local: true,default_collation: !policy.schema }
-        match plan.dialect {
-            .Postgres => postgres_column(mut v,col,physical)
-            .Sqlite => ()
+        let v = Field { expr: col,typ: t.typ.clone(),physical: physical.clone(),local: true,default_collation: !policy.schema }
+        if plan.features.epoch_columns {
+            postgres_column(mut plan, mut v,col,physical)
         }
         row.fields.push(v)
         if t.literal {
-            row.checks.push("$col${collation(m.physical[i],plan.dialect)} = ${literal(t,plan.dialect)}")
-        } else if inputs[i].sql.is_empty() {
-            row.checks.push(match plan.dialect {
-                .Postgres => "$col IS NOT NULL"
-                .Sqlite => if range_key == m.columns[i] { sqlite_non_null(col,physical) } else { "$col IS NOT NULL" }
-            })
+            row.checks.push(add(mut plan, Tree.Compare(col,"=",literal(mut plan, t),physical.clone())))
+        } else if empty(inputs[i].expr) {
+            if range_key == m.columns[i] {
+                row.checks.push(add(mut plan, Tree.Range(col,physical.clone())))
+            } else {
+                row.checks.push(add(mut plan, Tree.IsNull(col,true)))
+            }
         }
     }
-    let alternatives: Vec<str> = []
+    let alternatives: Vec<Node> = []
     for clause in m.filters {
-        let conditions: Vec<str> = []
+        let conditions: Vec<Node> = []
         for a in clause {
-            let col = "$name.${quote(a.name)}"
+            let col = add(mut plan, Tree.MappedColumn(name.clone(),a.name.clone()))
             let t = a.args[0]
             if t.typ == "null" {
-                conditions.push(if a.op == "==" { "$col IS NULL" } else { "$col IS NOT NULL" })
+                conditions.push(add(mut plan, Tree.IsNull(col,a.op != "==")))
             } else {
                 let op = if a.op == "==" { "=" } else { a.op.clone() }
-                let v = scalar(mut plan,policy,t,Map.new(),"")
-                conditions.push(match plan.dialect {
-                    .Postgres => "$col $op ${v.sql}"
-                    .Sqlite => sqlite_filter(m,a.name,col,op,v)
-                })
+                let v = scalar(mut plan, policy,t,Map.new(),"")
+                if plan.features.column_affinity {
+                    conditions.push(sqlite_filter(mut plan, m,a.name,col,op,v))
+                } else {
+                    conditions.push(add(mut plan, Tree.Compare(col,op,v.expr,"")))
+                }
             }
         }
         if m.filters.len() == 1 {
             for i in 0..conditions.len() {
-                let a = clause[i]
-                if a.args[0].typ != "null" {
-                    let col = "$name.${quote(a.name)}"
-                    row.operands.insert(conditions[i].clone(),[col])
-                }
                 if !row.checks.contains(conditions[i]) {
-                    row.checks.push(conditions[i].clone())
+                    row.checks.push(conditions[i])
                 }
             }
         } else {
-            alternatives.push(std.text.join(conditions," AND "))
+            alternatives.push(add(mut plan, Tree.And(conditions)))
         }
     }
     if !alternatives.is_empty() {
-        row.checks.push("(${std.text.join(alternatives," OR ")})")
+        row.checks.push(add(mut plan, Tree.Group(add(mut plan, Tree.Or(alternatives,false)))))
     }
     row
 }
 
 priv fn context_row(mut plan: Plan, m: Mapping) -> Branch {
     let row = Branch {}
-    let params: Vec<str> = []
-    let name = alias(mut plan,m.head.name)
+    let params: Vec<Node> = []
+    let name = alias(mut plan, m.head.name)
     for i in 0..m.head.args.len() {
         let typ = m.head.args[i].typ
         let cast = native(typ)
         let pred = m.head.name.split("#")[0]
-        let param = parameter(mut plan,"@$pred/${m.head.args.len()}:$i","${cast}[]")
-        params.push(param.clone())
+        let param = parameter(mut plan, Origin.Context(pred.clone(),m.head.args.len(),i),"${cast}[]")
+        params.push(param)
     }
-    match plan.dialect {
-        .Postgres => postgres_context(mut row,m,params,name)
-        .Sqlite => sqlite_context(mut row,m,params,plan.serial)
+    if plan.features.array_inputs {
+        postgres_context(mut plan, mut row,m,params,name)
+    } else {
+        sqlite_context(mut plan, mut row,m,params,plan.serial)
     }
     row
 }
 
-priv fn source_for(policy: Policy, k: str) -> Source {
-    let types = policy.types.get(k) ?? []
-    let casts: Vec<str> = []
-    for t in types {
-        casts.push(native(t))
-    }
-    if policy.storage.lookup(k) is .Some(storage) {
-        for i in 0..casts.len() {
-            if !storage[i].is_empty() {
-                casts.replace(i,storage[i].clone()) ?? ""
-            }
-        }
-    }
-    Source { key: k.clone(),types: types,physical: casts }
-}
-
-priv fn field(source: Source, alias: str, i: u64) -> Field {
-    Field { local: true,sql: "$alias.c$i",typ: source.types[i].clone(),physical: source.physical[i].clone() }
-}
-
-priv fn where_sql(checks: Vec<str>) -> str {
-    if checks.is_empty() {
-        return ""
-    }
-    "\nWHERE ${std.text.join(checks,"\n  AND ")}"
+priv fn field(mut plan: Plan, source: Source, alias: str, i: u64) -> Field {
+    Field { local: true,expr: column(mut plan, alias,"c$i"),typ: source.types[i].clone(),physical: source.physical[i].clone() }
 }
 
 priv fn valid_uuid(s: str) -> bool {
     let _uuid = std.Uuid.parse(s) ?? { return false }
     s.len() == 36 && s.byte(8) == 45 && s.byte(13) == 45 && s.byte(18) == 45 && s.byte(23) == 45
 }
-
-// Pruned projections and specialized literals can leave unused parameter
-// slots. Renumber only placeholders outside quoted identifiers and values.
-priv fn compact(mut plan: Plan, sql: str) -> str {
-    let origins = std.mem.take(mut plan.origins)
-    let casts = std.mem.take(mut plan.casts)
-    let result = ""
-    let offset: u64 = 0
-    let i: u64 = 0
-    let marker: u8 = match plan.dialect {
-        .Postgres => 36
-        .Sqlite => 63
-    }
-    let escapes = match plan.dialect {
-        .Postgres => true
-        .Sqlite => false
-    }
-    let blocks: Vec<u64> = []
-    let depth: u64 = 0
-    while i < sql.len() {
-        let b = sql.byte(i)
-        if b == 40 {
-            let tail = sql[i+1..sql.len()]
-            let block = tail.starts_with("SELECT ") || tail.starts_with("WITH RECURSIVE ") || tail.starts_with("\nSELECT ")
-            blocks.push(depth)
-            if block && depth > 0 && i >= 7 && sql.is_char_boundary(i-7) && sql[i-7..i] == "EXISTS " {
-                depth += 1
-            }
-            if block {
-                depth += 1
-                if !tail.starts_with("\n") {
-                    result.push(sql[offset..i+1])
-                    result.push("\n${std.text.repeat("  ",depth)}")
-                    offset = i+1
-                }
-            }
-        } else if b == 41 {
-            let parent = blocks.pop() ?? depth
-            let block = parent != depth
-            let indent = if block { depth-1 } else { parent }
-            depth = parent
-            if block && i > 0 && sql.byte(i-1) != 10 {
-                result.push(sql[offset..i])
-                result.push("\n${std.text.repeat("  ",indent)}")
-                offset = i
-            }
-        } else if b == 10 && depth > 0 {
-            result.push(sql[offset..i+1])
-            let closing = i+1 < sql.len() && sql.byte(i+1) == 41
-            result.push(std.text.repeat("  ",if closing { depth-1 } else { depth }))
-            offset = i+1
-        }
-        if b == 39 || b == 34 {
-            i += 1
-            while i < sql.len() {
-                let next = sql.byte(i)
-                i += 1
-                if next == b {
-                    break
-                }
-                if next == 92 && escapes && b == 39 && i < sql.len() {
-                    i += 1
-                }
-            }
-        } else if b == marker && i+1 < sql.len() && std.text.is_ascii_digit(sql.byte(i+1)) {
-            result.push(sql[offset..i])
-            i += 1
-            let start = i
-            while i < sql.len() && std.text.is_ascii_digit(sql.byte(i)) {
-                i += 1
-            }
-            let index = (std.num.parse_u64(sql[start..i]) ?? 0)-plan.context.startParameter
-            let slot = parameter(mut plan,origins[index],casts[index])
-            result.push(match plan.dialect {
-                .Postgres => slot.split("::")[0].clone()
-                .Sqlite => slot.clone()
-            })
-            offset = i
-        } else {
-            i += 1
-        }
-    }
-    result.push(sql[offset..sql.len()])
-    result
-}
-
-priv fn typed_null(cast: str, dialect: Dialect) -> str {
-    match dialect {
-        .Postgres => postgres_typed_null(cast)
-        .Sqlite => sqlite_typed_null(cast)
-    }
-}
-
-
-priv fn tagged_value(sql: str, dialect: Dialect) -> str {
-    match dialect {
-        .Postgres => postgres_tagged_value(sql)
-        .Sqlite => sqlite_tagged_value(sql)
-    }
-}
-
-
-priv fn candidate_source(slot: str, dialect: Dialect) -> str {
-    match dialect {
-        .Postgres => postgres_candidates(slot)
-        .Sqlite => sqlite_candidates(slot)
-    }
-}
-
 
 priv fn check_compound(dialect: Dialect, count: u64) fails { Problem } {
     match dialect {
@@ -521,77 +305,93 @@ priv fn check_limits(dialect: Dialect, sql: str, start: u64, count: u64) fails {
     }
 }
 
-priv fn difference(dialect: Dialect, allow: str, deny: str, columns: str, multiline: bool) -> str {
-    match dialect {
-        .Postgres => postgres_difference(allow,deny,multiline)
-        .Sqlite => sqlite_difference(allow,deny,columns)
+priv fn difference(mut plan: Plan, allow: Node, deny: Node, columns: Vec<Node>, multiline: bool) -> Node {
+    if !plan.features.wrap_difference {
+        return add(mut plan, Tree.Except(allow,deny,multiline))
     }
+    add(mut plan, Tree.Except(add(mut plan, Tree.Inline(select_sql(mut plan, Branch { sources: [derived(mut plan, allow,"granted")] },columns))),add(mut plan, Tree.Inline(select_sql(mut plan, Branch { sources: [derived(mut plan, deny,"denied")] },columns))),true))
 }
 
-priv fn fragment_membership(plan: Plan, sql: str, paired: bool) -> str {
-    match plan.dialect {
-        .Postgres => postgres_membership(plan,sql,paired)
-        .Sqlite => sqlite_membership(sql,plan.context,paired)
-    }
-}
-
-priv fn restrict_domain(mut plan: Plan, op: Operation, sql: str) -> str {
-    let filter = match plan.dialect {
-        .Postgres => false
-        .Sqlite => op.kind == "filter" && !op.candidates.is_empty()
-    }
-    if op.kind != "sql.enumerate" && !filter {
-        return sql.clone()
-    }
-    let slot = parameter(mut plan,"domain","${plan.output_cast}[]")
-    match plan.dialect {
-        .Postgres => postgres_domain(sql,slot)
-        .Sqlite => sqlite_domain(sql,slot)
-    }
-}
-
-priv fn walk_sql(dialect: Dialect, name: str, start: Vec<str>, steps: Vec<str>) -> str fails { Problem } {
-    match dialect {
-        .Postgres => postgres_walk(name,start,steps)
-        .Sqlite => sqlite_walk(start,steps)?
-    }
-}
-
-priv fn prepare_step(mut row: Branch, dialect: Dialect, name: str, count: u64) {
-    match dialect {
-        .Postgres => {
-            if count > 1 {
-                row.sources = row.sources.filter { item => item != name }
+priv fn fragment_membership(mut plan: Plan, sql: Node, paired: bool) -> Node {
+    let outer = add(mut plan, Tree.Outer(plan.context.outerColumn.clone()))
+    let actor = add(mut plan, Tree.Outer(plan.context.outerActorColumn.clone()))
+    if plan.features.array_inputs {
+        if plan.output_cast == "uuid" && plan.context.outerPhysicalType == "text" {
+            outer = add(mut plan, Tree.SafeUuid(outer))
+        }
+        if paired {
+            if plan.actor_cast == "uuid" && plan.context.outerActorPhysicalType == "text" {
+                actor = add(mut plan, Tree.SafeUuid(actor))
             }
+            outer = add(mut plan, Tree.Tuple([actor,outer]))
         }
-        .Sqlite => ()
+        return add(mut plan, Tree.Coalesce(add(mut plan, Tree.Member(outer,sql))))
+    }
+    let row = Branch { sources: [derived(mut plan, sql,"permitted")],checks: [add(mut plan, Tree.Compare(column(mut plan,"permitted","v0"),"=",outer,""))] }
+    if paired {
+        row.checks.push(add(mut plan, Tree.Compare(column(mut plan,"permitted","actor_id"),"=",actor,"")))
+    }
+    add(mut plan, Tree.Exists(add(mut plan, Tree.Inline(select_sql(mut plan, row,[number(mut plan,"1")]))),false))
+}
+
+priv fn restrict_domain(mut plan: Plan, op: Operation, sql: Node) -> Node {
+    let filter = plan.features.restrict_filter && op.kind == "filter" && !op.candidates.is_empty()
+    if op.kind != "sql.enumerate" && !filter {
+        return sql
+    }
+    let slot = parameter(mut plan, Origin.Domain,"${plan.output_cast}[]")
+    let row = Branch { sources: [derived(mut plan, sql,"d")] }
+    let value = column(mut plan,"d","v0")
+    if plan.features.array_inputs {
+        row.checks.push(add(mut plan, Tree.Compare(value,"=",add(mut plan, Tree.Any(slot)),"")))
+    } else {
+        let scan = Scan { alias: "domain",body: named(mut plan, add(mut plan, Tree.Each(slot)),"domain") }
+        let condition = Branch { sources: [scan],checks: [add(mut plan, Tree.Compare(column(mut plan,"domain","value"),"=",value,""))] }
+        row.checks.push(add(mut plan, Tree.Exists(add(mut plan, Tree.Inline(select_sql(mut plan, condition,[number(mut plan,"1")]))),false)))
+    }
+    add(mut plan, Tree.Inline(select_sql(mut plan, row,[value])))
+}
+
+priv fn walk_sql(mut plan: Plan, name: str, start: Vec<Node>, steps: Vec<Node>) -> Node fails { Problem } {
+    let branches = start.clone()
+    if plan.features.lateral_steps && steps.len() > 1 {
+        let next = Scan { alias: "next_row",body: named(mut plan, add(mut plan, Tree.Lateral(compound(mut plan, steps,true))),"next_row") }
+        branches.push(add(mut plan, Tree.Inline(select_sql(mut plan, Branch { sources: [relation_scan(mut plan, name),next] },[add(mut plan, Tree.Star("next_row"))]))))
+    } else {
+        for step in steps {
+            branches.push(step)
+        }
+    }
+    check_compound(plan.dialect,branches.len())?
+    compound(mut plan, branches,false)
+}
+
+priv fn prepare_step(mut row: Branch, features: Features, name: str, count: u64) {
+    if features.lateral_steps && count > 1 {
+        row.sources = row.sources.filter { item => item.alias != name }
     }
 }
 
-priv fn order_walk(mut row: Branch, dialect: Dialect, name: str) {
-    match dialect {
-        .Postgres => ()
-        .Sqlite => {
-            let _added = row.ordered.insert(name.clone())
-        }
+priv fn order_walk(mut row: Branch, features: Features, name: str) {
+    if features.index_ranges {
+        let _added = row.ordered.insert(name.clone())
     }
 }
 
-priv fn query_sql(dialect: Dialect, branches: Vec<str>, types: Vec<str>, tagged: bool, distinct: bool) -> str fails { Problem } {
-    check_compound(dialect,branches.len())?
-    if branches.len() == 1 && distinct {
-        return "SELECT DISTINCT ${branches[0][7..branches[0].len()]}"
+priv fn query_sql(mut plan: Plan, branches: Vec<Node>, types: Vec<str>, tagged: bool, distinct: bool) -> Node fails { Problem } {
+    check_compound(plan.dialect,branches.len())?
+    if branches.len() == 1 && distinct && plan.nodes[branches[0].id] is .Select(cols,joins,checks,_) {
+        return add(mut plan, Tree.Select(cols.clone(),joins.clone(),checks.clone(),true))
     }
-    match dialect {
-        .Postgres => std.text.join(branches,"\nUNION\n")
-        .Sqlite => sqlite_query(branches,types,tagged)
+    if plan.features.distinct_compound && branches.len() > 1 && !types.is_empty() {
+        return sqlite_query(mut plan, branches,types,tagged)
     }
+    compound(mut plan, branches,false)
 }
 
 priv fn output_cast(mut plan: Plan, policy: Policy, resource: str) {
-    match plan.dialect {
-        .Postgres => postgres_output_cast(mut plan,policy,resource)
-        .Sqlite => ()
+    if plan.features.native_uuid {
+        postgres_output_cast(mut plan, policy,resource)
     }
 }
 

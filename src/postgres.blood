@@ -21,11 +21,11 @@ priv fn postgres_collation(physical: str) -> str {
     ""
 }
 
-priv fn postgres_predicate(left: Field, op: str, right: Field) -> str {
-    if !left.epoch.is_empty() && right.physical == "bigint" {
-        return epoch_compare(left,op,right)
+priv fn postgres_predicate(mut plan: Plan, left: Field, op: str, right: Field) -> Node {
+    if !empty(left.epoch) && right.physical == "bigint" {
+        return add(mut plan, Tree.Compare(left.epoch,op.clone(),add(mut plan, Tree.Bound(right.expr,left.scale.clone())),""))
     }
-    if !right.epoch.is_empty() && left.physical == "bigint" {
+    if !empty(right.epoch) && left.physical == "bigint" {
         let reverse = match op {
             "<" => ">"
             ">" => "<"
@@ -33,47 +33,16 @@ priv fn postgres_predicate(left: Field, op: str, right: Field) -> str {
             ">=" => "<="
             _ => op.clone()
         }
-        return epoch_compare(right,reverse,left)
+        return add(mut plan, Tree.Compare(right.epoch,reverse,add(mut plan, Tree.Bound(left.expr,right.scale.clone())),""))
     }
     if left.physical == "uuid" && right.physical == "text" {
-        return "${left.sql} $op ${safe_uuid(right.sql)}"
+        return add(mut plan, Tree.Compare(left.expr,op.clone(),add(mut plan, Tree.SafeUuid(right.expr)),""))
     }
     if left.physical == "text" && right.physical == "uuid" {
-        return "${left.sql} COLLATE \"C\" $op ${right.sql}::text"
+        return add(mut plan, Tree.Compare(left.expr,op.clone(),add(mut plan, Tree.Text(right.expr)),"text"))
     }
-    // Without column metadata, plain equality can use the default
-    // text index. Keep explicit collation for ordering comparisons.
-    let collate = if left.default_collation && op == "=" { "" } else { postgres_collation(left.physical) }
-    "${left.sql}$collate $op ${right.sql}"
-}
-
-priv fn postgres_project(v: Field, cast: str) -> str {
-    if cast == "uuid" && v.physical == "text" {
-        return safe_uuid(v.sql)
-    }
-    if cast == "text" && v.physical == "text" && (v.sql.starts_with("E'") || v.sql.starts_with("'")) {
-        return "${v.sql}::text COLLATE \"C\""
-    }
-    if v.default_collation && cast == v.physical {
-        return v.sql.clone()
-    }
-    let suffix = if cast == v.physical { "" } else { "::$cast" }
-    "${v.sql}$suffix${postgres_collation(cast)}"
-}
-
-// Clamp before conversion so out-of-range int64 inputs cannot raise a timestamp error.
-priv fn epoch_compare(column: Field, op: str, input: Field) -> str {
-    let seconds = "(${input.sql}::numeric / ${column.scale})"
-    let bound = "to_timestamp(LEAST(253402300800, GREATEST(-62135596801, $seconds)))"
-    "${column.epoch} $op $bound"
-}
-
-priv fn safe_uuid(sql: str) -> str {
-    "CASE WHEN $sql ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN $sql::uuid END"
-}
-
-priv fn postgres_placeholder(n: u64, physical: str) -> str {
-    "$$$n::$physical"
+    let collate = if left.default_collation && op == "=" { "" } else { left.physical.clone() }
+    add(mut plan, Tree.Compare(left.expr,op.clone(),right.expr,collate))
 }
 
 priv fn postgres_scalar(value: Term, cast: str) -> str {
@@ -88,56 +57,26 @@ priv fn postgres_scalar(value: Term, cast: str) -> str {
     sql
 }
 
-priv fn postgres_column(mut v: Field, col: str, physical: str) {
+priv fn postgres_column(mut plan: Plan, mut v: Field, col: Node, physical: str) {
     if physical.starts_with("timestamptz:") {
         let scale = if physical.ends_with(":ms") { "1000" } else { "1" }
-        v.epoch = col.clone()
+        v.epoch = col
         v.scale = scale.clone()
-        v.sql = "(extract(epoch FROM $col) * $scale)::bigint"
+        v.expr = add(mut plan, Tree.Epoch(col,scale))
         v.physical = "bigint"
     }
 }
 
-priv fn postgres_context(mut row: Branch, m: Mapping, params: Vec<str>, name: str) {
+priv fn postgres_context(mut plan: Plan, mut row: Branch, m: Mapping, params: Vec<Node>, name: str) {
     let cols: Vec<str> = []
     for i in 0..params.len() {
         let typ = m.head.args[i].typ
         let cast = native(typ)
         cols.push("c$i")
-        let sql = "$name.c$i"
-        row.fields.push(Field { sql: sql,typ: typ.clone(),physical: cast,local: true })
+        let expr = column(mut plan, name,"c$i")
+        row.fields.push(Field { expr: expr,typ: typ.clone(),physical: cast,local: true })
     }
-    row.sources.push("unnest(${std.text.join(params,", ")}) AS $name(${std.text.join(cols,", ")})")
-}
-
-priv fn postgres_membership(plan: Plan, sql: str, paired: bool) -> str {
-    let context = plan.context
-    let outer = context.outerColumn.clone()
-    if plan.output_cast == "uuid" && context.outerPhysicalType == "text" {
-        outer = safe_uuid(outer)
-    }
-    if paired {
-        let actor = context.outerActorColumn.clone()
-        if plan.actor_cast == "uuid" && context.outerActorPhysicalType == "text" {
-            actor = safe_uuid(actor)
-        }
-        outer = "($actor, $outer)"
-    }
-    "COALESCE($outer IN ($sql), FALSE)"
-}
-
-priv fn postgres_walk(name: str, start: Vec<str>, steps: Vec<str>) -> str {
-    let separator = "\nUNION\n"
-    let sql = std.text.join(start,separator)
-    if !steps.is_empty() {
-        sql.push(separator)
-        if steps.len() > 1 {
-            sql.push("SELECT next_row.* FROM $name CROSS JOIN LATERAL (\n${std.text.join(steps,"\nUNION ALL\n")}\n) AS next_row")
-        } else {
-            sql.push(std.text.join(steps,separator))
-        }
-    }
-    sql
+    row.sources.push(Scan { alias: name.clone(),body: add(mut plan, Tree.Unnest(params.clone(),cols,name.clone())) })
 }
 
 priv fn postgres_output_cast(mut plan: Plan, policy: Policy, resource: str) {
@@ -153,25 +92,4 @@ priv fn postgres_output_cast(mut plan: Plan, policy: Policy, resource: str) {
     if native_output == "uuid" {
         plan.output_cast = native_output
     }
-}
-
-priv fn postgres_difference(allow: str, deny: str, multiline: bool) -> str {
-    let separator = if multiline { "\n" } else { " " }
-    "$allow${separator}EXCEPT ($deny)"
-}
-
-priv fn postgres_typed_null(cast: str) -> str {
-    "NULL::$cast"
-}
-
-priv fn postgres_tagged_value(sql: str) -> str {
-    "$sql::text"
-}
-
-priv fn postgres_candidates(slot: str) -> str {
-    "unnest($slot) AS candidates(v0)"
-}
-
-priv fn postgres_domain(sql: str, slot: str) -> str {
-    "SELECT d.v0 FROM ($sql) AS d WHERE d.v0 = ANY($slot)"
 }

@@ -1,60 +1,51 @@
 namespace verdict
 
 // Keep native columns for joins. Only the witness carries logical type tags.
-priv fn proof_fact(k: str, fields: Vec<Field>, dialect: Dialect) -> str {
+priv fn proof_fact(mut plan: Plan, k: str, fields: Vec<Field>) -> Node {
     let name = k.split("#")[0].split("/")[0]
-    let terms: Vec<str> = ["'$name'"]
+    let terms: Vec<Node> = [add(mut plan, Tree.Value("string",name.clone(),""))]
     for v in fields {
-        let sql = v.sql
-        terms.push("'${v.typ}'")
-        if v.typ == "timestamptz" && dialect is .Postgres {
-            terms.push("to_char($sql,'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")
+        terms.push(add(mut plan, Tree.Value("string",v.typ.clone(),"")))
+        if v.typ == "timestamptz" && plan.features.native_uuid {
+            terms.push(add(mut plan, Tree.Timestamp(v.expr)))
         } else if v.typ == "int" {
-            terms.push("CAST($sql AS text)")
+            terms.push(add(mut plan, Tree.Serialize(v.expr)))
         } else {
-            terms.push(sql.clone())
+            terms.push(v.expr)
         }
     }
-    let items = std.text.join(terms,", ")
-    match dialect {
-        .Postgres => "json_build_array($items)"
-        .Sqlite => "json_array($items)"
-    }
+    add(mut plan, Tree.JsonTuple(terms))
 }
 
 priv struct ProofFact {
     walk: str = ""
     key: str = ""
     fields: Vec<Field> = []
-    reference: str = ""
+    reference: Node = Node {}
 }
 
 // Scope keys to one specialized walk and preserve int64 across JSON.
-priv fn proof_reference(name: str, fields: Vec<Field>, tag: str, dialect: Dialect) -> str {
-    let parts: Vec<str> = []
+priv fn proof_reference(mut plan: Plan, name: str, fields: Vec<Field>, tag: str) -> Node {
+    let parts: Vec<Node> = []
     if !tag.is_empty() {
-        parts.push(tag.clone())
+        parts.push(number(mut plan, tag))
     }
     for field in fields {
-        parts.push("CAST(${field.sql} AS text)")
+        if field.physical == "text" && (field.typ == "string" || entity(field.typ)) {
+            parts.push(field.expr)
+        } else {
+            parts.push(add(mut plan, Tree.Serialize(field.expr)))
+        }
     }
-    let items = std.text.join(parts,", ")
-    match dialect {
-        .Postgres => "('$name:' || json_build_array($items)::text)"
-        .Sqlite => "('$name:' || json_array($items))"
-    }
+    add(mut plan, Tree.Reference(name.clone(),add(mut plan, Tree.JsonTuple(parts))))
 }
 
-priv fn proof_premises(facts: Vec<ProofFact>, dialect: Dialect) -> str {
-    let items: Vec<str> = []
+priv fn proof_premises(mut plan: Plan, facts: Vec<ProofFact>) -> Node {
+    let items: Vec<Node> = []
     for fact in facts {
-        items.push(if fact.reference.is_empty() { proof_fact(fact.key,fact.fields,dialect) } else { fact.reference.clone() })
+        items.push(if empty(fact.reference) { proof_fact(mut plan, fact.key,fact.fields) } else { fact.reference })
     }
-    let args = std.text.join(items,", ")
-    match dialect {
-        .Postgres => "json_build_array($args)"
-        .Sqlite => "json_array($args)"
-    }
+    add(mut plan, Tree.JsonTuple(items))
 }
 
 priv struct ProofEdge {
@@ -66,7 +57,7 @@ priv struct ProofEdge {
 priv struct ProofArm {
     walk: str
     row: Branch
-    columns: str
+    columns: Vec<Node>
 }
 
 // Replay each rule once against the native fixed point.
@@ -77,17 +68,17 @@ priv fn proof_walk(mut plan: Plan, name: str, rules: Vec<ProofEdge>, schema: boo
         for i in 0..fields.len() {
             let value = fields[i].clone()
             value.default_collation = !schema
-            value.sql = project(value,rule.node.physical[i],plan.dialect)
+            value.expr = project(mut plan, value,rule.node.physical[i])
             fields.replace(i,value) ?? Field {}
         }
-        let key = proof_reference(name,fields,rule.tag,plan.dialect)
-        let premises = proof_premises(rule.row.facts,plan.dialect)
+        let key = proof_reference(mut plan, name,fields,rule.tag)
+        let premises = proof_premises(mut plan, rule.row.facts)
         for fact in rule.row.facts {
             if !fact.walk.is_empty() && fact.walk != name {
                 dependencies.push(fact.walk.clone())
             }
         }
-        plan.edges.push(ProofArm { walk: name.clone(),row: rule.row.clone(),columns: "$key AS vertex, $premises AS premises" })
+        plan.edges.push(ProofArm { walk: name.clone(),row: rule.row.clone(),columns: [named(mut plan, key,"vertex"),named(mut plan, premises,"premises")] })
     }
     plan.proof_graph.insert(name.clone(),dependencies)
 }
@@ -119,28 +110,33 @@ priv fn proof_variants(policy: Policy, op: Operation, name: str, mut casts: Vec<
     keys
 }
 
-priv fn proof_goal(mut plan: Plan, policy: Policy, op: Operation, keys: Vec<str>, casts: Vec<str>, authorize: bool, denied: bool) -> str fails { Problem } {
-    let branches: Vec<str> = []
+priv fn proof_goal(mut plan: Plan, policy: Policy, op: Operation, keys: Vec<str>, casts: Vec<str>, authorize: bool, denied: bool) -> Node fails { Problem } {
+    let branches: Vec<Node> = []
     for k in keys {
         let inputs: Vec<Field> = []
         let values: Vec<str> = []
         for i in 0..op.terms.len() {
             let t = ground(op.terms[i])
             let cast = casts[i].clone()
-            inputs.push(Field { sql: parameter(mut plan,"q$i",cast),typ: t.typ.clone(),physical: cast,known: if t.typ == "string" { t.value.clone() } else { "" } })
+            inputs.push(Field { expr: parameter(mut plan, Origin.Argument(i),cast),typ: t.typ.clone(),physical: cast,known: if t.typ == "string" { t.value.clone() } else { "" } })
             values.push(if t.typ == "string" { t.value.clone() } else { "" })
         }
-        for branch in root(mut plan,policy,k,inputs,values)? {
+        for branch in root(mut plan, policy,k,inputs,values)? {
             let row = branch.clone()
             if authorize {
                 row.facts.push(ProofFact { key: "authorize",fields: inputs.clone() })
             }
             if denied {
-                branches.push(select_sql(row,"1"))
+                branches.push(select_sql(mut plan, row,[number(mut plan,"1")]))
             } else {
-                let candidate = select_sql(row,"NULL AS vertex, ${proof_premises(row.facts,plan.dialect)} AS premises")
+                let columns: Vec<Node> = [
+                    named(mut plan, add(mut plan, Tree.Null("")),"vertex"),
+                    named(mut plan, proof_premises(mut plan, row.facts),"premises"),
+                    named(mut plan, number(mut plan,"${branches.len()}"),"candidate")
+                ]
+                let candidate = select_sql(mut plan, row,columns)
                 let name = "proof_candidate_${branches.len()}"
-                plan.ctes.push("$name AS ($candidate LIMIT 1)")
+                let limited = add(mut plan, Tree.LimitOne(candidate))
                 let dependencies: Vec<str> = []
                 for fact in row.facts {
                     if !fact.walk.is_empty() {
@@ -149,70 +145,98 @@ priv fn proof_goal(mut plan: Plan, policy: Policy, op: Operation, keys: Vec<str>
                 }
                 plan.proof_graph.insert(name.clone(),dependencies)
                 plan.proof_candidates.push(closure(plan.proof_graph,name))
-                branches.push("SELECT vertex, premises, ${branches.len()} AS candidate FROM $name")
+                branches.push(limited)
             }
         }
     }
     check_compound(plan.dialect,branches.len())?
     if branches.is_empty() {
-        if denied {
-            return "SELECT 1 WHERE FALSE"
-        }
-        return "SELECT NULL AS vertex, NULL AS premises, NULL AS candidate WHERE FALSE"
+        let columns: Vec<Node> = if denied { [number(mut plan,"1")] } else { proof_columns(mut plan, add(mut plan, Tree.Null(""))) }
+        return add(mut plan, Tree.Inline(select_sql(mut plan, Branch { checks: [add(mut plan, Tree.Truth(false))] },columns)))
     }
-    std.text.join(branches,"\nUNION ALL\n")
+    if denied || branches.len() == 1 {
+        return compound(mut plan, branches,true)
+    }
+    // Each alternative has its own limit. Keep the limit inside its
+    // branch when the alternatives share a compound query.
+    let arms: Vec<Node> = []
+    let columns: Vec<Node> = [column(mut plan,"","vertex"),column(mut plan,"","premises"),column(mut plan,"","candidate")]
+    for i in 0..branches.len() {
+        let scan = derived(mut plan, branches[i],"proof_candidate_$i")
+        arms.push(add(mut plan, Tree.Inline(select_sql(mut plan, Branch { sources: [scan] },columns))))
+    }
+    compound(mut plan, arms,true)
+}
+
+priv fn proof_columns(mut plan: Plan, premises: Node) -> Vec<Node> {
+    [named(mut plan, add(mut plan, Tree.Null("")),"vertex"),named(mut plan, premises,"premises"),named(mut plan, add(mut plan, Tree.Null("")),"candidate")]
 }
 
 priv fn proof_template(policy: Policy, op: Operation, context: SqlContext) -> Template fails { Problem } {
-    let plan = Plan { context: context.clone(),proof: true,dialect: policy.dialect }
+    let plan = Plan { context: context.clone(),deduction: Deduction { proof: true },dialect: policy.dialect,features: features(policy.dialect) }
     check_limits(plan.dialect,"",context.startParameter,0)?
     let name = if op.predicate.is_empty() { op.relation.clone() } else { op.predicate.clone() }
     let authorization = name == "authorize" && policy.profile == "authorization" && op.terms.len() == 3
     let casts = Vec.filled(op.terms.len(),"")
     let keys = proof_variants(policy,op,if authorization { "allow" } else { name.clone() },mut casts)
     if keys.is_empty() {
-        return Template { sql: "",origins: [],casts: [],types: [],result: "proofEdges" }
+        return Template { sql: "",params: [],types: [],result: "proofEdges" }
     }
     let denies: Vec<str> = if authorization { proof_variants(policy,op,"deny",mut casts) } else { [] }
-    let goal = proof_goal(mut plan,policy,op,keys,casts,authorization,false)?
-    plan.proof = false
-    plan.walks = Map.new()
-    plan.graph = Map.new()
-    plan.sources = Map.new()
+    let goal = proof_goal(mut plan, policy,op,keys,casts,authorization,false)?
+    plan.deduction.proof = false
+    plan.walks = []
+    plan.deduction.dependencies = Map.new()
+    plan.deduction.sources = Map.new()
     // The oracle accepts an empty positive witness only when every
     // derivation requires a comparison or a negated premise.
-    if plan.needs_decision {
-        let decision = proof_goal(mut plan,policy,op,keys,casts,false,true)?
-        let empty = match plan.dialect {
-            .Postgres => "'[]'::json"
-            .Sqlite => "'[]'"
+    if plan.deduction.needs_decision {
+        let decision = proof_goal(mut plan, policy,op,keys,casts,false,true)?
+        let fallback = Branch { checks: [add(mut plan, Tree.Exists(decision,false))] }
+        let fields = proof_columns(mut plan, add(mut plan, Tree.Value("string","[]","json")))
+        if plan.nodes[goal.id] is .LimitOne(_) {
+            let scan = derived(mut plan, goal,"proof_candidate_0")
+            let columns: Vec<Node> = [column(mut plan,"","vertex"),column(mut plan,"","premises"),column(mut plan,"","candidate")]
+            goal = add(mut plan, Tree.Inline(select_sql(mut plan, Branch { sources: [scan] },columns)))
         }
-        goal.push("\nUNION ALL\nSELECT NULL AS vertex, $empty AS premises, NULL AS candidate WHERE EXISTS ($decision)")
+        goal = add(mut plan, Tree.Compound([goal,add(mut plan, Tree.Inline(select_sql(mut plan, fallback,fields)))],true))
     }
-    let guard = ""
+    let goals = Branch { sources: [derived(mut plan, goal,"candidates")] }
     if !denies.is_empty() {
-        let denied = proof_goal(mut plan,policy,op,denies,casts,false,true)?
-        guard = " WHERE NOT EXISTS ($denied)"
+        let denied = proof_goal(mut plan, policy,op,denies,casts,false,true)?
+        goals.checks.push(add(mut plan, Tree.Exists(denied,true)))
     }
-    plan.ctes.push("proof_goals AS MATERIALIZED (SELECT vertex, premises, candidate FROM ($goal) AS candidates$guard)")
-    let rows: Vec<str> = ["SELECT vertex, premises FROM proof_goals"]
+    let columns: Vec<Node> = [column(mut plan,"","vertex"),column(mut plan,"","premises")]
+    let candidate = columns.clone()
+    candidate.push(column(mut plan,"","candidate"))
+    if plan.edges.is_empty() {
+        return finish_proof(mut plan, add(mut plan, Tree.Inline(select_sql(mut plan, goals,columns))))?
+    }
+    let goal_query = if goals.checks.is_empty() { goal } else { add(mut plan, Tree.Inline(select_sql(mut plan, goals,candidate))) }
+    plan.ctes.push(add(mut plan, Tree.Cte("proof_goals",goal_query,true)))
+    let rows: Vec<Node> = [add(mut plan, Tree.Inline(select_sql(mut plan, Branch { sources: [relation_scan(mut plan,"proof_goals")] },columns)))]
     for edge in plan.edges {
-        let ids: Vec<str> = []
+        let ids: Vec<Node> = []
         for i in 0..plan.proof_candidates.len() {
             if plan.proof_candidates[i].contains(edge.walk) {
-                ids.push("$i")
+                ids.push(number(mut plan,"$i"))
             }
         }
         if ids.is_empty() {
             continue
         }
         let row = edge.row.clone()
-        row.checks.push("EXISTS (SELECT 1 FROM proof_goals WHERE candidate IN (${std.text.join(ids,", ")}))")
-        rows.push(select_sql(row,edge.columns))
+        let gate = Branch { sources: [relation_scan(mut plan,"proof_goals")],checks: [add(mut plan, Tree.InList(column(mut plan,"","candidate"),ids,""))] }
+        row.checks.push(add(mut plan, Tree.Exists(add(mut plan, Tree.Inline(select_sql(mut plan, gate,[number(mut plan,"1")]))),false)))
+        rows.push(select_sql(mut plan, row,edge.columns))
     }
     check_compound(plan.dialect,rows.len())?
-    let prefix = std.text.join(plan.ctes,",\n")
-    let sql = compact(mut plan,"WITH RECURSIVE $prefix\n${std.text.join(rows,"\nUNION ALL\n")}")
-    check_limits(plan.dialect,sql,context.startParameter,plan.origins.len())?
-    Template { sql: sql,origins: plan.origins,casts: plan.casts,types: [],result: "proofEdges" }
+    finish_proof(mut plan, compound(mut plan, rows,true))?
+}
+
+priv fn finish_proof(mut plan: Plan, body: Node) -> Template fails { Problem } {
+    let query = with_ctes(mut plan, body)
+    let sql = emit(mut plan, query)
+    check_limits(plan.dialect,sql,plan.context.startParameter,plan.params.len())?
+    Template { sql: sql,params: std.mem.take(mut plan.params),types: [],result: "proofEdges" }
 }
