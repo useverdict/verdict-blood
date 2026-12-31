@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -75,5 +79,17 @@ jobs:
         run: |
           node harness/score.mjs --suite quality --dialect pg --skip-build
           node harness/score.mjs --suite quality --dialect sqlite --skip-build
-      - name: Negative fuzzing
-        run: node harness/score.mjs --suite negative --seeds 200 --skip-build
+      - name: Conformance report
+        env:
+          PGOPTIONS: "-c jit=off"
+          VERDICT_PG_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/verdict_test
+          CONFORMANCE_REPORT_DIR: ${{ runner.temp }}/conformance-report
+          CONFORMANCE_PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+        run: node harness/run-conformance.mjs ${{ github.event_name == 'pull_request' && 'smoke' || 'full' }}
+      - name: Upload conformance report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: conformance-report
+          path: ${{ runner.temp }}/conformance-report/*.json
+          if-no-files-found: error

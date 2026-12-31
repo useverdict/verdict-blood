@@ -4,11 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test worker.test.mjs",
+    "test": "node --test worker.test.mjs conformance-report.test.mjs",
     "score": "node score.mjs",
     "lint": "oxlint .",
     "format": "oxfmt --write *.mjs package.json",
-    "format:check": "oxfmt --check *.mjs package.json"
+    "format:check": "oxfmt --check *.mjs package.json",
+    "conformance": "node run-conformance.mjs"
   },
   "dependencies": {
     "@useverdict/conformance": "^0.2.1",
