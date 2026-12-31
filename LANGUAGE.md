@@ -59,6 +59,7 @@ const $excluded = "private";
 declare member(User, Workspace);
 
 @table("app.documents", id: "uuid", workspace_id: "uuid", status: "text")
+@primary_key("id")
 @where(deleted_at == null and (visibility == null or visibility != $excluded))
 declare active_doc(Document, Workspace, "published");
 
@@ -69,9 +70,11 @@ declare token_group(User, Group);
 - A concrete literal in a `@table`-mapped `declare` (e.g., `"published"`, `true`, `1`) filters that column by equality.
 - Multiple `@table(...)` declarations for the same predicate/arity union their rows.
 - `@context` marks a predicate supplied per request via `contextFacts` (evaluates empty when omitted). May be combined with `@table(...)` on the same predicate.
-- `@where(expr)` attaches a SQL row filter directly after `@table(...)`:
-  - Supports `col == null`, `col != null`, `col <op> literal|$const` (`==`, `!=`, `<`, `<=`, `>`, `>=`), `and` (higher precedence), `or`, parentheses, and quoted column names.
-  - Non-null comparisons exclude rows where `col IS NULL`. Runtime `$globals` are forbidden in `@where`.
+- `@primary_key("column")` and `@where(expr)` are optional annotations attached directly after `@table(...)`, each at most once per `@table(...)` declaration, in either order:
+  - `@primary_key("column")` identifies a single mapped column as the table's primary key. The argument must be a single double-quoted string naming a column in the preceding `@table(...)` mapping; unquoted names, unmapped columns, multiple arguments, duplicates, and use without `@table(...)` (including `@context`-only declarations) are rejected.
+  - `@where(expr)` attaches a SQL row filter:
+    - Supports `col == null`, `col != null`, `col <op> literal|$const` (`==`, `!=`, `<`, `<=`, `>`, `>=`), `and` (higher precedence), `or`, parentheses, and quoted column names.
+    - Non-null comparisons exclude rows where `col IS NULL`. Runtime `$globals` are forbidden in `@where`.
 - Supported physical column types in `@table(...)`:
 
 | Physical type | PostgreSQL | SQLite | Compatible logical types |

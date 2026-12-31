@@ -225,19 +225,28 @@ The C ABI accepts the same JSON request shapes documented in [`SPEC.md`](SPEC.md
   ],
   "predicates": ["allow", "authorize", "membership", "token_group"],
   "entityTypes": ["Document", "Group", "User"],
-  "actions": ["read"]
+  "actions": ["read"],
+  "predicateSignatures": [
+    { "predicate": "allow", "arity": 3, "signatures": [["User", "string", "Document"]] },
+    { "predicate": "authorize", "arity": 3, "signatures": [["User", "string", "Document"]] },
+    { "predicate": "membership", "arity": 3, "signatures": [["User", "Document", "string"]] },
+    { "predicate": "token_group", "arity": 2, "signatures": [["User", "Group"]] }
+  ],
+  "authorizations": [
+    { "actorType": "User", "resourceType": "Document", "actions": ["read"], "openAction": false }
+  ]
 }
 ```
 
-All arrays (`tables`, `contextPredicates`, `globals`, `predicates`, `entityTypes`, `actions`) are deterministically sorted. Hosts can use `describe` to discover which tables and columns a policy references, validate runtime bindings and context predicates, or drive schema introspection on SQLite.
+All arrays (`tables`, `contextPredicates`, `globals`, `predicates`, `entityTypes`, `actions`, `predicateSignatures`, `authorizations`) are deterministically sorted and identical across the C, WebAssembly, and NDJSON stdio surfaces (aside from `compileMicros` on stdio). `predicateSignatures` lists public `(predicate, arity)` pairs with sorted argument-type tuples (`"any"` for untyped positions; `authorize` derives from `allow`). `authorizations` groups `allow` rules by `(actorType, resourceType)` with sorted `actions` and `openAction` (`true` when a rule accepts a non-literal action), and is `[]` under the `"general"` profile. Hosts can use `describe` to discover referenced tables and columns, validate runtime bindings and context predicates, drive SQLite schema introspection, or enumerate typed operations for code generation.
 
 ## 4. The Five Host-Execution Responsibilities
 
 Because the compiler never touches a database driver, every host binding must implement five responsibilities (see [`harness/worker.mjs`](harness/worker.mjs) for a reference Node.js implementation).
 
-### 4.1 Bind `params[]` by `kind`
+### 4.1 Bind `params[]` by `kind` and `origin`
 
-Compiled plans return `params` as an ordered array of `{ "kind": "...", "value": ... }` objects matching `$1..$N` (PostgreSQL) or `?1..?N` (SQLite):
+Compiled plans return `params` as an ordered array of `{ "kind": "...", "origin": { ... }, "value": ... }` objects matching `$1..$N` (PostgreSQL) or `?1..?N` (SQLite). When `templateOnly: true` is set on the compile request, each entry contains `kind` and `origin` and omits `value`.
 
 | `kind` | JSON `value` | PostgreSQL binding | SQLite binding |
 | --- | --- | --- | --- |
@@ -256,16 +265,35 @@ Always parse `"int8"` from its decimal string directly into a signed 64-bit inte
 - **PostgreSQL arrays (`text[]`, `uuid[]`, `int8[]`, `bool[]`):** PostgreSQL drivers differ in how they bind 1D array parameters for `unnest($N::type[])`. Drivers such as `node-pg` and `pgx` accept native host arrays directly, whereas `LibPQ.jl` and raw `libpq` text-mode callers expect a formatted PostgreSQL array literal string (`{...}`, with `"` and `\` escaped inside double-quoted elements) or explicit driver type handling, and Go `lib/pq` requires `pq.Array(...)`. Always verify empty arrays (`[]` -> `{}`) and strings containing quotes, backslashes, commas, braces, or whitespace against your driver.
 - **SQLite `"json"` parameters:** When the compiler emits `"kind": "json"` for SQLite `json_each(?N)`, `value` is **already a JSON-encoded string** (for example, `'["a","b"]'`). Bind it directly as plain `TEXT`—do not double-encode it with your host's JSON serializer.
 
+**Template-only compilation (`templateOnly`) and `params[].origin`:**
+
+Across C, WebAssembly, and NDJSON stdio, passing `"templateOnly": true` (default `false`) on a `compile` request compiles or hits the same session template cache without concrete runtime values:
+
+- Accepts type-only descriptors in operation inputs, including `{ "kind": "identity", "entityType": "..." }` without `id` and scalar descriptors without `value`.
+- Makes `operation.action` optional in `"shared"` mode (`operation.mode == "shared"`).
+- Does not require `runtimeBindings` or `contextFacts` values, and still returns `staticResult` for statically unsatisfiable operations.
+- Returns `params[]` entries with `kind` and `origin` (omitting `value`) so AOT generators and hosts can bind values later from `origin`:
+
+| `origin` | Bound input |
+| --- | --- |
+| `{ "source": "actor" }` | `operation.actor` |
+| `{ "source": "action" }` | `operation.action` (`"shared"` mode) |
+| `{ "source": "resource" }` | `operation.resource` |
+| `{ "source": "candidates" }` | `operation.candidates` / `candidateDomain` (PG array; SQLite JSON array string with `kind: "json"`) |
+| `{ "source": "arg", "index": <u64> }` | 0-based bound argument in `operation.args` or `operation.terms` |
+| `{ "source": "global", "name": "<name>" }` | `runtimeBindings["<name>"]` (without leading `$`) |
+| `{ "source": "context", "predicate": "<name>", "arity": <u64>, "column": <u64> }` | 0-based `column` of `contextFacts` matching `(predicate, arity)` (PG array; SQLite JSON array string with `kind: "json"`) |
+
 ### 4.2 Short-Circuit `staticResult` (and `unsupported`)
 
 Before touching the database, inspect the compile response:
 
 - If `staticResult` is present, return or apply it immediately without executing SQL (`sql`, `params`, `resultKind`, `resultTypes`, and `cacheHit` are omitted). `staticResult` is a normal zero-query decision—not an error—whenever the policy statically evaluates to empty/false (for example, an ungranted action, an absent predicate, or a non-UUID input bound against a strictly `uuid`-typed column). Its shape depends on the operation:
   - `authorize`: `{"kind":"boolean","value":false}`
-  - `enumerate`, `filter`, `sql.enumerate`: `{"kind":"values","values":[]}`
+  - `enumerate`, `filter`, `sql.authorizedIds`: `{"kind":"values","values":[]}`
   - `query`: `{"kind":"tuples","tuples":[]}`
   - `prove`: `{"kind":"proof","value":false,"steps":[]}`
-  - **`sql.exists` nuance:** An unsatisfiable `sql.exists` policy template returns `{"sql":"FALSE","params":[],"resultKind":"predicate",...}` so it can be embedded directly in SQL. However, if a scalar parameter (such as `actor`) fails `uuid` validation against a strictly `uuid`-typed column, `compile` short-circuits with `staticResult: {"kind":"values","values":[]}` instead of `sql`. Always check `staticResult` before reading `plan.sql`—for `sql.exists`, treat `staticResult` as `FALSE` (either skip the host query or substitute `FALSE`).
+  - **`sql.isAuthorized` nuance:** An unsatisfiable `sql.isAuthorized` policy template returns `{"sql":"FALSE","params":[],"resultKind":"predicate",...}` so it can be embedded directly in SQL. However, if a scalar parameter (such as `actor`) fails `uuid` validation against a strictly `uuid`-typed column, `compile` short-circuits with `staticResult: {"kind":"values","values":[]}` instead of `sql`. Always check `staticResult` before reading `plan.sql`—for `sql.isAuthorized`, treat `staticResult` as `FALSE` (either skip the host query or substitute `FALSE`).
 - **Policy caveat:** Short-circuiting depends on the policy's column types and rules. Do not assume every invalid UUID produces `staticResult`: context facts or untyped rules may still match. Always inspect the response first.
 - If `unsupported` is `true`, surface `reason` to the caller without executing SQL.
 
@@ -274,10 +302,10 @@ Before touching the database, inspect the compile response:
 | `resultKind` | Operations | Row layout and decoding |
 | --- | --- | --- |
 | `"boolean"` | `authorize` | `authorize` emits `SELECT EXISTS (...) AS allowed` (1 row, 1 column). Return `false` when 0 rows are returned or the first column is null/falsy (`false`, `0`, `"f"`, `"false"`, `"0"`). Return `true` only when a row is returned and its first column is truthy (`true`, non-zero integer `1`, `"t"`, `"true"`, `"1"`). Never treat row presence alone as `true`. |
-| `"values"` | `enumerate`, `filter`, `sql.enumerate` | One value per row (primitives or entity identities). Read `t0_value`, `resultColumn` (if present), `"v0"`, or column 0; determine type from `t0_tag` (when polymorphic/tagged) or `resultTypes[0]` (policy type name: entity type like `"Document"`, or primitive `"int"`, `"boolean"`, `"string"`, `"timestamptz"`). Identities are decoded from `"values"` via their entity type—the current compiler never emits `"identities"` as `resultKind`. |
+| `"values"` | `enumerate`, `filter`, `sql.authorizedIds` | One value per row (primitives or entity identities). Read `t0_value`, `resultColumn` (if present), `"v0"`, or column 0; determine type from `t0_tag` (when polymorphic/tagged) or `resultTypes[0]` (policy type name: entity type like `"Document"`, or primitive `"int"`, `"boolean"`, `"string"`, `"timestamptz"`). Identities are decoded from `"values"` via their entity type—the current compiler never emits `"identities"` as `resultKind`. |
 | `"tuples"` | `query` | One column per free variable in left-to-right order (`t{i}_value`, `v{i}`, or column `i`), decoded using `t{i}_tag` or `resultTypes[i]`. |
 | `"proofEdges"` | `prove` | Collect all rows as objects with `vertex` and `premises`. Pass them to the proof decoder and return its `result`. |
-| `"predicate"` | `sql.exists` | `sql` is a composable SQL boolean expression referencing `sqlContext.outerColumn` (and `outerActorColumn` when paired), not a standalone query. Embed it in your host `WHERE` clause (or `SELECT` list) with parameters numbered from `sqlContext.startParameter`. |
+| `"predicate"` | `sql.isAuthorized` | `sql` is a composable SQL boolean expression referencing `sqlContext.outerColumn` (and `outerActorColumn` when paired), not a standalone query. Embed it in your host `WHERE` clause (or `SELECT` list) with parameters numbered from `sqlContext.startParameter`. |
 
 When reading `int` columns from SQLite or PostgreSQL, read 64-bit integers natively (without float coercion). For PostgreSQL `timestamptz`, set `SET TIME ZONE 'UTC'` on the connection and format/parse UTC timestamps at microsecond precision.
 
@@ -485,7 +513,7 @@ def main():
             assert call_raw(lib.verdict_decode_proof, *args, buf, size.value, C.byref(size)) == -2
             assert json.loads(bytes(buf[:size.value]))["error"]["code"] == "INVALID_JSON"
 
-        plan = compile_op({"operation": {"kind": "sql.exists", "actor": actor, "action": "read", "correlated": True},
+        plan = compile_op({"operation": {"kind": "sql.isAuthorized", "actor": actor, "action": "read", "correlated": True},
                            "sqlContext": {"startParameter": 2, "outerColumn": "d.id", "outerPhysicalType": "text"}})
         titles = [r[0] for r in db.execute(f"SELECT d.title FROM documents d WHERE d.tenant_id = ?1 AND ({plan['sql']}) ORDER BY d.id", {"1": "t1", **bind_params(plan["params"], start=2)})]
         assert titles == ["Alpha", "Beta"]

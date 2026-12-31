@@ -13,6 +13,8 @@ priv struct DescribedTable {
     tableName: str
     predicate: str
     columns: Vec<DescribedColumn>
+    @std.Json(omit_empty)
+    primaryKey: str = ""
 }
 
 @derive(std.Json)
@@ -25,6 +27,26 @@ priv struct DescribedContext {
 priv struct DescribedGlobal {
     name: str
     type: str
+}
+
+@derive(std.Json)
+priv struct SignatureGroup {
+    predicate: str
+    arity: u64
+    signatures: Vec<Vec<str>>
+}
+
+@derive(std.Json)
+priv struct Authorization {
+    actorType: str
+    resourceType: str
+    actions: Vec<str>
+    openAction: bool
+}
+
+priv struct Actions {
+    open: bool = false
+    values: Vec<str> = []
 }
 
 priv fn sorted_names(names: Set<str>) -> Vec<str> {
@@ -50,7 +72,7 @@ priv fn collect_entities(atom: verdict.language.Atom, mut entities: Set<str>) {
 }
 
 // Capture public names before specialization assigns internal variant names.
-priv fn metadata(policy: verdict.language.Policy) -> str {
+priv fn metadata(mut policy: verdict.language.Policy) -> str fails { Problem } {
     let tables: Vec<str> = []
     let contexts: Vec<str> = []
     let globals: Vec<str> = []
@@ -85,7 +107,12 @@ priv fn metadata(policy: verdict.language.Policy) -> str {
             for i in 0..mapping.columns.len() {
                 columns.push(DescribedColumn { name: mapping.columns[i].clone(), sqlType: mapping.physical[i].clone() })
             }
-            tables.push(std.json.encode(DescribedTable { tableName: mapping.table.clone(), predicate: head.name.clone(), columns: columns }))
+            tables.push(std.json.encode(DescribedTable {
+                tableName: mapping.table.clone()
+                predicate: head.name.clone()
+                columns: columns
+                primaryKey: mapping.primary_key.clone()
+            }))
         }
     }
     for rule in policy.rules {
@@ -112,7 +139,10 @@ priv fn metadata(policy: verdict.language.Policy) -> str {
         .Postgres => "postgres"
         .Sqlite => "sqlite"
     }
+    specialize(mut policy)?
     let fields: Vec<str> = [
+        "\"predicateSignatures\":${signatures(policy,predicates)}",
+        "\"authorizations\":${authorizations(policy)}",
         "\"protocolVersion\":$protocol_version",
         "\"dialect\":\"$dialect\"",
         "\"profile\":${std.json.encode(policy.profile)}",
@@ -124,6 +154,196 @@ priv fn metadata(policy: verdict.language.Policy) -> str {
         "\"actions\":${std.json.encode(sorted_names(actions))}"
     ]
     std.text.join(fields,",")
+}
+
+// Specialization assigns one variant per distinct signature. Keep the public
+// names from before specialization, including predicates with no reachable rules.
+priv fn signatures(policy: verdict.language.Policy, names: Set<str>) -> str {
+    let groups: Vec<SignatureGroup> = []
+    for name in sorted_names(names) {
+        for arity in 1..=3 {
+            let key = if name == "authorize" && policy.profile == "authorization" { "allow/3" } else { "$name/$arity" }
+            if name == "authorize" && policy.profile == "authorization" && arity != 3 {
+                continue
+            }
+            if !policy.variants.contains(key) && !policy.graph.contains(key) && name != "authorize" {
+                continue
+            }
+            let entries: Map<str,Vec<str>> = Map.new()
+            let order: Vec<str> = []
+            for variant in policy.variants.get(key) ?? [] {
+                let types = public_types(policy,"$variant/$arity")
+                let id = std.json.encode(types)
+                if !entries.contains(id) {
+                    order.push(id.clone())
+                    entries.insert(id,types)
+                }
+            }
+            order.sort()
+            let types: Vec<Vec<str>> = []
+            for id in order {
+                types.push(entries.get(id) ?? [])
+            }
+            groups.push(SignatureGroup { predicate: name.clone(),arity: arity,signatures: types })
+        }
+    }
+    std.json.encode(groups)
+}
+
+priv fn public_types(policy: verdict.language.Policy, key: str) -> Vec<str> {
+    let types: Vec<str> = []
+    for typ in policy.types.get(key) ?? [] {
+        types.push(if typ.is_empty() { "any" } else { typ.clone() })
+    }
+    types
+}
+
+priv fn union_actions(mut target: Actions, source: Actions) {
+    target.open = target.open || source.open
+    for value in source.values {
+        if !target.values.contains(value) {
+            target.values.push(value.clone())
+        }
+    }
+}
+
+priv fn intersect_actions(left: Actions, right: Actions) -> Actions {
+    if left.open {
+        return right.clone()
+    }
+    if right.open {
+        return left.clone()
+    }
+    Actions { values: left.values.filter { value => right.values.contains(value) } }
+}
+
+priv fn literal_actions(policy: verdict.language.Policy, term: verdict.language.Term) -> Actions {
+    let value = if term.name.starts_with("$") { policy.globals.get(term.name) ?? verdict.language.Term {} } else { term.clone() }
+    if value.typ == "string" && value.name.is_empty() {
+        return Actions { values: [value.value.clone()] }
+    }
+    Actions { open: true }
+}
+
+// Follow positive joins and equality aliases within one specialized rule.
+// A mapped string column can supply any value. A finite helper or equality
+// narrows that domain, even if another premise is open.
+priv fn rule_actions(policy: verdict.language.Policy, rule: verdict.language.Rule, term: verdict.language.Term, domains: Map<str,Actions>) -> Actions {
+    if !verdict.language.variable(term) {
+        return literal_actions(policy,term)
+    }
+    let aliases: Vec<str> = [term.name.clone()]
+    loop {
+        let before = aliases.len()
+        for atom in rule.body {
+            if atom.op == "=" && atom.choices.is_empty() {
+                for i in 0..2 {
+                    let other = atom.args[1-i]
+                    if aliases.contains(atom.args[i].name) && verdict.language.variable(other) && !aliases.contains(other.name) {
+                        aliases.push(other.name.clone())
+                    }
+                }
+            }
+        }
+        if aliases.len() == before {
+            break
+        }
+    }
+    let result = Actions { open: true }
+    for atom in rule.body {
+        if atom.neg {
+            continue
+        }
+        for i in 0..atom.args.len() {
+            if !aliases.contains(atom.args[i].name) {
+                continue
+            }
+            if atom.op.is_empty() {
+                let key = "${verdict.language.key(atom)}:$i"
+                result = intersect_actions(result,domains.get(key) ?? Actions {})
+            } else if atom.op == "=" && !verdict.language.variable(atom.args[1-i]) {
+                let choices = literal_actions(policy,atom.args[1-i])
+                for choice in atom.choices {
+                    union_actions(mut choices,literal_actions(policy,choice))
+                }
+                result = intersect_actions(result,choices)
+            }
+        }
+    }
+    result
+}
+
+// Propagate finite string domains through recursive helpers to a fixed point.
+priv fn action_domains(policy: verdict.language.Policy) -> Map<str,Actions> {
+    let domains: Map<str,Actions> = Map.new()
+    for mapping in policy.mappings {
+        for i in 0..mapping.head.args.len() {
+            if mapping.head.args[i].typ == "string" {
+                domains.insert("${verdict.language.key(mapping.head)}:$i",Actions { open: true })
+            }
+        }
+    }
+    loop {
+        let changed = false
+        for rule in policy.rules {
+            let key = verdict.language.key(rule.head)
+            let types = policy.types.get(key) ?? []
+            for i in 0..types.len() {
+                if types[i] != "string" {
+                    continue
+                }
+                let id = "$key:$i"
+                let prior = domains.get(id) ?? Actions {}
+                let next = rule_actions(policy,rule,rule.head.args[i],domains)
+                if (next.open && !prior.open) || (next.values.any { value => !prior.values.contains(value) }) {
+                    union_actions(mut prior,next)
+                    domains.insert(id,prior)
+                    changed = true
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    domains
+}
+
+priv fn authorizations(policy: verdict.language.Policy) -> str {
+    if policy.profile != "authorization" || !policy.variants.contains("allow/3") {
+        return "[]"
+    }
+    let domains = action_domains(policy)
+    let groups: Map<str,Authorization> = Map.new()
+    let order: Vec<str> = []
+    for variant in policy.variants.get("allow/3") ?? [] {
+        let key = "$variant/3"
+        let types = public_types(policy,key)
+        let id = "${types[0]}/${types[2]}"
+        let actions = Actions {}
+        let existing = groups.lookup(id)
+        if existing is .Some(group) {
+            actions = Actions { values: group.actions.clone(),open: group.openAction }
+        }
+        for rule in policy.rules {
+            if rule.head.name == variant {
+                union_actions(mut actions,rule_actions(policy,rule,rule.head.args[1],domains))
+            }
+        }
+        if actions.open || !actions.values.is_empty() {
+            actions.values.sort()
+            if existing.is_none() {
+                order.push(id.clone())
+            }
+            groups.insert(id,Authorization { actorType: types[0].clone(),resourceType: types[2].clone(),actions: actions.values,openAction: actions.open })
+        }
+    }
+    order.sort()
+    let result: Vec<Authorization> = []
+    for id in order {
+        result.push(groups.get(id) ?? { continue })
+    }
+    std.json.encode(result)
 }
 
 pub fn describe(session: Session, id: str) -> str {

@@ -93,7 +93,8 @@ Response (success):
       "predicate": "member",
       "columns": [
         { "name": "user_id", "sqlType": "uuid" }
-      ]
+      ],
+      "primaryKey": "user_id"
     }
   ],
   "contextPredicates": [
@@ -108,16 +109,28 @@ Response (success):
   "predicates": ["allow", "authorize", "deny", "member", "token_group"],
   "entityTypes": ["Document", "Group", "User"],
   "actions": ["read", "write"],
+  "predicateSignatures": [
+    { "predicate": "allow", "arity": 3, "signatures": [["User", "string", "Document"]] },
+    { "predicate": "authorize", "arity": 3, "signatures": [["User", "string", "Document"]] },
+    { "predicate": "deny", "arity": 3, "signatures": [["User", "string", "Document"]] },
+    { "predicate": "member", "arity": 1, "signatures": [["User"]] },
+    { "predicate": "token_group", "arity": 2, "signatures": [["User", "Group"]] }
+  ],
+  "authorizations": [
+    { "actorType": "User", "resourceType": "Document", "actions": ["read", "write"], "openAction": false }
+  ],
   "compileMicros": 12
 }
 ```
 - `protocolVersion`: integer wire protocol version (`1`).
 - `dialect`: `"postgres"` or `"sqlite"`.
 - `profile`: `"authorization"` or `"general"`.
-- `tables`: mapped `@table` declarations with `tableName`, `predicate`, and ordered `columns` (`{ name, sqlType }`).
+- `tables`: mapped `@table` declarations with `tableName`, `predicate`, ordered `columns` (`{ name, sqlType }`), and optional `primaryKey` (included only when `@primary_key("...")` is declared on that mapping).
 - `contextPredicates`: `@context` predicate declarations with `predicate` and `argumentTypes`.
 - `globals`: declared `$name` runtime bindings with `name` and logical `type`.
 - `predicates`, `entityTypes`, `actions`: deterministically sorted string arrays reflecting public policy symbols (unaffected by internal specialization).
+- `predicateSignatures`: deterministically sorted array of `{ predicate, arity, signatures }` entries for public predicates (unaffected by internal specialization). Each entry's `signatures` is a sorted list of argument-type tuples using `"any"` for untyped positions; under the `"authorization"` profile, `authorize` derives its signatures from `allow`.
+- `authorizations`: deterministically sorted array of `{ actorType, resourceType, actions, openAction }` entries grouped by `(actorType, resourceType)` from `allow` rules, with sorted literal `actions` and boolean `openAction` (`true` when an `allow` rule accepts a non-literal/variable action). Always `[]` under the `"general"` profile.
 
 #### `compile` — compile one operation against a loaded session
 
@@ -148,7 +161,7 @@ Request (`authorize` example):
 }
 ```
 
-Request (`sql.exists` example with `sqlContext` and boolean `correlated`):
+Request (`sql.isAuthorized` example with `sqlContext` and boolean `correlated`):
 ```json
 {
   "id": "req_3",
@@ -159,7 +172,7 @@ Request (`sql.exists` example with `sqlContext` and boolean `correlated`):
   "contextFacts": [],
   "operation": {
     "id": "op_exists",
-    "kind": "sql.exists",
+    "kind": "sql.isAuthorized",
     "actor": { "kind": "identity", "entityType": "User", "id": "00000000-0000-0000-0000-000000000001" },
     "action": "read",
     "correlated": true
@@ -174,16 +187,32 @@ Request (`sql.exists` example with `sqlContext` and boolean `correlated`):
 }
 ```
 
-`sqlContext` defaults when omitted: `startParameter` (`1`), `outerColumn` (`"c.id"`), `outerPhysicalType` (`"text"`), `outerActorColumn` (`"c.actor_id"`), `outerActorPhysicalType` (`"text"`).
+`sqlContext` defaults when omitted: `startParameter` (`1`), `outerTable` (`""`), `useSearchPath` (`false`), `outerColumn` (`"c.id"`), `outerPhysicalType` (`"text"`), `outerActorColumn` (`"c.actor_id"`), `outerActorPhysicalType` (`"text"`).
 
 Supported `operation.kind` values match `@useverdict/oracle` `BundleOperation`:
-- `"authorize"` (`actor`, `action`, `resource`) -> boolean decision.
-- `"enumerate"` (`actor`, `action`, `resourceType`) -> set of matching `GroundValue` resources. `resourceType` is a policy type name: an entity type (such as `"Document"`) or a primitive logical type (`"int"`, `"boolean"`, `"string"`, `"timestamptz"`—note `"boolean"`, matching policy declarations and `describe`, rather than the `"bool"` wire `GroundValue` kind).
-- `"filter"` (`actor`, `action`, `candidates[]`) -> subset of `candidates` preserving input order and multiplicity.
+- `"authorize"` (`actor`, `action`, `resource`, optional `mode`) -> boolean decision.
+- `"enumerate"` (`actor`, `action`, `resourceType`, optional `mode`) -> set of matching `GroundValue` resources. `resourceType` is a policy type name: an entity type (such as `"Document"`) or a primitive logical type (`"int"`, `"boolean"`, `"string"`, `"timestamptz"`—note `"boolean"`, matching policy declarations and `describe`, rather than the `"bool"` wire `GroundValue` kind).
+- `"filter"` (`actor`, `action`, `candidates[]`, optional `mode`) -> subset of `candidates` preserving input order and multiplicity.
 - `"query"` (`predicate`, optional `relation`, `args[]` of `{ bound }` or `{ free, typeName? }`) -> set of ground tuples for the free variables in left-to-right order.
-- `"sql.exists"` (`actor`, `action`, `correlated` (JSON boolean, default `false`), optional `mode`, `pairs`, `fragments`, `candidateDomain`) -> composable SQL boolean predicate referencing `sqlContext.outerColumn` (and `outerActorColumn` for 2-column `pairs` correlation), starting parameter numbering at `sqlContext.startParameter`. When `correlated` is `true`, emits a correlated `EXISTS (...)` subquery; when `false`, emits a semi-join predicate (`COALESCE(outer IN (...), FALSE)` on PostgreSQL; `EXISTS (SELECT 1 FROM (...) AS permitted WHERE permitted.v0 = outer ...)` on SQLite). Passing a non-boolean for `correlated` fails with `INVALID_JSON`.
-- `"sql.enumerate"` (`actor`, `action`, `resourceType`, `candidateDomain`) -> composable SQL query returning one column (`v0` / `resultColumn`) of authorized resource values.
+- `"sql.isAuthorized"` (`actor`, `action`, `correlated` (JSON boolean, default `false`), optional `resourceType`, `mode`, `pairs`, `fragments`, `candidateDomain`) -> composable SQL boolean predicate referencing `sqlContext.outerColumn` (and `outerActorColumn` for 2-column `pairs` correlation), starting parameter numbering at `sqlContext.startParameter`. When `correlated` is `true`, emits a correlated `EXISTS (...)` subquery; when `false`, emits a semi-join predicate (`COALESCE(outer IN (...), FALSE)` on PostgreSQL; `EXISTS (SELECT 1 FROM (...) AS permitted WHERE permitted.v0 = outer ...)` on SQLite). Passing a non-boolean for `correlated` fails with `INVALID_JSON`.
+  - **Outer-row root elision (`sqlContext.outerTable`):** When `outerTable` is non-empty, `sql.isAuthorized` rejects `pairs` (`COMPILE_ERROR`), forces correlated `EXISTS (...)` lowering, and validates the host assertion before rule pruning (even if the action prunes all rules): `outerTable` must be an unqualified or `schema.table` SQL identifier, `outerColumn` must have the form `alias.column` (with a plain or double-quoted column identifier), and at least one `@table(...)` mapping must match `outerTable`, declare `@primary_key("<column>")` for that column, and match both the logical resource type and `outerPhysicalType`. When `useSearchPath` is `false` (default), unqualified table names match `"public.<table>"`; when `useSearchPath` is `true`, `outerTable` and `@table(...)` must match verbatim. During lowering, matching `@table(...)` scans whose primary-key position is bound directly to the original outer key reference `<alias>.<column>` directly instead of re-scanning the table, while retaining mapped-column `IS NOT NULL` checks, literal-argument equalities, and `@where(...)` filters on the outer alias; other hops (such as foreign-key joins or recursive working-table bindings) continue to scan the table normally.
+- `"sql.authorizedIds"` (`actor`, `action`, `resourceType`, `candidateDomain`, optional `mode`) -> composable SQL query returning one column (`v0` / `resultColumn`) of authorized resource values.
 - `"prove"` (`predicate`, optional `relation`, `terms[]`) -> boolean plus grounded proof witness steps (`{ kind: "proof", value, steps }`).
+
+**Action compilation mode (`operation.mode`):**
+- Accepted values are `""` (default), `"specialized"`, and `"shared"`; any other value is rejected with `COMPILE_ERROR`.
+- On the five authorization operations (`authorize`, `enumerate`, `filter`, `sql.isAuthorized`, `sql.authorizedIds`), `""` and `"specialized"` specialize the compiled SQL template to `operation.action` and include `action` in the session template cache key.
+- `"shared"` compiles an action-parameterized SQL template with a `"text"` action bind and excludes `operation.action` from the template cache key so subsequent requests with different actions hit the same cached template and rebind the action parameter.
+
+**Template-only compilation (`templateOnly`):**
+- Optional top-level boolean on `compile` requests (default `false`), supported identically across stdio, C (`cdylib`), and WebAssembly (`wasm32`).
+- When `true`, compiles or hits the same session template cache without requiring concrete runtime values:
+  - Accepts type-only descriptors in operation inputs, including `{ "kind": "identity", "entityType": "..." }` without `id` and scalar descriptors without `value`.
+  - Makes `operation.action` optional when `operation.mode` is `"shared"`.
+  - Does not require `runtimeBindings` or `contextFacts` values.
+  - Still returns `staticResult` for statically unsatisfiable operations.
+  - Emits each `params[]` entry with `kind` and `origin`, omitting `value`.
+- When `false` (default runtime compilation), each `params[]` entry includes `kind`, `origin`, and `value`.
 
 Response (success — SQL plan):
 ```json
@@ -193,7 +222,7 @@ Response (success — SQL plan):
   "cacheHit": true,
   "sql": "SELECT EXISTS (...) AS allowed",
   "params": [
-    { "kind": "uuid", "value": "00000000-0000-0000-0000-000000000001" }
+    { "kind": "uuid", "origin": { "source": "actor" }, "value": "00000000-0000-0000-0000-000000000001" }
   ],
   "resultKind": "boolean",
   "resultTypes": ["Document"],
@@ -213,10 +242,10 @@ Response (success — static zero-query decision, e.g., provably empty or non-UU
 ```
 When `staticResult` is present, `sql`, `params`, `resultKind`, `resultTypes`, and `cacheHit` are omitted. Its shape matches the operation's empty result:
 - `authorize`: `{"kind":"boolean","value":false}`
-- `enumerate`, `filter`, `sql.enumerate`: `{"kind":"values","values":[]}`
+- `enumerate`, `filter`, `sql.authorizedIds`: `{"kind":"values","values":[]}`
 - `query`: `{"kind":"tuples","tuples":[]}`
 - `prove`: `{"kind":"proof","value":false,"steps":[]}`
-- `sql.exists`: an unsatisfiable policy template returns `{"sql":"FALSE","params":[],"resultKind":"predicate","resultTypes":[...]}` so it remains directly embeddable in SQL; however, if a scalar parameter (such as `actor`) fails `uuid` validation against a strictly `uuid`-typed column, `compile` short-circuits with `staticResult: {"kind":"values","values":[]}` instead of `sql` (hosts should check `staticResult` before reading `sql` and treat it as `FALSE` / zero matches).
+- `sql.isAuthorized`: an unsatisfiable policy template returns `{"sql":"FALSE","params":[],"resultKind":"predicate","resultTypes":[...]}` so it remains directly embeddable in SQL; however, if a scalar parameter (such as `actor`) fails `uuid` validation against a strictly `uuid`-typed column, `compile` short-circuits with `staticResult: {"kind":"values","values":[]}` instead of `sql` (hosts should check `staticResult` before reading `sql` and treat it as `FALSE` / zero matches).
 
 Response (success — explicitly unsupported operation):
 ```json
@@ -240,12 +269,26 @@ Response (success — explicitly unsupported operation):
 | `"text[]"` / `"uuid[]"` / `"int8[]"` / `"bool[]"` | JSON array of scalars | Native PG array bind (`unnest($N::type[])`) or JSON string in SQLite (`json_each(?N)`) |
 | `"json"` | `string` (JSON text) | JSON payload (e.g., SQLite `json_each`) |
 
+**Parameter origins (`params[].origin`):**
+
+Every `params[]` entry includes an `origin` object identifying which request input supplies that bind slot (both in runtime plans and when `templateOnly: true`):
+
+| `origin` object | Source input |
+| --- | --- |
+| `{ "source": "actor" }` | `operation.actor` |
+| `{ "source": "action" }` | `operation.action` (emitted in `"shared"` mode) |
+| `{ "source": "resource" }` | `operation.resource` |
+| `{ "source": "candidates" }` | `operation.candidates` or `operation.candidateDomain` (typed array on PostgreSQL; JSON-encoded array string with `kind: "json"` on SQLite) |
+| `{ "source": "arg", "index": <u64> }` | 0-based bound argument in `operation.args` (`query`) or `operation.terms` (`prove`) |
+| `{ "source": "global", "name": "<name>" }` | Entry in `runtimeBindings` (`name` omits the leading `$`) |
+| `{ "source": "context", "predicate": "<name>", "arity": <u64>, "column": <u64> }` | 0-based column `column` across `contextFacts` matching `(predicate, arity)` (typed array on PostgreSQL; JSON-encoded array string with `kind: "json"` on SQLite) |
+
 **Result decoding contract (`resultKind`):**
 - `"boolean"` (`authorize`): `authorize` emits `SELECT EXISTS (...) AS allowed`, which returns 1 row whose first column (`allowed`) is a boolean (`true`/`false` in PostgreSQL; `1`/`0` in SQLite). Decode as `false` when 0 rows are returned or the first column is null/falsy (`false`, `0`, `"f"`, `"false"`, `"0"`), and `true` only when a row is returned and its first column is truthy (`true`, non-zero integer `1`, `"t"`, `"true"`, `"1"`). Do not treat row presence alone (`>= 1` row) as `true` without inspecting the column value.
-- `"values"` (`enumerate`, `filter`, `sql.enumerate`): query returns rows with the projected value column (`t0_value`, `resultColumn` if present, `"v0"`, or column 0), decoded according to `resultTypes[0]` (or `t0_tag` if mixed/tagged). Identities are values carrying an entity type in `resultTypes` (or `t0_tag`); the current compiler never emits `"identities"` as `resultKind`. For `filter`, the host preserves candidate order and multiplicity matching the returned allowed set (or returned `candidate_index` column).
+- `"values"` (`enumerate`, `filter`, `sql.authorizedIds`): query returns rows with the projected value column (`t0_value`, `resultColumn` if present, `"v0"`, or column 0), decoded according to `resultTypes[0]` (or `t0_tag` if mixed/tagged). Identities are values carrying an entity type in `resultTypes` (or `t0_tag`); the current compiler never emits `"identities"` as `resultKind`. For `filter`, the host preserves candidate order and multiplicity matching the returned allowed set (or returned `candidate_index` column).
 - `"tuples"` (`query`): query returns one column per free variable in left-to-right order (decoded using `resultTypes` or `(tN_tag, tN_value)` pairs for polymorphic variables).
 - `"proofEdges"` (`prove`): pass the complete row set to `decodeProof` or `verdict_decode_proof`.
-- `"predicate"` (`sql.exists`): `sql` is a SQL boolean expression embedded by the host inside `SELECT c.id FROM (VALUES ...) AS c(id) WHERE <sql>` (or paired `(actor, resource)` `VALUES` when `pairs` is present).
+- `"predicate"` (`sql.isAuthorized`): `sql` is a SQL boolean expression embedded by the host inside `SELECT c.id FROM (VALUES ...) AS c(id) WHERE <sql>` (or paired `(actor, resource)` `VALUES` when `pairs` is present).
 
 #### Proof results
 
@@ -417,7 +460,7 @@ All metrics are computed **per emitted SQL statement** across the 19 scenarios (
 | **SQL UTF-8 byte length (mean)** | All emitted SQL | Reported (mean bytes) | Informational |
 | **Mean subquery depth** | All emitted SQL (`ShapeVector.maxSubqueryDepth`) | `<= 2.2` | Gate |
 | **Targeted subquery depth** | `indexed-memberships` `query_0` and `query_1` (`ShapeVector.maxSubqueryDepth`) | `<= 1` each | Gate |
-| **Optimization fences** | `OFFSET 0` (PG) / `LIMIT -1` (SQLite) outside recursive CTEs and `sql.exists` semi-joins | `0` | Gate |
+| **Optimization fences** | `OFFSET 0` (PG) / `LIMIT -1` (SQLite) outside recursive CTEs and `sql.isAuthorized` semi-joins | `0` | Gate |
 | **Redundant `IS NOT NULL`** | Same `WHERE` conjunction combining `col IS NOT NULL` with a strict predicate on that column (`=`, `!=`, `<`, `<=`, `>`, `>=`, or `IN (...)`) | `0` | Gate |
 | **Specialized action literal comparisons** | Action literal comparisons remaining after action specialization (for example, `'read' = $N` or `'read' = ?N`) | `0` | Gate |
 | **Repeated outer bind filters** | Duplicate bind-filter predicates on an outer query | `0` | Gate |

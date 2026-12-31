@@ -1,0 +1,3 @@
+minimumReleaseAgeExclude:
+  - "@useverdict/conformance@0.4.0"
+  - "@useverdict/oracle@0.2.0"

@@ -52,6 +52,10 @@ priv struct Plan {
     decision: bool = false
     guards: Vec<Guard> = []
     context: SqlContext
+    outer_alias: str = ""
+    outer_key: str = ""
+    outer_resource: str = ""
+    outer_node: Node = Node {}
     serial: u64 = 0
     ctes: Vec<Node> = []
     working: Map<str,Branch> = Map.new()
@@ -70,6 +74,18 @@ priv enum Origin {
     Global(str)
     Context(str,u64,u64)
     Domain
+}
+
+priv fn origin_json(origin: Origin) -> str {
+    match origin {
+        .Actor => "{\"source\":\"actor\"}"
+        .Action => "{\"source\":\"action\"}"
+        .Resource => "{\"source\":\"resource\"}"
+        .Domain => "{\"source\":\"candidates\"}"
+        .Argument(index) => "{\"source\":\"arg\",\"index\":$index}"
+        .Global(name) => "{\"source\":\"global\",\"name\":${std.json.encode(name[1..name.len()])}}"
+        .Context(predicate,arity,column) => "{\"source\":\"context\",\"predicate\":${std.json.encode(predicate)},\"arity\":$arity,\"column\":$column}"
+    }
 }
 
 priv struct Parameter {
@@ -205,11 +221,24 @@ priv fn comparison_check(mut row: Branch, check: Node, left: Field, right: Field
     }
 }
 
+// Only a binding to the original host key can reuse the host row.
+// A foreign key or a recursive working column is a different binding.
+priv fn outer_mapping(plan: Plan, m: verdict.language.Mapping, inputs: Vec<Field>) -> bool {
+    if plan.outer_alias.is_empty() {
+        return false
+    }
+    let slot = outer_slot(plan,m,plan.outer_resource)
+    slot < inputs.len() && inputs[slot].expr == plan.outer_node
+}
+
 priv fn mapping_row(mut plan: Plan, policy: verdict.language.Policy, m: verdict.language.Mapping, inputs: Vec<Field>) -> Branch {
     let row = Branch {}
-    let name = alias(mut plan, m.head.name)
-    row.sources.push(Scan { alias: name.clone(),body: named(mut plan, add(mut plan, Tree.Table(m.table.clone())),name) })
-    let range_key = if plan.features.index_ranges { sqlite_mapping(mut row,m,inputs,name) } else { "" }
+    let outer = outer_mapping(plan,m,inputs)
+    let name = if outer { plan.outer_alias.clone() } else { alias(mut plan, m.head.name) }
+    if !outer {
+        row.sources.push(Scan { alias: name.clone(),body: named(mut plan, add(mut plan, Tree.Table(m.table.clone())),name) })
+    }
+    let range_key = if !outer && plan.features.index_ranges { sqlite_mapping(mut row,m,inputs,name) } else { "" }
     for i in 0..m.columns.len() {
         let col = add(mut plan, Tree.MappedColumn(name.clone(),m.columns[i].clone()))
         let t = m.head.args[i]
@@ -336,7 +365,7 @@ priv fn fragment_membership(mut plan: Plan, sql: Node, paired: bool) -> Node {
 
 priv fn restrict_domain(mut plan: Plan, op: Operation, sql: Node) -> Node {
     let filter = plan.features.restrict_filter && op.kind == "filter" && !op.candidates.is_empty()
-    if op.kind != "sql.enumerate" && !filter {
+    if op.kind != "sql.authorizedIds" && !filter {
         return sql
     }
     let slot = parameter(mut plan, Origin.Domain,"${plan.output_cast}[]")
@@ -402,12 +431,9 @@ priv fn array_value(dialect: verdict.language.Dialect, t: verdict.language.Term,
     }
 }
 
-priv fn array_parameter(dialect: verdict.language.Dialect, mut kind: str, value: str) -> str {
+priv fn array_parameter(dialect: verdict.language.Dialect, value: str) -> str {
     match dialect {
         .Postgres => value.clone()
-        .Sqlite => {
-            kind = "json"
-            std.json.encode(value)
-        }
+        .Sqlite => std.json.encode(value)
     }
 }

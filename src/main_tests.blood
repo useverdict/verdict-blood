@@ -55,7 +55,7 @@ test "SQLite context tuples preserve logical types and exact integers" {
     let result = compile(mut session,req)?
     assert result.contains("json_each(?32766)")
     assert result.contains("j1.key = j0.key")
-    assert result.contains("\"kind\":\"json\",\"value\":\"[9223372036854775807]\"")
+    assert result.contains("\"value\":\"[9223372036854775807]\"")
     assert result.contains("\"value\":\"[true]\"")
     assert result.contains("[\\\"1\\\"]")
     req.sqlContext.startParameter = 32765
@@ -130,7 +130,7 @@ test "SQLite prove selects the shortest cycle-free witness" {
 
 test "quoted identifiers stay opaque during emission" {
     let session = load(Request { policyVd: "@table(\"docs\", id: \"text\") declare doc(Document); allow(User:a, \"read\", d) if doc(d);" })?
-    let op = Operation { kind: "sql.exists",actor: Ground { kind: "identity",entityType: "User",id: "a" },action: "read",resource: Ground { kind: "identity",entityType: "Document",id: "d" },correlated: true }
+    let op = Operation { kind: "sql.isAuthorized",actor: Ground { kind: "identity",entityType: "User",id: "a" },action: "read",resource: Ground { kind: "identity",entityType: "Document",id: "d" },correlated: true }
     let context = SqlContext { outerColumn: "c.\"a AS (SELECT $$99)\"\"(SELECT $$98)\"" }
     let result = compile(mut session,Request { operation: op,sqlContext: context.clone() })?
     assert result.contains(std.json.encode(context.outerColumn)[1..std.json.encode(context.outerColumn).len()-1])
@@ -194,4 +194,129 @@ test "decodeProof emits a shared premise once" {
     let rows = std.json.Value.parse("[{\"vertex\":null,\"premises\":[\"l:left\",\"r:right\"]},{\"vertex\":\"l:left\",\"premises\":[\"s:shared\",[\"a\"]]},{\"vertex\":\"r:right\",\"premises\":[\"s:shared\",[\"b\"]]},{\"vertex\":\"s:shared\",\"premises\":[[\"root\"]]}]")?
     let result = decode_proof(rows)?
     assert result.contains("\"steps\":[{\"predicate\":\"root\",\"terms\":[]},{\"predicate\":\"a\",\"terms\":[]},{\"predicate\":\"b\",\"terms\":[]}]")
+}
+
+test "primary keys belong to a single mapped column" {
+    let source = "@table(\"docs\", id: \"text\") "
+    let declaration = " declare doc(Document);"
+    for annotations in ["@primary_key(\"id\") @where(flag == 1)","@where(flag == 1) @primary_key(\"id\")"] {
+        let session = load(Request { policyVd: "$source$annotations$declaration" })?
+        assert session.description.contains("\"primaryKey\":\"id\"")
+    }
+    for bad in ["@primary_key()","@primary_key(id)","@primary_key(\"other\")","@primary_key(\"id\",\"id\")","@primary_key(\"id\") @primary_key(\"id\")"] {
+        assert (try parse("$source$bad$declaration","")).is_err()
+    }
+    for prefix in ["","@context "] {
+        assert (try parse("${prefix}@primary_key(\"id\")$declaration","")).is_err()
+    }
+}
+
+test "shared actions rebind a single decision template" {
+    let session = load(Request { policyVd: "allow(User:a, \"read\", Doc:d); allow(User:a, \"write\", Doc:e);" })?
+    let op = Operation { kind: "authorize",mode: "shared",actor: Ground { kind: "identity",entityType: "User",id: "a" },resource: Ground { kind: "identity",entityType: "Doc",id: "d" },action: "read" }
+    let first = compile(mut session,Request { operation: op.clone() })?
+    assert first.contains("\"value\":\"read\"")
+    op.action = "write"
+    let next = compile(mut session,Request { operation: op.clone() })?
+    assert next.contains("\"cacheHit\":true")
+    assert next.contains("\"value\":\"write\"")
+    op.mode = "unknown"
+    assert (try compile(mut session,Request { operation: op.clone() })).is_err()
+}
+
+test "outer row substitution requires a matching resource key" {
+    let session = load(Request { policyVd: "@table(\"tasks\", id: \"text\", owner: \"text\") @primary_key(\"id\") declare task(Task, User); allow(u, \"read\", t) if task(t,u);" })?
+    let req = Request { operation: Operation { kind: "sql.isAuthorized",actor: Ground { kind: "identity",entityType: "User",id: "a" },action: "read" } }
+    let ordinary = compile(mut session,req)?
+    assert ordinary.contains("FROM")
+    req.sqlContext.outerTable = "public.tasks"
+    let elided = compile(mut session,req)?
+    assert !elided.contains("FROM")
+    assert elided.contains("owner")
+    req.sqlContext.useSearchPath = true
+    assert (try compile(mut session,req)).is_err()
+    req.sqlContext.outerTable = "tasks"
+    assert !(compile(mut session,req)?).contains("FROM")
+    for bad in ["id","c.id.x","c.owner","c.id;","c..id"] {
+        req.sqlContext.outerColumn = bad.clone()
+        assert (try compile(mut session,req)).is_err()
+    }
+    req.sqlContext.outerColumn = "c.id"
+    req.sqlContext.outerPhysicalType = "uuid"
+    assert (try compile(mut session,req)).is_err()
+    req.sqlContext.outerPhysicalType = "text"
+    req.operation.pairs = [[req.operation.actor.clone(),Ground { kind: "identity",entityType: "Task",id: "a" }]]
+    assert (try compile(mut session,req)).is_err()
+}
+
+test "retired SQL operation names are unknown" {
+    let session = load(Request { policyVd: "allow(User:a, \"read\", Doc:d);" })?
+    for kind in ["sql.exists","sql.enumerate"] {
+        let result = compile(mut session,Request { operation: Operation { kind: kind.clone() } }) catch {
+            Problem.Invalid { message } => { message }
+        }
+        assert result == "unknown operation"
+    }
+}
+
+test "symbolic UUID query rebinds without validating a missing ID" {
+    let session = load(Request { policyVd: "@table(\"docs\", id: \"uuid\") declare doc(Document);" })?
+    let req = std.json.decode<Request>("{\"templateOnly\":true,\"operation\":{\"kind\":\"query\",\"predicate\":\"doc\",\"args\":[{\"bound\":{\"kind\":\"identity\",\"entityType\":\"Document\"}}]}}")?
+    let plan = compile(mut session,req)?
+    assert plan.contains("\"origin\":{\"source\":\"arg\",\"index\":0}")
+    assert !plan.contains("\"value\"")
+    req = Request { operation: req.operation.clone() }
+    assert (compile(mut session,req)?).contains("staticResult")
+    req.operation.args[0].bound.id = "00000000-0000-0000-0000-000000000001"
+    assert (compile(mut session,req)?).contains("\"cacheHit\":true")
+}
+
+test "describe groups specialized helper actions by actor type" {
+    let session = load(Request { policyVd: "grant(User:a, \"read\"); grant(Bot:b, \"write\"); allow(u,a,Doc:d) if grant(u,a);" })?
+    let result = describe(session,"d")
+    assert result.contains("\"actorType\":\"Bot\",\"resourceType\":\"Doc\",\"actions\":[\"write\"]")
+    assert result.contains("\"signatures\":[[\"Bot\",\"string\"],[\"User\",\"string\"]]")
+}
+
+test "symbolic string goals preserve runtime comparisons across values" {
+    let session = load(Request { policyVd: "label(\"read\"); label(\"write\");" })?
+    for kind in ["query","prove"] {
+        let term = Ground { kind: "string" }
+        let op = Operation { kind: kind.clone(),predicate: "label" }
+        if kind == "query" {
+            op.args.push(Argument { bound: term.clone() })
+        } else {
+            op.terms.push(term.clone())
+        }
+        let plan = compile(mut session,Request { templateOnly: true,operation: op.clone() })?
+        assert plan.contains("\"origin\":{\"source\":\"arg\",\"index\":0}")
+        for value in ["read","missing"] {
+            term.value = std.json.Value.parse(std.json.encode(value))?
+            if kind == "query" {
+                op.args[0].bound = term.clone()
+            } else {
+                op.terms[0] = term.clone()
+            }
+            let result = compile(mut session,Request { operation: op.clone() })?
+            assert result.contains("\"cacheHit\":true")
+            assert result.contains("\"value\":${std.json.encode(value)}")
+        }
+    }
+}
+
+test "shape-only requests retain static misses and scalar wire types" {
+    let session = load(Request { policyVd: "@context declare entry(boolean,timestamptz,string); allow(User:a,\"read\",Doc:d);" })?
+    let req = Request { templateOnly: true,operation: Operation { kind: "prove",predicate: "entry",terms: [
+        Ground { kind: "bool" },Ground { kind: "timestamptz" },Ground { kind: "string" }
+    ] } }
+    let plan = compile(mut session,req)?
+    assert plan.contains("\"kind\":\"bool[]\"")
+    assert plan.contains("\"kind\":\"timestamptz[]\"")
+    assert plan.contains("\"kind\":\"bool\",\"origin\":{\"source\":\"arg\",\"index\":0}")
+    assert plan.contains("\"kind\":\"timestamptz\",\"origin\":{\"source\":\"arg\",\"index\":1}")
+    assert !plan.contains("\"value\"")
+    req.operation = Operation { kind: "authorize",action: "missing",actor: Ground { kind: "identity",entityType: "User" },resource: Ground { kind: "identity",entityType: "Doc" } }
+    assert (compile(mut session,req)?).contains("\"staticResult\"")
+    req.operation.kind = "sql.isAuthorized"
+    assert (compile(mut session,req)?).contains("\"sql\":\"FALSE\"")
 }
