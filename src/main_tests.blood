@@ -172,7 +172,7 @@ test "join promotion prunes only directly implied null checks" {
 }
 
 test "emission numbers only surviving binds in first use order" {
-    for dialect in [Dialect.Postgres,Dialect.Sqlite] {
+    for dialect in [verdict.language.Dialect.Postgres,verdict.language.Dialect.Sqlite] {
         let plan = Plan { dialect: dialect,features: features(dialect),context: SqlContext { startParameter: 4 } }
         let a = parameter(mut plan,Origin.Actor,"text")
         let _discarded = parameter(mut plan,Origin.Action,"uuid")

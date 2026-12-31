@@ -2,8 +2,8 @@ namespace verdict
 
 // A variant has a single logical signature. Physical mappings of that
 // signature share a union boundary.
-priv fn variant(mut policy: Policy, head: Atom, types: Vec<str>) -> str {
-    let k = key(head)
+priv fn variant(mut policy: verdict.language.Policy, head: verdict.language.Atom, types: Vec<str>) -> str {
+    let k = verdict.language.key(head)
     let choices = policy.variants.get(k) ?? []
     for name in choices {
         if (policy.types.get("$name/${types.len()}") ?? []) == types {
@@ -18,28 +18,28 @@ priv fn variant(mut policy: Policy, head: Atom, types: Vec<str>) -> str {
 }
 
 priv struct Alternative {
-    body: Vec<Atom> = []
+    body: Vec<verdict.language.Atom> = []
     vars: Map<str,str> = Map.new()
 }
 
-priv fn match_types(policy: Policy, a: Atom, types: Vec<str>, mut vars: Map<str,str>) -> bool {
+priv fn match_types(policy: verdict.language.Policy, a: verdict.language.Atom, types: Vec<str>, mut vars: Map<str,str>) -> bool {
     for i in 0..a.args.len() {
         let t = a.args[i]
-        let typ = logical(policy,t,vars)
+        let typ = verdict.language.logical(policy,t,vars)
         if !typ.is_empty() && !types[i].is_empty() && typ != types[i] {
             return false
         }
-        if variable(t) && !types[i].is_empty() {
+        if verdict.language.variable(t) && !types[i].is_empty() {
             vars.insert(t.name.clone(),types[i].clone())
         }
     }
     true
 }
 
-priv fn alternatives(policy: Policy, rule: Rule) -> Vec<Alternative> fails { Problem } {
+priv fn alternatives(policy: verdict.language.Policy, rule: verdict.language.Rule) -> Vec<Alternative> fails { Problem } {
     let initial = Alternative {}
     for t in rule.head.args {
-        if variable(t) && !t.typ.is_empty() {
+        if verdict.language.variable(t) && !t.typ.is_empty() {
             initial.vars.insert(t.name.clone(),t.typ.clone())
         }
     }
@@ -49,12 +49,12 @@ priv fn alternatives(policy: Policy, rule: Rule) -> Vec<Alternative> fails { Pro
             continue
         }
         let next: Vec<Alternative> = []
-        let names = policy.variants.get(key(a)) ?? []
+        let names = policy.variants.get(verdict.language.key(a)) ?? []
         for branch in branches {
             for name in names {
                 let atom = a.clone()
                 atom.name = name.clone()
-                let types = policy.types.get(key(atom)) ?? []
+                let types = policy.types.get(verdict.language.key(atom)) ?? []
                 let item = branch.clone()
                 if match_types(policy,a,types,mut item.vars) {
                     item.body.push(atom)
@@ -72,8 +72,8 @@ priv fn alternatives(policy: Policy, rule: Rule) -> Vec<Alternative> fails { Pro
             if a.op == "=" {
                 for i in 0..2 {
                     let t = a.args[i]
-                    let typ = logical(policy,a.args[1-i],branch.vars)
-                    if variable(t) && !typ.is_empty() && !branch.vars.contains(t.name) {
+                    let typ = verdict.language.logical(policy,a.args[1-i],branch.vars)
+                    if verdict.language.variable(t) && !typ.is_empty() && !branch.vars.contains(t.name) {
                         branch.vars.insert(t.name.clone(),typ)
                     }
                 }
@@ -81,11 +81,11 @@ priv fn alternatives(policy: Policy, rule: Rule) -> Vec<Alternative> fails { Pro
             if !a.op.is_empty() {
                 branch.body.push(a.clone())
             } else if a.neg {
-                let names = policy.variants.get(key(a)) ?? []
+                let names = policy.variants.get(verdict.language.key(a)) ?? []
                 for name in names {
                     let atom = a.clone()
                     atom.name = name.clone()
-                    let types = policy.types.get(key(atom)) ?? []
+                    let types = policy.types.get(verdict.language.key(atom)) ?? []
                     let vars = branch.vars.clone()
                     if match_types(policy,a,types,mut vars) {
                         branch.body.push(atom)
@@ -97,7 +97,7 @@ priv fn alternatives(policy: Policy, rule: Rule) -> Vec<Alternative> fails { Pro
     branches
 }
 
-priv fn specialize(mut policy: Policy) fails { Problem } {
+priv fn specialize(mut policy: verdict.language.Policy) fails { Problem } {
     let mappings = std.mem.take(mut policy.mappings)
     for m in mappings {
         let item = m.clone()
@@ -111,17 +111,17 @@ priv fn specialize(mut policy: Policy) fails { Problem } {
     let rules = std.mem.take(mut policy.rules)
     loop {
         let before = policy.types.len()
-        let expanded: Vec<Rule> = []
+        let expanded: Vec<verdict.language.Rule> = []
         for r in rules {
             let branches = alternatives(policy,r)?
             for branch in branches {
                 let head = r.head.clone()
                 let types: Vec<str> = []
                 for t in head.args {
-                    types.push(logical(policy,t,branch.vars))
+                    types.push(verdict.language.logical(policy,t,branch.vars))
                 }
                 head.name = variant(mut policy,r.head,types)
-                expanded.push(Rule { head: head,body: branch.body.clone() })
+                expanded.push(verdict.language.Rule { head: head,body: branch.body.clone() })
             }
         }
         if before == policy.types.len() {

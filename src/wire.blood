@@ -92,22 +92,22 @@ pub struct Request {
     pub contextFacts: Vec<ContextFact> = []
 }
 
-priv fn ground(g: Ground) -> Term {
+priv fn ground(g: Ground) -> verdict.language.Term {
     if g.kind == "identity" {
-        return Term { typ: g.entityType.clone(), value: g.id.clone() }
+        return verdict.language.Term { typ: g.entityType.clone(), value: g.id.clone() }
     }
     if g.kind == "bool" {
-        return Term { typ: "boolean",value: g.value.encode() }
+        return verdict.language.Term { typ: "boolean",value: g.value.encode() }
     }
     if g.kind == "timestamptz" {
-        return Term { typ: g.kind.clone(),value: g.iso.clone() }
+        return verdict.language.Term { typ: g.kind.clone(),value: g.iso.clone() }
     }
-    Term { typ: g.kind.clone(),value: g.value.as_str() ?? "" }
+    verdict.language.Term { typ: g.kind.clone(),value: g.value.as_str() ?? "" }
 }
 
 pub struct Session {
     description: str
-    policy: Policy
+    policy: verdict.language.Policy
     templates: Map<str,Template> = Map.new()
 }
 
@@ -143,7 +143,7 @@ pub fn load(req: Request) -> Session fails { Problem } {
             for m in mut policy.mappings {
                 sqlite_schema(mut m,req.tables)?
                 if !m.indexed.is_empty() {
-                    m.join_key = sqlite_join_key(policy.rules,key(m.head))
+                    m.join_key = sqlite_join_key(policy.rules,verdict.language.key(m.head))
                 }
             }
         }

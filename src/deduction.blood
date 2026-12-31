@@ -4,7 +4,7 @@ priv struct Source {
     types: Vec<str>
     physical: Vec<str>
     key: str = ""
-    rules: Vec<Rule> = []
+    rules: Vec<verdict.language.Rule> = []
 }
 
 // Specialization and cycle detection use only logical rules and slot types.
@@ -17,9 +17,9 @@ priv struct Deduction {
 
 priv fn component(graph: Map<str,Vec<str>>, root: str) -> Vec<str> {
     let group: Vec<str> = [root.clone()]
-    let reachable = closure(graph,root)
+    let reachable = verdict.language.closure(graph,root)
     for k in graph.keys_view() {
-        if k != root && reachable.contains(k) && closure(graph,k).contains(root) {
+        if k != root && reachable.contains(k) && verdict.language.closure(graph,k).contains(root) {
             group.push(k.clone())
         }
     }
@@ -32,14 +32,14 @@ priv struct Demand {
     values: Vec<str>
 }
 
-priv fn state(mut graph: Deduction, policy: Policy, demand: Demand) -> str {
+priv fn state(mut graph: Deduction, policy: verdict.language.Policy, demand: Demand) -> str {
     let id = "${demand.relation}:${std.json.encode(demand.values)}"
     if !graph.sources.contains(id) {
         let source = source_for(policy,demand.relation)
         graph.sources.insert(id.clone(),source.clone())
         let edges: Vec<str> = []
         for rule in policy.rules {
-            if key(rule.head) != demand.relation {
+            if verdict.language.key(rule.head) != demand.relation {
                 continue
             }
             if graph.proof && (rule.body.any { a => a.neg || !a.op.is_empty() }) {
@@ -55,7 +55,7 @@ priv fn state(mut graph: Deduction, policy: Policy, demand: Demand) -> str {
                     if t.literal && (t.typ != "string" || t.value != value) {
                         compatible = false
                     }
-                    if variable(t) {
+                    if verdict.language.variable(t) {
                         known.insert(t.name.clone(),value.clone())
                     }
                 }
@@ -73,7 +73,7 @@ priv fn state(mut graph: Deduction, policy: Policy, demand: Demand) -> str {
                 for t in a.args {
                     values.push(if t.literal && t.typ == "string" { t.value.clone() } else { known.get(t.name) ?? "" })
                 }
-                let child = state(mut graph,policy,Demand { relation: key(a),values: values })
+                let child = state(mut graph,policy,Demand { relation: verdict.language.key(a),values: values })
                 edges.push(child.clone())
                 a.name = child
                 r.body.replace(j,a) ?? { continue }
@@ -86,7 +86,7 @@ priv fn state(mut graph: Deduction, policy: Policy, demand: Demand) -> str {
     id
 }
 
-priv fn source_for(policy: Policy, k: str) -> Source {
+priv fn source_for(policy: verdict.language.Policy, k: str) -> Source {
     let types = policy.types.get(k) ?? []
     let casts: Vec<str> = []
     for t in types {

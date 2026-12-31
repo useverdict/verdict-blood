@@ -31,7 +31,7 @@ priv fn bind_row(mut plan: Plan, mut row: Branch, inputs: Vec<Field>) {
 // After demand specialization, a ground string relation with one
 // remaining column is a membership test. Keep tuple alternatives intact
 // when more than one column still needs a comparison.
-priv fn membership(mut plan: Plan, policy: Policy, source: Source, inputs: Vec<Field>) -> Node {
+priv fn membership(mut plan: Plan, policy: verdict.language.Policy, source: Source, inputs: Vec<Field>) -> Node {
     if source.rules.len() < 2 {
         return Node {}
     }
@@ -49,7 +49,7 @@ priv fn membership(mut plan: Plan, policy: Policy, source: Source, inputs: Vec<F
         return Node {}
     }
     for m in policy.mappings {
-        if key(m.head) == source.key {
+        if verdict.language.key(m.head) == source.key {
             return Node {}
         }
     }
@@ -72,7 +72,7 @@ priv fn membership(mut plan: Plan, policy: Policy, source: Source, inputs: Vec<F
     add(mut plan, Tree.InList(inputs[slot].expr,values,"text"))
 }
 
-priv fn premise(mut plan: Plan, policy: Policy, a: Atom, vars: Map<str,Field>) -> Vec<Branch> fails { Problem } {
+priv fn premise(mut plan: Plan, policy: verdict.language.Policy, a: verdict.language.Atom, vars: Map<str,Field>) -> Vec<Branch> fails { Problem } {
     let source = plan.deduction.sources.get(a.name) ?? { fail .Invalid { message: "unknown source" } }
     let inputs: Vec<Field> = []
     let values: Vec<str> = []
@@ -84,7 +84,7 @@ priv fn premise(mut plan: Plan, policy: Policy, a: Atom, vars: Map<str,Field>) -
         inputs.push(v)
     }
     let id = a.name.clone()
-    if !plan.working.contains(a.name) && !closure(plan.deduction.dependencies,a.name).contains(a.name) {
+    if !plan.working.contains(a.name) && !verdict.language.closure(plan.deduction.dependencies,a.name).contains(a.name) {
         for value in values {
             if !value.is_empty() {
                 id = state(mut plan.deduction,policy,Demand { relation: source.key.clone(),values: values })
@@ -136,7 +136,7 @@ priv struct Binding {
     vars: Map<str,Field> = Map.new()
 }
 
-priv fn extend(mut plan: Plan, mut binding: Binding, a: Atom, child: Branch) {
+priv fn extend(mut plan: Plan, mut binding: Binding, a: verdict.language.Atom, child: Branch) {
     for name in child.ordered.items_view() {
         let _added = binding.row.ordered.insert(name.clone())
     }
@@ -161,7 +161,7 @@ priv fn extend(mut plan: Plan, mut binding: Binding, a: Atom, child: Branch) {
     }
     for i in 0..a.args.len() {
         let t = a.args[i]
-        if variable(t) {
+        if verdict.language.variable(t) {
             if binding.vars.lookup(t.name) is .Some(prior) {
                 // Only repeated positions within this atom need a new equality.
                 for j in 0..i {
@@ -176,7 +176,7 @@ priv fn extend(mut plan: Plan, mut binding: Binding, a: Atom, child: Branch) {
     }
 }
 
-priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: Vec<Field>) -> Vec<Branch> fails { Problem } {
+priv fn lower(mut plan: Plan, policy: verdict.language.Policy, target: Source, r: verdict.language.Rule, inputs: Vec<Field>) -> Vec<Branch> fails { Problem } {
     let initial = Binding {}
     for i in 0..r.head.args.len() {
         let t = r.head.args[i]
@@ -184,7 +184,7 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
         if empty(v.expr) {
             continue
         }
-        if variable(t) {
+        if verdict.language.variable(t) {
             if initial.vars.lookup(t.name) is .Some(prior) {
                 match_field(mut plan, mut initial.row,prior,v)
             }
@@ -215,7 +215,7 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
             if plan.deduction.sources.lookup(a.name) is .Some(node) {
                 // Bind shared keys before expanding alternatives. Keep the
                 // usual priority for single facts and recursive walks.
-                if factor && node.rules.len() > 1 && !closure(plan.deduction.dependencies,a.name).contains(a.name) {
+                if factor && node.rules.len() > 1 && !verdict.language.closure(plan.deduction.dependencies,a.name).contains(a.name) {
                     rank = if node.rules[0].body.is_empty() { 0 } else { 1 }
                 } else {
                     if factor {
@@ -263,7 +263,7 @@ priv fn lower(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: V
     rows
 }
 
-priv fn finish_rule(mut plan: Plan, policy: Policy, target: Source, r: Rule, inputs: Vec<Field>, binding: Binding) -> Branch fails { Problem } {
+priv fn finish_rule(mut plan: Plan, policy: verdict.language.Policy, target: Source, r: verdict.language.Rule, inputs: Vec<Field>, binding: Binding) -> Branch fails { Problem } {
     let vars = binding.vars.clone()
     let row = binding.row.clone()
     loop {
@@ -272,7 +272,7 @@ priv fn finish_rule(mut plan: Plan, policy: Policy, target: Source, r: Rule, inp
             if a.op == "=" && a.choices.is_empty() {
                 for i in 0..2 {
                     let t = a.args[i]
-                    if variable(t) && !vars.contains(t.name) {
+                    if verdict.language.variable(t) && !vars.contains(t.name) {
                         let v = scalar(mut plan, policy,a.args[1-i],vars,"")
                         if !empty(v.expr) {
                             vars.insert(t.name.clone(),v)
@@ -293,7 +293,7 @@ priv fn finish_rule(mut plan: Plan, policy: Policy, target: Source, r: Rule, inp
         } else if !a.op.is_empty() {
             let left = scalar(mut plan, policy,a.args[0],vars,"")
             let right = scalar(mut plan, policy,a.args[1],vars,left.physical)
-            if !one_of(["=","!="],a.op) && (entity(left.typ) || entity(right.typ)) {
+            if !verdict.language.one_of(["=","!="],a.op) && (verdict.language.entity(left.typ) || verdict.language.entity(right.typ)) {
                 fail .Invalid { message: "identity ordering" }
             }
             if a.choices.is_empty() {
@@ -340,7 +340,7 @@ priv fn invariant(source: Source, group: Vec<str>, inputs: Vec<Field>) -> Vec<Fi
             if group.contains(a.name) {
                 for i in 0..inputs.len() {
                     let t = r.head.args[i]
-                    if !variable(t) || (a.args.get_cloned(i) ?? Term {}).name != t.name {
+                    if !verdict.language.variable(t) || (a.args.get_cloned(i) ?? verdict.language.Term {}).name != t.name {
                         result.replace(i,Field {}) ?? Field {}
                     }
                 }
@@ -350,7 +350,7 @@ priv fn invariant(source: Source, group: Vec<str>, inputs: Vec<Field>) -> Vec<Fi
     result
 }
 
-priv fn recursive_inputs(r: Rule, group: Vec<str>) -> u64 {
+priv fn recursive_inputs(r: verdict.language.Rule, group: Vec<str>) -> u64 {
     let count: u64 = 0
     for a in r.body {
         if a.op.is_empty() && group.contains(a.name) {
@@ -360,10 +360,10 @@ priv fn recursive_inputs(r: Rule, group: Vec<str>) -> u64 {
     count
 }
 
-priv fn base(mut plan: Plan, policy: Policy, source: Source, inputs: Vec<Field>) -> Vec<Branch> {
+priv fn base(mut plan: Plan, policy: verdict.language.Policy, source: Source, inputs: Vec<Field>) -> Vec<Branch> {
     let rows: Vec<Branch> = []
     for m in policy.mappings {
-        if key(m.head) != source.key {
+        if verdict.language.key(m.head) != source.key {
             continue
         }
         if m.context {
@@ -382,7 +382,7 @@ priv fn base(mut plan: Plan, policy: Policy, source: Source, inputs: Vec<Field>)
     rows
 }
 
-priv fn seeds(mut plan: Plan, policy: Policy, node: Source, group: Vec<str>, inputs: Vec<Field>) -> Vec<Branch> fails { Problem } {
+priv fn seeds(mut plan: Plan, policy: verdict.language.Policy, node: Source, group: Vec<str>, inputs: Vec<Field>) -> Vec<Branch> fails { Problem } {
     let rows = base(mut plan, policy,node,inputs)
     for r in node.rules {
         if recursive_inputs(r,group) == 0 {
@@ -442,7 +442,7 @@ priv fn reverse_slot(node: Source, id: str, inputs: Vec<Field>) -> u64 {
             for i in 0..inputs.len() {
                 let head = r.head.args[i]
                 let prior = a.args[i]
-                if !variable(head) || !variable(prior) || head.typ != prior.typ {
+                if !verdict.language.variable(head) || !verdict.language.variable(prior) || head.typ != prior.typ {
                     return inputs.len()
                 }
                 if head.name != prior.name {
@@ -461,14 +461,14 @@ priv fn reverse_slot(node: Source, id: str, inputs: Vec<Field>) -> u64 {
     slot
 }
 
-priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) -> Vec<Branch> fails { Problem } {
+priv fn relation(mut plan: Plan, policy: verdict.language.Policy, id: str, inputs: Vec<Field>) -> Vec<Branch> fails { Problem } {
     let source = plan.deduction.sources.get(id) ?? { fail .Invalid { message: "missing relation" } }
     if plan.working.lookup(id) is .Some(prior) {
         let row = prior.clone()
         bind_row(mut plan, mut row,inputs)
         return [row]
     }
-    if !closure(plan.deduction.dependencies,id).contains(id) {
+    if !verdict.language.closure(plan.deduction.dependencies,id).contains(id) {
         return seeds(mut plan, policy,source,[],inputs)?
     }
     let group = component(plan.deduction.dependencies,id)
@@ -481,7 +481,7 @@ priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) ->
             }
         }
         for m in policy.mappings {
-            if key(m.head) == source.key {
+            if verdict.language.key(m.head) == source.key {
                 seeded = true
             }
         }
@@ -536,7 +536,7 @@ priv fn relation(mut plan: Plan, policy: Policy, id: str, inputs: Vec<Field>) ->
 }
 
 // PostgreSQL permits a single reference to the working table per step.
-priv fn build_walk(mut plan: Plan, policy: Policy, group: Vec<str>, name: str, inputs: Vec<Field>, reverse: u64) fails { Problem } {
+priv fn build_walk(mut plan: Plan, policy: verdict.language.Policy, group: Vec<str>, name: str, inputs: Vec<Field>, reverse: u64) fails { Problem } {
     let id = group[0]
     let start: Vec<Node> = []
     let steps: Vec<Node> = []
@@ -588,8 +588,8 @@ priv fn build_walk(mut plan: Plan, policy: Policy, group: Vec<str>, name: str, i
                 for a in mut r.body {
                     if a.name == id {
                         let term = a.args[reverse].clone()
-                        a.args.replace(reverse,r.head.args[reverse].clone()) ?? Term {}
-                        r.head.args.replace(reverse,term) ?? Term {}
+                        a.args.replace(reverse,r.head.args[reverse].clone()) ?? verdict.language.Term {}
+                        r.head.args.replace(reverse,term) ?? verdict.language.Term {}
                     }
                 }
             }
@@ -626,12 +626,12 @@ priv fn build_walk(mut plan: Plan, policy: Policy, group: Vec<str>, name: str, i
     }
 }
 
-priv fn root(mut plan: Plan, policy: Policy, k: str, inputs: Vec<Field>, values: Vec<str>) -> Vec<Branch> fails { Problem } {
+priv fn root(mut plan: Plan, policy: verdict.language.Policy, k: str, inputs: Vec<Field>, values: Vec<str>) -> Vec<Branch> fails { Problem } {
     let id = state(mut plan.deduction,policy,Demand { relation: k.clone(),values: values.clone() })
     relation(mut plan, policy,id,inputs)?
 }
 
-priv fn query(mut plan: Plan, policy: Policy, op: Operation, k: str, mut types: Vec<str>) -> Node fails { Problem } {
+priv fn query(mut plan: Plan, policy: verdict.language.Policy, op: Operation, k: str, mut types: Vec<str>) -> Node fails { Problem } {
     let names = policy.variants.get(k) ?? []
     let branches: Vec<Node> = []
     let compatible_names: Vec<str> = []
@@ -710,7 +710,7 @@ priv fn query(mut plan: Plan, policy: Policy, op: Operation, k: str, mut types: 
     query_sql(mut plan, branches,types,tagged,distinct)?
 }
 
-priv fn decision(mut plan: Plan, policy: Policy, op: Operation, k: str, resource: str) -> Node fails { Problem } {
+priv fn decision(mut plan: Plan, policy: verdict.language.Policy, op: Operation, k: str, resource: str) -> Node fails { Problem } {
     plan.decision = true
     let names = policy.variants.get(k) ?? []
     let branches: Vec<Node> = []
@@ -772,7 +772,7 @@ priv fn decision(mut plan: Plan, policy: Policy, op: Operation, k: str, resource
     compound(mut plan, branches,true)
 }
 
-priv fn template(policy: Policy, op: Operation, resource: str, context: SqlContext) -> Template fails { Problem } {
+priv fn template(policy: verdict.language.Policy, op: Operation, resource: str, context: SqlContext) -> Template fails { Problem } {
     let plan = Plan { dialect: policy.dialect,features: features(policy.dialect),context: context.clone() }
     check_limits(plan.dialect,"",context.startParameter,0)?
     let types: Vec<str> = []
@@ -815,7 +815,7 @@ priv fn template(policy: Policy, op: Operation, resource: str, context: SqlConte
             output_cast(mut plan, policy,resource)
         }
         let allow = decision(mut plan, policy,op,"allow/3",resource)?
-        if !empty(allow) && one_of(["filter","sql.enumerate"],op.kind) {
+        if !empty(allow) && verdict.language.one_of(["filter","sql.enumerate"],op.kind) {
             for r in policy.rules {
                 if r.head.name.starts_with("allow#") && r.head.args.len() == 3 && r.head.args[2].name == "_" {
                     let slot = parameter(mut plan, Origin.Domain,"${plan.output_cast}[]")
@@ -888,13 +888,13 @@ priv fn shape(op: Operation, resource: str, context: SqlContext) -> str {
 }
 
 
-priv fn binding(req: Request, policy: Policy, origin: Origin) -> Term fails { Problem } {
+priv fn binding(req: Request, policy: verdict.language.Policy, origin: Origin) -> verdict.language.Term fails { Problem } {
     let op = req.operation
     if origin is .Actor {
         return ground(op.actor)
     }
     if origin is .Action {
-        return Term { typ: "string",value: op.action.clone() }
+        return verdict.language.Term { typ: "string",value: op.action.clone() }
     }
     if origin is .Resource {
         return ground(op.resource)
@@ -910,14 +910,14 @@ priv fn binding(req: Request, policy: Policy, origin: Origin) -> Term fails { Pr
     }
     let g = req.runtimeBindings.get(name[1..name.len()]) ?? { fail .Invalid { message: "unassigned $name" } }
     let t = ground(g)
-    let declaration = policy.globals.get(name) ?? Term {}
+    let declaration = policy.globals.get(name) ?? verdict.language.Term {}
     if t.typ != declaration.typ {
         fail .Invalid { message: "wrong type for $name" }
     }
     t
 }
 
-priv fn array_binding(req: Request, origin: Origin, resource: str, cast: str, dialect: Dialect) -> str {
+priv fn array_binding(req: Request, origin: Origin, resource: str, cast: str, dialect: verdict.language.Dialect) -> str {
     let values: Vec<str> = []
     if origin is .Domain {
         let domain = if req.operation.kind == "filter" { req.operation.candidates.clone() } else { req.operation.candidateDomain.clone() }
@@ -979,11 +979,11 @@ pub fn compile(mut session: Session, req: Request) -> str fails { Problem } {
             fail .Invalid { message: "invalid proof goal" }
         }
     }
-    if !one_of(["prove","query","authorize","filter","enumerate","sql.exists","sql.enumerate"],op.kind) {
+    if !verdict.language.one_of(["prove","query","authorize","filter","enumerate","sql.exists","sql.enumerate"],op.kind) {
         fail .Invalid { message: "unknown operation" }
     }
     for name in req.runtimeBindings.keys_view() {
-        let g = session.policy.globals.get("$$name") ?? Term { name: "unknown" }
+        let g = session.policy.globals.get("$$name") ?? verdict.language.Term { name: "unknown" }
         if g.name.is_empty() {
             fail .Invalid { message: "cannot bind constant" }
         }

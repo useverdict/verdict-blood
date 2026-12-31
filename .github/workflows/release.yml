@@ -25,7 +25,7 @@ jobs:
         shell: bash
         run: |
           version=${GITHUB_REF_NAME#v}
-          for manifest in package.blood cabi/package.blood stdio/package.blood; do
+          for manifest in package.blood language/package.blood cabi/package.blood stdio/package.blood; do
             if [[ $(grep -E '^[[:space:]]*version:' "$manifest") != "    version: \"$version\"" ]]; then
               echo "::error file=$manifest::Expected version $version"
               exit 1

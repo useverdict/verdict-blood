@@ -1,0 +1,54 @@
+namespace verdict
+
+// Merge storage at union boundaries, retaining each mapping's native scan type.
+priv fn merge_physical(a: str, b: str, typ: str) -> str {
+    if a.is_empty() || a == b {
+        return b.clone()
+    }
+    native(typ)
+}
+
+priv fn infer_storage(mut policy: verdict.language.Policy) {
+    for m in policy.mappings {
+        let k = verdict.language.key(m.head)
+        let storage = policy.storage.get(k) ?? Vec.filled(m.head.args.len(),"")
+        for i in 0..storage.len() {
+            let typ = m.head.args[i].typ
+            let raw = m.physical.get_cloned(i) ?? native(typ)
+            let cast = if raw.starts_with("timestamptz:") || raw == "varchar" { native(typ) } else { raw.clone() }
+            storage.replace(i,merge_physical(storage[i],cast,typ)) ?? ""
+        }
+        policy.storage.insert(k,storage)
+    }
+    loop {
+        let changed = false
+        for r in policy.rules {
+            let k = verdict.language.key(r.head)
+            let types = policy.types.get(k) ?? []
+            let storage = policy.storage.get(k) ?? Vec.filled(r.head.args.len(),"")
+            for j in 0..r.head.args.len() {
+                let t = r.head.args[j]
+                let cast = storage[j].clone()
+                for a in r.body {
+                    if !a.op.is_empty() {
+                        continue
+                    }
+                    let cols = policy.storage.get(verdict.language.key(a)) ?? []
+                    for i in 0..cols.len() {
+                        if !cols[i].is_empty() && verdict.language.variable(t) && t.name == a.args[i].name {
+                            cast = merge_physical(cast,cols[i],types[j])
+                        }
+                    }
+                }
+                if cast != storage[j] {
+                    storage.replace(j,cast) ?? ""
+                    changed = true
+                }
+            }
+            policy.storage.insert(k,storage)
+        }
+        if !changed {
+            break
+        }
+    }
+}

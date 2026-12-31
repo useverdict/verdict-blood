@@ -9,7 +9,7 @@ priv fn native(typ: str) -> str {
     }
 }
 
-priv fn literal(mut plan: Plan, t: Term) -> Node {
+priv fn literal(mut plan: Plan, t: verdict.language.Term) -> Node {
     add(mut plan, Tree.Value(t.typ.clone(),t.value.clone(),native(t.typ)))
 }
 
@@ -43,7 +43,7 @@ priv struct Field {
 priv struct Plan {
     nodes: Vec<Tree> = [Tree.Empty]
     interned: Map<Tree,Node> = Map.new()
-    dialect: Dialect
+    dialect: verdict.language.Dialect
     features: Features
     deduction: Deduction = Deduction {}
     edges: Vec<ProofArm> = []
@@ -89,11 +89,11 @@ priv fn parameter(mut plan: Plan, origin: Origin, physical: str) -> Node {
     slot
 }
 
-priv fn scalar(mut plan: Plan, policy: Policy, t: Term, vars: Map<str,Field>, physical: str) -> Field {
-    if variable(t) || t.name == "_" {
+priv fn scalar(mut plan: Plan, policy: verdict.language.Policy, t: verdict.language.Term, vars: Map<str,Field>, physical: str) -> Field {
+    if verdict.language.variable(t) || t.name == "_" {
         return vars.get(t.name) ?? Field {}
     }
-    let value = if t.name.starts_with("$") { policy.globals.get(t.name) ?? Term {} } else { t.clone() }
+    let value = if t.name.starts_with("$") { policy.globals.get(t.name) ?? verdict.language.Term {} } else { t.clone() }
     let cast = if physical.is_empty() || physical == "integer" { native(value.typ) } else { physical.clone() }
     let expr = if value.name.is_empty() {
         add(mut plan, Tree.Value(value.typ.clone(),value.value.clone(),cast.clone()))
@@ -205,7 +205,7 @@ priv fn comparison_check(mut row: Branch, check: Node, left: Field, right: Field
     }
 }
 
-priv fn mapping_row(mut plan: Plan, policy: Policy, m: Mapping, inputs: Vec<Field>) -> Branch {
+priv fn mapping_row(mut plan: Plan, policy: verdict.language.Policy, m: verdict.language.Mapping, inputs: Vec<Field>) -> Branch {
     let row = Branch {}
     let name = alias(mut plan, m.head.name)
     row.sources.push(Scan { alias: name.clone(),body: named(mut plan, add(mut plan, Tree.Table(m.table.clone())),name) })
@@ -263,7 +263,7 @@ priv fn mapping_row(mut plan: Plan, policy: Policy, m: Mapping, inputs: Vec<Fiel
     row
 }
 
-priv fn context_row(mut plan: Plan, m: Mapping) -> Branch {
+priv fn context_row(mut plan: Plan, m: verdict.language.Mapping) -> Branch {
     let row = Branch {}
     let params: Vec<Node> = []
     let name = alias(mut plan, m.head.name)
@@ -291,14 +291,14 @@ priv fn valid_uuid(s: str) -> bool {
     s.len() == 36 && s.byte(8) == 45 && s.byte(13) == 45 && s.byte(18) == 45 && s.byte(23) == 45
 }
 
-priv fn check_compound(dialect: Dialect, count: u64) fails { Problem } {
+priv fn check_compound(dialect: verdict.language.Dialect, count: u64) fails { Problem } {
     match dialect {
         .Postgres => ()
         .Sqlite => sqlite_compound_limit(count)?
     }
 }
 
-priv fn check_limits(dialect: Dialect, sql: str, start: u64, count: u64) fails { Problem } {
+priv fn check_limits(dialect: verdict.language.Dialect, sql: str, start: u64, count: u64) fails { Problem } {
     match dialect {
         .Postgres => ()
         .Sqlite => sqlite_limits(sql,start,count)?
@@ -389,20 +389,20 @@ priv fn query_sql(mut plan: Plan, branches: Vec<Node>, types: Vec<str>, tagged: 
     compound(mut plan, branches,false)
 }
 
-priv fn output_cast(mut plan: Plan, policy: Policy, resource: str) {
+priv fn output_cast(mut plan: Plan, policy: verdict.language.Policy, resource: str) {
     if plan.features.native_uuid {
         postgres_output_cast(mut plan, policy,resource)
     }
 }
 
-priv fn array_value(dialect: Dialect, t: Term, context: bool) -> str {
+priv fn array_value(dialect: verdict.language.Dialect, t: verdict.language.Term, context: bool) -> str {
     match dialect {
         .Postgres => if context && t.typ == "boolean" { t.value.clone() } else { std.json.encode(t.value) }
         .Sqlite => sqlite_json_value(t)
     }
 }
 
-priv fn array_parameter(dialect: Dialect, mut kind: str, value: str) -> str {
+priv fn array_parameter(dialect: verdict.language.Dialect, mut kind: str, value: str) -> str {
     match dialect {
         .Postgres => value.clone()
         .Sqlite => {

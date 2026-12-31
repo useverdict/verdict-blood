@@ -1,0 +1,548 @@
+namespace verdict.language
+
+@derive(Copy)
+pub enum Dialect {
+    Postgres
+    Sqlite
+}
+
+pub enum Problem {
+    Invalid { message: str }
+}
+
+pub struct Term {
+    pub name: str = ""
+    pub typ: str = ""
+    pub value: str = ""
+    pub literal: bool = false
+}
+
+pub struct Atom {
+    pub name: str
+    pub args: Vec<Term>
+    pub neg: bool = false
+    pub op: str = ""
+    pub choices: Vec<Term> = []
+}
+
+pub struct Rule {
+    pub head: Atom
+    pub body: Vec<Atom>
+}
+
+pub struct Mapping {
+    pub head: Atom
+    pub table: str = ""
+    pub columns: Vec<str> = []
+    pub physical: Vec<str> = []
+    pub context: bool = false
+    pub indexed: Vec<str> = []
+    pub filter_types: Map<str,str> = Map.new()
+    pub join_key: u64 = 0
+    pub filters: Vec<Vec<Atom>> = []
+}
+
+pub struct Policy {
+    pub schema: bool = false
+    pub profile: str = "authorization"
+    pub dialect: Dialect = .Postgres
+    pub globals: Map<str, Term> = Map.new()
+    pub rules: Vec<Rule> = []
+    pub mappings: Vec<Mapping> = []
+    pub graph: Map<str, Vec<str>> = Map.new()
+    pub types: Map<str, Vec<str>> = Map.new()
+    pub storage: Map<str, Vec<str>> = Map.new()
+    pub variants: Map<str,Vec<str>> = Map.new()
+}
+
+pub fn key(a: Atom) -> str {
+    "${a.name}/${a.args.len()}"
+}
+
+pub fn one_of(items: Vec<str>, s: str) -> bool {
+    items.contains(s)
+}
+
+priv fn byte_in(items: Vec<u8>, b: u8) -> bool {
+    items.contains(b)
+}
+
+pub fn entity(s: str) -> bool {
+    !s.is_empty() && std.text.is_ascii_upper(s.byte(0))
+}
+
+pub fn valid_type(s: str) -> bool {
+    if entity(s) {
+        return !one_of(["Int","Integer","Number","String","Boolean","Bool"],s)
+    }
+    one_of(["int","boolean","string","timestamptz"],s)
+}
+
+pub fn identifier(s: str) -> bool {
+    !s.is_empty() && std.text.is_ascii_lower(s.byte(0)) && !one_of(["if","and","or","not","true","false"],s)
+}
+
+priv fn lex(source: str) -> Vec<str> fails { Problem } {
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    while i < source.len() {
+        let start = i
+        let b = source.byte(i)
+        i += 1
+        if std.text.is_ascii_space(b) {
+            continue
+        }
+        if b == 47 && i < source.len() && source.byte(i) == 47 {
+            while i < source.len() && source.byte(i) != 10 {
+                i += 1
+            }
+            continue
+        }
+        if b == 34 {
+            while i < source.len() && source.byte(i) != 34 {
+                if source.byte(i) == 92 {
+                    i += 1
+                    if i >= source.len() || !byte_in([34,92,110,114,116],source.byte(i)) {
+                        fail .Invalid { message: "invalid escape" }
+                    }
+                } else if source.byte(i) < 32 {
+                    fail .Invalid { message: "control character" }
+                }
+                i += 1
+            }
+            if i == source.len() {
+                fail .Invalid { message: "unterminated string" }
+            }
+            i += 1
+        } else if std.text.is_ascii_alpha(b) || b == 95 || b == 36 {
+            while i < source.len() && (std.text.is_ascii_alnum(source.byte(i)) || source.byte(i) == 95) {
+                i += 1
+            }
+        } else if std.text.is_ascii_digit(b) || b == 45 {
+            while i < source.len() && std.text.is_ascii_digit(source.byte(i)) {
+                i += 1
+            }
+        } else if b == 60 || b == 62 || b == 33 || b == 61 {
+            if i < source.len() && source.byte(i) == 61 {
+                i += 1
+            }
+        } else if !byte_in([40,41,44,46,58,59,64,123,125],b) {
+            fail .Invalid { message: "unexpected character" }
+        }
+        tokens.push(source[start..i].clone())
+    }
+    tokens
+}
+
+priv struct Parser {
+    tokens: Vec<str>
+    pos: u64 = 0
+    fresh: u64 = 0
+    attributes: Vec<Atom> = []
+}
+
+priv fn peek(p: Parser) -> str {
+    p.tokens.get_cloned(p.pos) ?? ""
+}
+
+priv fn next(mut p: Parser) -> str fails { Problem } {
+    let s = peek(p)
+    if s.is_empty() {
+        fail .Invalid { message: "unexpected end of policy" }
+    }
+    p.pos += 1
+    s
+}
+
+priv fn accept(mut p: Parser, s: str) -> bool {
+    if peek(p) != s {
+        return false
+    }
+    p.pos += 1
+    true
+}
+
+priv fn expect(mut p: Parser, s: str) fails { Problem } {
+    if !accept(mut p,s) {
+        fail .Invalid { message: "expected $s near ${peek(p)}" }
+    }
+}
+
+priv fn unquote(s: str) -> str fails { Problem } {
+    if !s.starts_with("\"") {
+        fail .Invalid { message: "expected quoted string" }
+    }
+    std.json.decode<str>(s) ?? { fail .Invalid { message: "invalid string" } }
+}
+
+priv fn term(mut p: Parser, declaration: bool) -> Term fails { Problem } {
+    let s = next(mut p)?
+    if s.starts_with("\"") {
+        return Term { literal: true,typ: "string", value: unquote(s)? }
+    }
+    if s == "true" || s == "false" {
+        return Term { literal: true,typ: "boolean", value: s }
+    }
+    if std.text.is_ascii_digit(s.byte(0)) || s.starts_with("-") {
+        let n = std.num.parse_i64(s) ?? { fail .Invalid { message: "invalid i64" } }
+        return Term { literal: true,typ: "int", value: "$n" }
+    }
+    if valid_type(s) && declaration && peek(p) != ":" {
+        return Term { typ: s }
+    }
+    if entity(s) && valid_type(s) {
+        expect(mut p,":")?
+        let v = next(mut p)?
+        if v.starts_with("\"") {
+            return Term { literal: true,typ: s, value: unquote(v)? }
+        }
+        if v == "-" || (!std.text.is_ascii_alnum(v.byte(0)) && !v.starts_with("-") && !v.starts_with("_")) {
+            fail .Invalid { message: "invalid identity" }
+        }
+        return Term { literal: true,typ: s, value: v }
+    }
+    if s.starts_with("$") && identifier(s[1..s.len()]) {
+        return Term { name: s }
+    }
+    if (!identifier(s) && s != "_") || one_of(["integer","number","bool"],s) {
+        fail .Invalid { message: "invalid term $s" }
+    }
+    let typ = ""
+    if accept(mut p,":") {
+        typ = next(mut p)?
+        if !valid_type(typ) {
+            fail .Invalid { message: "invalid qualifier" }
+        }
+    }
+    let variable = Term { name: s.clone(), typ: typ }
+    if s != "_" && accept(mut p,".") {
+        let attr = next(mut p)?
+        if !identifier(attr) {
+            fail .Invalid { message: "invalid attribute" }
+        }
+        p.fresh += 1
+        let result = Term { name: "#${p.fresh}" }
+        p.attributes.push(Atom { name: "has_attribute", args: [variable,Term { typ: "string",value: attr },result.clone()] })
+        return result
+    }
+    variable
+}
+
+priv fn atom(mut p: Parser, name: str, declaration: bool) -> Atom fails { Problem } {
+    if !identifier(name) {
+        fail .Invalid { message: "invalid predicate $name" }
+    }
+    expect(mut p,"(")?
+    let args: Vec<Term> = []
+    loop {
+        args.push(term(mut p,declaration)?)
+        if !accept(mut p,",") {
+            break
+        }
+    }
+    expect(mut p,")")?
+    if args.len() > 3 {
+        fail .Invalid { message: "excess arity" }
+    }
+    Atom { name: name.clone(), args: args }
+}
+
+priv fn comparison(name: str) -> str {
+    match name {
+        "eq" => "="
+        "neq" => "!="
+        "lt" => "<"
+        "lte" => "<="
+        "gt" => ">"
+        "gte" => ">="
+        _ => ""
+    }
+}
+
+priv fn condition(mut p: Parser, filter: bool, depth: u64) -> Vec<Vec<Atom>> fails { Problem } {
+    if depth > 64 {
+        fail .Invalid { message: "excess nesting" }
+    }
+    let branches: Vec<Vec<Atom>> = []
+    let product: Vec<Vec<Atom>> = [[]]
+    loop {
+        let neg = false
+        while accept(mut p,"not") {
+            neg = !neg
+        }
+        let alternatives: Vec<Vec<Atom>> = []
+        if accept(mut p,"(") {
+            if neg {
+                fail .Invalid { message: "negated compound" }
+            }
+            alternatives = condition(mut p,filter,depth+1)?
+            expect(mut p,")")?
+        } else {
+            let a = Atom { name: "",args: [] }
+            if filter {
+                let col = next(mut p)?
+                if !col.starts_with("\"") && !std.text.is_ascii_alpha(col.byte(0)) && !col.starts_with("_") {
+                    fail .Invalid { message: "invalid filter column" }
+                }
+                let op = next(mut p)?
+                if neg || !one_of(["==","!=","<",">","<=",">="],op) {
+                    fail .Invalid { message: "invalid row filter" }
+                }
+                let right = if accept(mut p,"null") { Term { typ: "null" } } else { term(mut p,false)? }
+                let column = if col.starts_with("\"") { unquote(col)? } else { col.clone() }
+                a = Atom { name: column,op: op,args: [right] }
+            } else if (p.tokens.get_cloned(p.pos+1) ?? "") == "(" {
+                let name = next(mut p)?
+                a = atom(mut p,name,false)?
+                a.op = comparison(name)
+                a.neg = neg
+            } else {
+                let left = term(mut p,false)?
+                let op = next(mut p)?
+                if !one_of(["=","!=","<",">","<=",">="],op) {
+                    fail .Invalid { message: "expected comparison" }
+                }
+                a = Atom { name: "",op: op,args: [left,term(mut p,false)?],neg: neg }
+            }
+            if !filter && !a.op.is_empty() && (neg || a.args.len() != 2 || a.args[0].name == "_" || a.args[1].name == "_") {
+                fail .Invalid { message: "invalid comparison" }
+            }
+            let clause = std.mem.take(mut p.attributes)
+            clause.push(a)
+            alternatives.push(clause)
+        }
+        let combined: Vec<Vec<Atom>> = []
+        for left in product {
+            for right in alternatives {
+                if combined.len() >= 4096 {
+                    fail .Invalid { message: "too many alternatives" }
+                }
+                let clause = left.clone()
+                for item in right {
+                    clause.push(item.clone())
+                }
+                combined.push(clause)
+            }
+        }
+        product = combined
+        if accept(mut p,"and") {
+            continue
+        }
+        for clause in product {
+            branches.push(clause.clone())
+        }
+        if !accept(mut p,"or") {
+            break
+        }
+        product = [[]]
+    }
+    branches
+}
+
+priv fn compatible(typ: str, physical: str) -> bool {
+    if typ == "int" {
+        return one_of(["integer","bigint","timestamptz:s","timestamptz:ms"],physical)
+    }
+    if typ == "boolean" || typ == "timestamptz" {
+        return typ == physical
+    }
+    one_of(["text","varchar","uuid"],physical)
+}
+
+priv fn mapping(mut p: Parser, mut policy: Policy, context: bool, table: bool) fails { Problem } {
+    let m = Mapping { head: Atom { name: "", args: [] }, context: context }
+    if table {
+        expect(mut p,"(")?
+        m.table = unquote(next(mut p)?)?
+        if m.table.is_empty() {
+            fail .Invalid { message: "empty table name" }
+        }
+        while accept(mut p,",") {
+            let col = next(mut p)?
+            m.columns.push(if col.starts_with("\"") { unquote(col)? } else { col.clone() })
+            expect(mut p,":")?
+            m.physical.push(unquote(next(mut p)?)?)
+        }
+        expect(mut p,")")?
+        if accept(mut p,"@") {
+            expect(mut p,"where")?
+            expect(mut p,"(")?
+            m.filters = condition(mut p,true,0)?
+            expect(mut p,")")?
+        }
+    }
+    expect(mut p,"declare")?
+    m.head = atom(mut p,next(mut p)?,true)?
+    if table && m.columns.len() != m.head.args.len() {
+        fail .Invalid { message: "mapping arity" }
+    }
+    for i in 0..m.head.args.len() {
+        let t = m.head.args[i]
+        if (!t.name.is_empty() && t.typ.is_empty()) || (table && !compatible(t.typ,m.physical[i])) {
+            fail .Invalid { message: "invalid declaration" }
+        }
+    }
+    policy.mappings.push(m)
+}
+
+/// Select the profile and optional validation rules for a policy.
+pub struct ParseOptions {
+    pub profile: str = "authorization"
+    /// Register undeclared body predicates as facts with untyped positions.
+    pub synthesize_undeclared_facts: bool = false
+    /// Allow stratified negation of derived predicates in authorization policies.
+    pub unrestricted_negation: bool = false
+}
+
+/// Parse with strict validation. An empty profile lets the source select its profile.
+pub fn parse(source: str, profile: str) -> Policy fails { Problem } {
+    parse_policy(source, ParseOptions { profile: profile.clone() })?
+}
+
+/// Parse and validate a policy, including predicate dependencies and logical types.
+pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Policy fails { Problem } {
+    let profile = options.profile
+    let p = Parser { tokens: lex(source)? }
+    let policy = Policy {}
+    let has_database = false
+    if profile == "general" {
+        policy.profile = profile.clone()
+    } else if !profile.is_empty() && profile != "authorization" {
+        fail .Invalid { message: "unknown profile" }
+    }
+    let explicit = false
+    let facts: Set<str> = Set.new()
+    while !peek(p).is_empty() {
+        let name = next(mut p)?
+        if name == "@" {
+            let directive = next(mut p)?
+            if directive == "database" || directive == "profile" {
+                expect(mut p,"(")?
+                let value = unquote(next(mut p)?)?
+                expect(mut p,")")?
+                if directive == "database" {
+                    if has_database || !one_of(["postgres","sqlite"],value) {
+                        fail .Invalid { message: "invalid database" }
+                    }
+                    has_database = true
+                    policy.dialect = if value == "sqlite" { .Sqlite } else { .Postgres }
+                } else {
+                    if explicit || !one_of(["authorization","general"],value) || (!profile.is_empty() && profile != value) {
+                        fail .Invalid { message: "profile mismatch" }
+                    }
+                    explicit = true
+                    policy.profile = value
+                }
+                continue
+            }
+            if directive != "table" && directive != "context" {
+                fail .Invalid { message: "unexpected directive" }
+            }
+            mapping(mut p,mut policy,directive == "context",directive == "table")?
+        } else if (name == "declare" || name == "const") && peek(p).starts_with("$") {
+            let global = next(mut p)?
+            if !identifier(global[1..global.len()]) || policy.globals.contains(global) {
+                fail .Invalid { message: "invalid global" }
+            }
+            let t = Term {}
+            if name == "declare" {
+                expect(mut p,":")?
+                t.typ = next(mut p)?
+                t.name = global.clone()
+            } else {
+                expect(mut p,"=")?
+                t = term(mut p,false)?
+            }
+            if !valid_type(t.typ) || (name == "const" && !t.name.is_empty()) {
+                fail .Invalid { message: "invalid global type" }
+            }
+            policy.globals.insert(global,t)
+        } else if name == "declare" && peek(p) != "(" {
+            p.pos -= 1
+            mapping(mut p,mut policy,false,false)?
+        } else if one_of(["test","invariant","assume"],name) && peek(p) != "(" {
+            let nesting: u64 = 0
+            loop {
+                let token = next(mut p)?
+                if token == "{" {
+                    nesting += 1
+                } else if token == "}" && nesting > 0 {
+                    nesting -= 1
+                    if nesting == 0 {
+                        break
+                    }
+                } else if token == ";" && nesting == 0 && name == "assume" {
+                    break
+                }
+            }
+        } else {
+            let pred = name.clone()
+            if accept(mut p,":") {
+                if !identifier(name) {
+                    fail .Invalid { message: "invalid label" }
+                }
+                pred = next(mut p)?
+            }
+            let head = atom(mut p,pred,false)?
+            if !p.attributes.is_empty() {
+                fail .Invalid { message: "attribute in head" }
+            }
+            if accept(mut p,"if") {
+                let clauses = condition(mut p,false,0)?
+                for clause in combine_choices(clauses) {
+                    policy.rules.push(Rule { head: head.clone(),body: clause.clone() })
+                }
+            } else {
+                let fact = key(head)
+                for t in head.args {
+                    if !t.name.is_empty() {
+                        fail .Invalid { message: "non-ground fact" }
+                    }
+                    fact.push("${t.typ}:${std.json.encode(t.value)}")
+                }
+                if !facts.insert(fact) {
+                    fail .Invalid { message: "duplicate fact" }
+                }
+                policy.rules.push(Rule { head: head, body: [] })
+            }
+        }
+        if peek(p) == ";" {
+            p.pos += 1
+        }
+    }
+    validate(mut policy,options)?
+    policy
+}
+
+// Factor literal disjunctions before expanding joins or recursive walks.
+priv fn combine_choices(clauses: Vec<Vec<Atom>>) -> Vec<Vec<Atom>> {
+    let result: Vec<Vec<Atom>> = []
+    let positions: Map<str,u64> = Map.new()
+    for clause in clauses {
+        let last = clause[clause.len()-1]
+        if last.op != "=" || !variable(last.args[0]) || !last.args[1].literal {
+            result.push(clause.clone())
+            continue
+        }
+        let parts: Vec<str> = []
+        for a in clause {
+            parts.push("${a.name}:${a.op}:${a.neg}")
+            for t in a.args {
+                parts.push("${t.name}:${t.typ}:${std.json.encode(t.value)}")
+            }
+        }
+        parts.pop() ?? ""
+        let id = std.json.encode(parts)
+        if positions.lookup(id) is .Some(index) {
+            let prior = result[index].clone()
+            let atom = prior[prior.len()-1].clone()
+            atom.choices.push(last.args[1].clone())
+            prior.replace(prior.len()-1,atom) ?? { continue }
+            result.replace(index,prior) ?? { continue }
+        } else {
+            positions.insert(id,result.len())
+            result.push(clause.clone())
+        }
+    }
+    result
+}
