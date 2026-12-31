@@ -62,7 +62,7 @@ jobs:
             echo "::error::Tag $tag already exists"
             exit 1
           fi
-          for manifest in package.blood cabi/package.blood stdio/package.blood; do
+          for manifest in package.blood language/package.blood cabi/package.blood stdio/package.blood; do
             sed -i "s/^    version: \"[^\"]*\"$/    version: \"$VERSION\"/" "$manifest"
             if git diff --quiet -- "$manifest" || ! grep -Fxq "    version: \"$VERSION\"" "$manifest"; then
               echo "::error file=$manifest::Expected a version change to $VERSION"

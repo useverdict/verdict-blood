@@ -3,7 +3,7 @@ namespace verdict
 priv struct Writer {
     nodes: Vec<Tree>
     out: std.bytes.Bytes
-    dialect: Dialect
+    dialect: verdict.language.Dialect
     start: u64
     params: Vec<Parameter>
     order: Vec<u64> = []
@@ -108,7 +108,7 @@ priv fn render(mut w: Writer, node: Node, inline: bool) {
         .Truth(value) => w.out.push_str(if value { "TRUE" } else { "FALSE" })
         .Bind(index) => bind(mut w,index)
         .Value(typ,value,cast) => {
-            let t = Term { typ: typ.clone(),value: value.clone() }
+            let t = verdict.language.Term { typ: typ.clone(),value: value.clone() }
             if pg {
                 w.out.push_str(postgres_scalar(t,cast))
                 if cast == "json" {

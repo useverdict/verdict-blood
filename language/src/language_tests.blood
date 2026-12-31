@@ -1,0 +1,57 @@
+namespace verdict.language
+
+priv fn rejection(source: str, options: ParseOptions) -> str {
+    let _policy = parse_policy(source,options) catch {
+        Problem.Invalid { message } => { return message.clone() }
+    }
+    ""
+}
+
+test "default parsing requires declared predicates and restricts derived negation" {
+    let missing = "p(x) if unknown(x);"
+    let derived = "p(1); q(x) if p(x); r(x) if p(x) and not q(x);"
+    assert (try parse(missing,"")).is_err()
+    assert (try parse(derived,"authorization")).is_err()
+    assert rejection(missing,ParseOptions {}) == "unknown predicate unknown/1"
+    assert rejection(derived,ParseOptions {}) == "negation requires facts"
+    assert (try parse_policy(missing)).is_err()
+}
+
+test "synthesize undeclared facts" {
+    let source = "role(u,r) if member(u,r); role(u,r) if role(u,s) and inherits(s,r); allow(u,a,d) if role(u,r) and grant(r,a,d) and not suspended(u);"
+    let policy = parse_policy(source,ParseOptions { synthesize_undeclared_facts: true })?
+    for k in ["member/2","inherits/2","grant/3","suspended/1"] {
+        assert policy.graph.contains(k)
+        assert (policy.graph.get(k) ?? []).is_empty()
+    }
+    assert (policy.types.get("suspended/1") ?? []) == [""]
+    assert (policy.types.get("member/2") ?? []) == ["",""]
+    assert (policy.types.get("grant/3") ?? []) == ["","",""]
+    assert (policy.graph.get("role/2") ?? []).contains("role/2")
+}
+
+test "synthesis preserves declared types and forward references" {
+    let policy = parse_policy("p(x) if q(x) and eq(x,1); q(x) if known(x); declare known(int);",ParseOptions { synthesize_undeclared_facts: true })?
+    assert (policy.types.get("q/1") ?? []) == ["int"]
+    assert !policy.graph.contains("eq/2")
+}
+
+test "synthesis preserves authorization and binding checks" {
+    let options = ParseOptions { synthesize_undeclared_facts: true }
+    assert rejection("authorize(x) if p(x);",options) == "reserved authorize"
+    for name in ["authorize","allow","deny"] {
+        assert rejection("p(x) if $name(x);",options) == "terminal predicate"
+    }
+    assert rejection("p(x) if q(x) and not missing(y);",options) == "unbound variable y"
+    assert rejection("p(y) if q(x);",options) == "unbound head y"
+}
+
+test "stratified derived negation" {
+    let options = ParseOptions { unrestricted_negation: true }
+    let result = try parse_policy("p(1); q(x) if p(x); r(x) if p(x) and not q(x);",options)
+    assert result.is_ok()
+    assert rejection("p(1); q(x) if p(x) and not r(x); r(x) if q(x);",options) == "negative cycle"
+    assert rejection("p(1); q(x) if p(x) and not (p(x) or p(x));",options) == "negated compound"
+    assert rejection("p(1); q(x) if p(x) and not p(y);",options) == "unbound variable y"
+    assert rejection("p(x) if absent(x);",options) == "unknown predicate absent/1"
+}

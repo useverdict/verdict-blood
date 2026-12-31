@@ -36,21 +36,21 @@ priv fn sorted_names(names: Set<str>) -> Vec<str> {
     items
 }
 
-priv fn collect_entities(atom: Atom, mut entities: Set<str>) {
+priv fn collect_entities(atom: verdict.language.Atom, mut entities: Set<str>) {
     for term in atom.args {
-        if entity(term.typ) {
+        if verdict.language.entity(term.typ) {
             entities.insert(term.typ.clone())
         }
     }
     for term in atom.choices {
-        if entity(term.typ) {
+        if verdict.language.entity(term.typ) {
             entities.insert(term.typ.clone())
         }
     }
 }
 
 // Capture public names before specialization assigns internal variant names.
-priv fn metadata(policy: Policy) -> str {
+priv fn metadata(policy: verdict.language.Policy) -> str {
     let tables: Vec<str> = []
     let contexts: Vec<str> = []
     let globals: Vec<str> = []
@@ -62,8 +62,8 @@ priv fn metadata(policy: Policy) -> str {
         predicates.insert("authorize")
     }
     for name in policy.globals.keys_view() {
-        let binding = policy.globals.get(name) ?? Term {}
-        if entity(binding.typ) {
+        let binding = policy.globals.get(name) ?? verdict.language.Term {}
+        if verdict.language.entity(binding.typ) {
             entities.insert(binding.typ.clone())
         }
         if !binding.name.is_empty() {
@@ -95,10 +95,10 @@ priv fn metadata(policy: Policy) -> str {
         for atom in rule.body {
             collect_entities(atom,mut entities)
         }
-        if authorization && head.args.len() == 3 && one_of(["allow","deny"],head.name) {
+        if authorization && head.args.len() == 3 && verdict.language.one_of(["allow","deny"],head.name) {
             let action = head.args[1].clone()
             if action.name.starts_with("$") {
-                action = policy.globals.get(action.name) ?? Term {}
+                action = policy.globals.get(action.name) ?? verdict.language.Term {}
             }
             if action.typ == "string" && action.name.is_empty() {
                 actions.insert(action.value.clone())

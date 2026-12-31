@@ -1,6 +1,6 @@
 namespace verdict
 
-priv fn postgres_literal(t: Term) -> str {
+priv fn postgres_literal(t: verdict.language.Term) -> str {
     if t.typ == "boolean" {
         return t.value.clone()
     }
@@ -45,7 +45,7 @@ priv fn postgres_predicate(mut plan: Plan, left: Field, op: str, right: Field) -
     add(mut plan, Tree.Compare(left.expr,op.clone(),right.expr,collate))
 }
 
-priv fn postgres_scalar(value: Term, cast: str) -> str {
+priv fn postgres_scalar(value: verdict.language.Term, cast: str) -> str {
     let sql = postgres_literal(value)
     if cast == "uuid" {
         if !valid_uuid(value.value) {
@@ -67,7 +67,7 @@ priv fn postgres_column(mut plan: Plan, mut v: Field, col: Node, physical: str) 
     }
 }
 
-priv fn postgres_context(mut plan: Plan, mut row: Branch, m: Mapping, params: Vec<Node>, name: str) {
+priv fn postgres_context(mut plan: Plan, mut row: Branch, m: verdict.language.Mapping, params: Vec<Node>, name: str) {
     let cols: Vec<str> = []
     for i in 0..params.len() {
         let typ = m.head.args[i].typ
@@ -79,7 +79,7 @@ priv fn postgres_context(mut plan: Plan, mut row: Branch, m: Mapping, params: Ve
     row.sources.push(Scan { alias: name.clone(),body: add(mut plan, Tree.Unnest(params.clone(),cols,name.clone())) })
 }
 
-priv fn postgres_output_cast(mut plan: Plan, policy: Policy, resource: str) {
+priv fn postgres_output_cast(mut plan: Plan, policy: verdict.language.Policy, resource: str) {
     // Wildcard denies have no resource storage type. Keep the native
     // type of the grant projection when every grant uses UUIDs.
     let native_output = ""

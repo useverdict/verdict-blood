@@ -179,19 +179,19 @@ priv fn proof_step(fact: std.json.Value) -> str fails { Problem } {
         }
         let raw = value.as_str() ?? value.encode()
         let encoded = std.json.encode(raw)
-        if one_of(["boolean","bool"],typ) {
-            if !one_of(["true","false","1","0"],raw) {
+        if verdict.language.one_of(["boolean","bool"],typ) {
+            if !verdict.language.one_of(["true","false","1","0"],raw) {
                 fail .Invalid { message: "invalid boolean" }
             }
             let truth = raw == "true" || raw == "1"
             terms.push("{\"kind\":\"bool\",\"value\":$truth}")
-        } else if one_of(["int","integer","bigint"],typ) {
+        } else if verdict.language.one_of(["int","integer","bigint"],typ) {
             let _number = std.num.parse_i64(raw) catch {
                 std.Malformed {} => { fail .Invalid { message: "invalid integer" } }
                 std.Overflow {} => { fail .Invalid { message: "integer out of range" } }
             }
             terms.push("{\"kind\":\"int\",\"value\":$encoded}")
-        } else if one_of(["string","text"],typ) {
+        } else if verdict.language.one_of(["string","text"],typ) {
             terms.push("{\"kind\":\"string\",\"value\":$encoded}")
         } else if typ == "timestamptz" {
             let time = std.time.parse_rfc3339(raw) catch { std.Malformed {} => { fail .Invalid { message: "invalid timestamp" } } }

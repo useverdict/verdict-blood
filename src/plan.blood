@@ -13,7 +13,7 @@ priv struct Features {
     restrict_filter: bool = false
 }
 
-priv fn features(dialect: Dialect) -> Features {
+priv fn features(dialect: verdict.language.Dialect) -> Features {
     match dialect {
         .Postgres => Features { native_uuid: true,array_inputs: true,lateral_steps: true,epoch_columns: true }
         .Sqlite => Features { index_ranges: true,column_affinity: true,distinct_compound: true,wrap_difference: true,restrict_filter: true }

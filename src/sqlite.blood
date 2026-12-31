@@ -1,6 +1,6 @@
 namespace verdict
 
-priv fn sqlite_literal(t: Term) -> str {
+priv fn sqlite_literal(t: verdict.language.Term) -> str {
     if t.typ == "boolean" {
         return if t.value == "true" { "1" } else { "0" }
     }
@@ -11,13 +11,13 @@ priv fn sqlite_literal(t: Term) -> str {
 }
 
 priv fn sqlite_collation(physical: str) -> str {
-    if one_of(["text","varchar","uuid","timestamptz"],physical) {
+    if verdict.language.one_of(["text","varchar","uuid","timestamptz"],physical) {
         return " COLLATE BINARY"
     }
     ""
 }
 
-priv fn sqlite_json_value(t: Term) -> str {
+priv fn sqlite_json_value(t: verdict.language.Term) -> str {
     if t.typ == "int" || t.typ == "boolean" {
         return t.value.clone()
     }
@@ -32,23 +32,23 @@ priv fn sqlite_limits(sql: str, start: u64, count: u64) fails { Problem } {
 
 // When a seed has no lookup value, prefer the index used by a later join
 // on the same relation, including the edge lookup in a recursive step.
-priv fn sqlite_join_key(rules: Vec<Rule>, relation: str) -> u64 {
+priv fn sqlite_join_key(rules: Vec<verdict.language.Rule>, relation: str) -> u64 {
     let preferred: u64 = 0
     let found = false
     for r in rules {
         let recursive = false
         for b in r.body {
-            if b.op.is_empty() && key(b) == key(r.head) {
+            if b.op.is_empty() && verdict.language.key(b) == verdict.language.key(r.head) {
                 recursive = true
             }
         }
         for a in r.body {
-            if a.op != "" || key(a) != relation {
+            if a.op != "" || verdict.language.key(a) != relation {
                 continue
             }
             for i in 0..a.args.len() {
                 let t = a.args[i]
-                if !variable(t) {
+                if !verdict.language.variable(t) {
                     continue
                 }
                 let uses: u64 = 0
@@ -74,7 +74,7 @@ priv fn sqlite_join_key(rules: Vec<Rule>, relation: str) -> u64 {
     preferred
 }
 
-priv fn sqlite_range_key(m: Mapping, inputs: Vec<Field>) -> str {
+priv fn sqlite_range_key(m: verdict.language.Mapping, inputs: Vec<Field>) -> str {
     let fallback = ""
     let preferred = ""
     let joined = ""
@@ -112,7 +112,7 @@ priv fn sqlite_compound_limit(count: u64) fails { Problem } {
 }
 
 // Keep the two independently bounded compounds separate across EXCEPT.
-priv fn sqlite_schema(mut m: Mapping, tables: Vec<Table>) fails { Problem } {
+priv fn sqlite_schema(mut m: verdict.language.Mapping, tables: Vec<Table>) fails { Problem } {
     for table in tables {
         if table.tableName != m.table {
             continue
@@ -139,14 +139,14 @@ priv fn sqlite_schema(mut m: Mapping, tables: Vec<Table>) fails { Problem } {
     for i in 0..m.columns.len() {
         let typ = m.filter_types.get(m.columns[i]) ?? ""
         let logical = m.head.args[i].typ
-        if !typ.is_empty() && typ != logical && !(typ == "string" && entity(logical)) {
+        if !typ.is_empty() && typ != logical && !(typ == "string" && verdict.language.entity(logical)) {
             fail .Invalid { message: "incompatible SQLite column ${m.columns[i]}" }
         }
     }
 }
 
 // Compare logical types before SQLite can apply the column's affinity.
-priv fn sqlite_filter(mut plan: Plan, m: Mapping, name: str, col: Node, op: str, value: Field) -> Node {
+priv fn sqlite_filter(mut plan: Plan, m: verdict.language.Mapping, name: str, col: Node, op: str, value: Field) -> Node {
     let typ = m.filter_types.get(name) ?? value.typ.clone()
     if typ != value.typ {
         return if op == "!=" { add(mut plan, Tree.IsNull(col,true)) } else { add(mut plan, Tree.Truth(false)) }
@@ -154,7 +154,7 @@ priv fn sqlite_filter(mut plan: Plan, m: Mapping, name: str, col: Node, op: str,
     add(mut plan, Tree.Compare(col,op.clone(),value.expr,value.physical.clone()))
 }
 
-priv fn sqlite_mapping(mut row: Branch, m: Mapping, inputs: Vec<Field>, name: str) -> str {
+priv fn sqlite_mapping(mut row: Branch, m: verdict.language.Mapping, inputs: Vec<Field>, name: str) -> str {
     if !m.indexed.is_empty() {
         // An independently constrained index stays usable on either side.
         let independent = false
@@ -170,7 +170,7 @@ priv fn sqlite_mapping(mut row: Branch, m: Mapping, inputs: Vec<Field>, name: st
     sqlite_range_key(m,inputs)
 }
 
-priv fn sqlite_context(mut plan: Plan, mut row: Branch, m: Mapping, params: Vec<Node>, serial: u64) {
+priv fn sqlite_context(mut plan: Plan, mut row: Branch, m: verdict.language.Mapping, params: Vec<Node>, serial: u64) {
     let name = if serial == 1 { "j" } else { "ctx${serial}_j" }
     for i in 0..params.len() {
         let typ = m.head.args[i].typ

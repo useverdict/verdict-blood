@@ -1,0 +1,6 @@
+Package {
+    name: "verdict.language"
+    version: "0.0.2"
+    src: "src"
+    caps: []
+}

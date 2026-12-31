@@ -32,6 +32,7 @@ This repository implements **only the standalone `.vd` -> SQL compiler**:
 
 ## Blood workspace
 
+The `language/` package (`verdict.language`) parses and validates `.vd` policies with `caps: []`.
 The root package `verdict` compiles policies with `caps: []`. The `stdio/` package
 (`verdict.stdio`) handles NDJSON over stdio. The `cabi/` package (`verdict.cabi`)
 exports the C and WebAssembly ABI.

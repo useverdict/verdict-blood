@@ -31,7 +31,7 @@ priv fn proof_reference(mut plan: Plan, name: str, fields: Vec<Field>, tag: str)
         parts.push(number(mut plan, tag))
     }
     for field in fields {
-        if field.physical == "text" && (field.typ == "string" || entity(field.typ)) {
+        if field.physical == "text" && (field.typ == "string" || verdict.language.entity(field.typ)) {
             parts.push(field.expr)
         } else {
             parts.push(add(mut plan, Tree.Serialize(field.expr)))
@@ -84,7 +84,7 @@ priv fn proof_walk(mut plan: Plan, name: str, rules: Vec<ProofEdge>, schema: boo
 }
 
 // Share one bind per goal position across compatible alternatives.
-priv fn proof_variants(policy: Policy, op: Operation, name: str, mut casts: Vec<str>) -> Vec<str> {
+priv fn proof_variants(policy: verdict.language.Policy, op: Operation, name: str, mut casts: Vec<str>) -> Vec<str> {
     let arity = op.terms.len()
     let variants = policy.variants.get("$name/$arity") ?? []
     let keys: Vec<str> = []
@@ -110,7 +110,7 @@ priv fn proof_variants(policy: Policy, op: Operation, name: str, mut casts: Vec<
     keys
 }
 
-priv fn proof_goal(mut plan: Plan, policy: Policy, op: Operation, keys: Vec<str>, casts: Vec<str>, authorize: bool, denied: bool) -> Node fails { Problem } {
+priv fn proof_goal(mut plan: Plan, policy: verdict.language.Policy, op: Operation, keys: Vec<str>, casts: Vec<str>, authorize: bool, denied: bool) -> Node fails { Problem } {
     let branches: Vec<Node> = []
     for k in keys {
         let inputs: Vec<Field> = []
@@ -144,7 +144,7 @@ priv fn proof_goal(mut plan: Plan, policy: Policy, op: Operation, keys: Vec<str>
                     }
                 }
                 plan.proof_graph.insert(name.clone(),dependencies)
-                plan.proof_candidates.push(closure(plan.proof_graph,name))
+                plan.proof_candidates.push(verdict.language.closure(plan.proof_graph,name))
                 branches.push(limited)
             }
         }
@@ -172,7 +172,7 @@ priv fn proof_columns(mut plan: Plan, premises: Node) -> Vec<Node> {
     [named(mut plan, add(mut plan, Tree.Null("")),"vertex"),named(mut plan, premises,"premises"),named(mut plan, add(mut plan, Tree.Null("")),"candidate")]
 }
 
-priv fn proof_template(policy: Policy, op: Operation, context: SqlContext) -> Template fails { Problem } {
+priv fn proof_template(policy: verdict.language.Policy, op: Operation, context: SqlContext) -> Template fails { Problem } {
     let plan = Plan { context: context.clone(),deduction: Deduction { proof: true },dialect: policy.dialect,features: features(policy.dialect) }
     check_limits(plan.dialect,"",context.startParameter,0)?
     let name = if op.predicate.is_empty() { op.relation.clone() } else { op.predicate.clone() }
