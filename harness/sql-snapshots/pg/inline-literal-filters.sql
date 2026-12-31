@@ -108,26 +108,19 @@ WHERE rel_role_3."actor_id" COLLATE "C" = $1::text
 )
 
 -- op: query_6 | params: 1
-SELECT rel_belongs_to_4."document_id" COLLATE "C" AS v0
+SELECT rel_belongs_to_3."document_id" COLLATE "C" AS v0
 FROM "project_roles" AS rel_role_1
-JOIN "project_documents" AS rel_belongs_to_4 ON rel_belongs_to_4."project_id" COLLATE "C" = rel_role_1."project_id"
+JOIN "project_documents" AS rel_belongs_to_3 ON rel_belongs_to_3."project_id" COLLATE "C" = rel_role_1."project_id"
 WHERE rel_role_1."actor_id" COLLATE "C" = $1::text
   AND rel_role_1."role" COLLATE "C" = 'admin'
-  AND rel_belongs_to_4."document_id" IS NOT NULL
+  AND rel_belongs_to_3."document_id" IS NOT NULL
 UNION
-SELECT rel_belongs_to_5."document_id" COLLATE "C" AS v0
+SELECT rel_belongs_to_4."document_id" COLLATE "C" AS v0
 FROM "project_roles" AS rel_role_2
-JOIN "project_documents" AS rel_belongs_to_5 ON rel_belongs_to_5."project_id" COLLATE "C" = rel_role_2."project_id"
+JOIN "project_documents" AS rel_belongs_to_4 ON rel_belongs_to_4."project_id" COLLATE "C" = rel_role_2."project_id"
 WHERE rel_role_2."actor_id" COLLATE "C" = $1::text
-  AND rel_role_2."role" COLLATE "C" = 'admin'
-  AND rel_belongs_to_5."document_id" IS NOT NULL
-UNION
-SELECT rel_belongs_to_6."document_id" COLLATE "C" AS v0
-FROM "project_roles" AS rel_role_3
-JOIN "project_documents" AS rel_belongs_to_6 ON rel_belongs_to_6."project_id" COLLATE "C" = rel_role_3."project_id"
-WHERE rel_role_3."actor_id" COLLATE "C" = $1::text
-  AND rel_role_3."role" COLLATE "C" = 'editor'
-  AND rel_belongs_to_6."document_id" IS NOT NULL
+  AND rel_role_2."role" COLLATE "C" = 'editor'
+  AND rel_belongs_to_4."document_id" IS NOT NULL
 
 -- op: query_7 | params: 1
 SELECT rel_belongs_to_3."document_id" COLLATE "C" AS v0

@@ -183,17 +183,18 @@ WHERE rel_reach_2.c0 COLLATE BINARY = ?1
 )
 
 -- op: denied | params: 3
-WITH RECURSIVE rel_reach_2 AS (
+WITH RECURSIVE mapped_source_0 AS NOT MATERIALIZED (SELECT * FROM "edge"),
+rel_reach_2 AS (
   SELECT ?1 COLLATE BINARY AS c0, rel_edge_4."c1" COLLATE BINARY AS c1
   FROM "origin" AS rel_origin_3
-  CROSS JOIN "edge" AS rel_edge_4
+  CROSS JOIN mapped_source_0 AS rel_edge_4
   WHERE rel_origin_3."c0" COLLATE BINARY = ?1
     AND rel_edge_4."c1" IS NOT NULL
     AND rel_edge_4."c0" COLLATE BINARY = ?1
   UNION
   SELECT ?1 COLLATE BINARY AS c0, rel_edge_5."c1" COLLATE BINARY AS c1
   FROM rel_reach_2
-  JOIN "edge" AS rel_edge_5 ON rel_edge_5."c0" COLLATE BINARY = rel_reach_2.c1
+  JOIN mapped_source_0 AS rel_edge_5 ON rel_edge_5."c0" COLLATE BINARY = rel_reach_2.c1
   WHERE rel_reach_2.c0 COLLATE BINARY = ?1
     AND rel_edge_5."c1" IS NOT NULL
 ),
@@ -202,7 +203,7 @@ rel_reach_7 AS (
   UNION
   SELECT ?1 COLLATE BINARY AS c0, rel_edge_8."c0" COLLATE BINARY AS c1
   FROM rel_reach_7
-  JOIN "edge" AS rel_edge_8 ON rel_edge_8."c1" COLLATE BINARY = rel_reach_7.c1
+  JOIN mapped_source_0 AS rel_edge_8 ON rel_edge_8."c1" COLLATE BINARY = rel_reach_7.c1
   WHERE rel_reach_7.c0 COLLATE BINARY = ?1
     AND rel_edge_8."c0" IS NOT NULL
 ),
@@ -223,7 +224,7 @@ proof_goals AS MATERIALIZED (
     ) AS proof_candidate_1
   ) AS candidates WHERE NOT EXISTS (
       SELECT 1
-      FROM "edge" AS rel_edge_9
+      FROM mapped_source_0 AS rel_edge_9
       CROSS JOIN "origin" AS rel_origin_10
       JOIN rel_reach_7 ON rel_edge_9."c1" COLLATE BINARY = rel_reach_7.c1
       WHERE rel_edge_9."c0" COLLATE BINARY = ?1
@@ -234,7 +235,7 @@ SELECT vertex, premises FROM proof_goals
 UNION ALL
 SELECT ('rel_reach_2:' || json_array(?1 COLLATE BINARY, rel_edge_4."c1" COLLATE BINARY)) AS vertex, json_array(json_array('origin', 'User', rel_origin_3."c0"), json_array('edge', 'User', rel_edge_4."c0", 'User', rel_edge_4."c1"), json_array('reach', 'User', ?1 COLLATE BINARY, 'User', rel_edge_4."c1" COLLATE BINARY)) AS premises
 FROM "origin" AS rel_origin_3
-CROSS JOIN "edge" AS rel_edge_4
+CROSS JOIN mapped_source_0 AS rel_edge_4
 WHERE rel_origin_3."c0" COLLATE BINARY = ?1
   AND rel_edge_4."c1" IS NOT NULL
   AND rel_edge_4."c0" COLLATE BINARY = ?1
@@ -244,7 +245,7 @@ WHERE rel_origin_3."c0" COLLATE BINARY = ?1
 UNION ALL
 SELECT ('rel_reach_2:' || json_array(?1 COLLATE BINARY, rel_edge_5."c1" COLLATE BINARY)) AS vertex, json_array(('rel_reach_2:' || json_array(rel_reach_2.c0, rel_reach_2.c1)), json_array('edge', 'User', rel_edge_5."c0", 'User', rel_edge_5."c1"), json_array('reach', 'User', ?1 COLLATE BINARY, 'User', rel_edge_5."c1" COLLATE BINARY)) AS premises
 FROM rel_reach_2
-JOIN "edge" AS rel_edge_5 ON rel_edge_5."c0" COLLATE BINARY = rel_reach_2.c1
+JOIN mapped_source_0 AS rel_edge_5 ON rel_edge_5."c0" COLLATE BINARY = rel_reach_2.c1
 WHERE rel_reach_2.c0 COLLATE BINARY = ?1
   AND rel_edge_5."c1" IS NOT NULL
   AND EXISTS (

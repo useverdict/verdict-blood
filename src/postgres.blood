@@ -23,7 +23,7 @@ priv fn postgres_collation(physical: str) -> str {
 
 priv fn postgres_predicate(mut plan: Plan, left: Field, op: str, right: Field) -> Node {
     if !empty(left.epoch) && right.physical == "bigint" {
-        return add(mut plan, Tree.Compare(left.epoch,op.clone(),add(mut plan, Tree.Bound(right.expr,left.scale.clone())),""))
+        return indexed_comparison(mut plan, left.epoch,op,add(mut plan, Tree.Bound(right.expr,left.scale.clone())),"")
     }
     if !empty(right.epoch) && left.physical == "bigint" {
         let reverse = match op {
@@ -33,7 +33,7 @@ priv fn postgres_predicate(mut plan: Plan, left: Field, op: str, right: Field) -
             ">=" => "<="
             _ => op.clone()
         }
-        return add(mut plan, Tree.Compare(right.epoch,reverse,add(mut plan, Tree.Bound(left.expr,right.scale.clone())),""))
+        return indexed_comparison(mut plan, right.epoch,reverse,add(mut plan, Tree.Bound(left.expr,right.scale.clone())),"")
     }
     if left.physical == "uuid" && right.physical == "text" {
         return add(mut plan, Tree.Compare(left.expr,op.clone(),add(mut plan, Tree.SafeUuid(right.expr)),""))
@@ -42,7 +42,21 @@ priv fn postgres_predicate(mut plan: Plan, left: Field, op: str, right: Field) -
         return add(mut plan, Tree.Compare(left.expr,op.clone(),add(mut plan, Tree.Text(right.expr)),"text"))
     }
     let collate = if left.default_collation && op == "=" { "" } else { left.physical.clone() }
+    if plan.nodes[left.expr.id] is .MappedColumn(_,_) && !right.local && !verdict.language.entity(left.typ) && left.typ != "boolean" {
+        return indexed_comparison(mut plan, left.expr,op,right.expr,collate)
+    }
     add(mut plan, Tree.Compare(left.expr,op.clone(),right.expr,collate))
+}
+
+// A B-tree can search either side of an unequal scalar, including when
+// the planner turns a correlated EXISTS into a hash membership test.
+priv fn indexed_comparison(mut plan: Plan, left: Node, op: str, right: Node, physical: str) -> Node {
+    if op == "!=" {
+        let lo = add(mut plan, Tree.Compare(left,"<",right,physical.clone()))
+        let hi = add(mut plan, Tree.Compare(left,">",right,physical.clone()))
+        return add(mut plan, Tree.Group(add(mut plan, Tree.Or([lo,hi],false))))
+    }
+    add(mut plan, Tree.Compare(left,op.clone(),right,physical.clone()))
 }
 
 priv fn postgres_scalar(value: verdict.language.Term, cast: str) -> str {

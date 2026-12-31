@@ -8,6 +8,10 @@ priv struct Writer {
     params: Vec<Parameter>
     order: Vec<u64> = []
     depth: u64 = 0
+    scans: Map<str,u64> = Map.new()
+    uses: Map<Node,u64> = Map.new()
+    definitions: Map<Node,str> = Map.new()
+    aliases: Map<str,str> = Map.new()
 }
 
 // Number only surviving binds, in first-use order. The cached template
@@ -15,10 +19,92 @@ priv struct Writer {
 priv fn emit(mut plan: Plan, root: Node) -> str {
     let w = Writer { nodes: std.mem.take(mut plan.nodes), out: std.bytes.Bytes.with_capacity(512),dialect: plan.dialect,start: plan.context.startParameter,params: std.mem.take(mut plan.params) }
     render(mut w,root,false)
+    share_sources(mut w,root)
     for index in w.order {
         plan.params.push(w.params[index].clone())
     }
     w.out.to_str() ?? ""
+}
+
+// Count reachable scans, including shared expressions rendered more than once.
+// Only physical inputs are shared. Each use retains its own binding predicates.
+priv fn share_sources(mut w: Writer, root: Node) {
+    let shared: Vec<Node> = []
+    let names: Map<str,str> = Map.new()
+    let count = w.nodes.len()
+    let reserved: Set<str> = Set.new()
+    for table in w.scans.keys_view() {
+        reserved.insert(std.text.ascii_lower_str(table))
+    }
+    let serial: u64 = 0
+    for i in 0..count {
+        let node = Node { id: i }
+        if w.nodes[i] is .Reuse(body) && (w.uses.lookup(node) ?? 0) > 1 {
+            let name = source_name(reserved,mut serial)
+            w.definitions.insert(node,name.clone())
+            shared.push(Node { id: w.nodes.len() })
+            w.nodes.push(Tree.SourceCte(name,body))
+        }
+    }
+    if !shared.is_empty() {
+        w.scans.clear()
+        w.out.clear()
+        w.order.clear()
+        render(mut w,root,false)
+        for cte in shared {
+            render(mut w,cte,false)
+        }
+    }
+    for i in 0..count {
+        if w.nodes[i] is .Table(table) && !names.contains(table) && (w.scans.lookup(table) ?? 0) > 4 {
+            let name = source_name(reserved,mut serial)
+            names.insert(table.clone(),name.clone())
+            let raw = Node { id: w.nodes.len() }
+            w.nodes.push(Tree.Table(table.clone()))
+            shared.push(Node { id: w.nodes.len() })
+            w.nodes.push(Tree.SourceCte(name,raw))
+        }
+    }
+    if !shared.is_empty() {
+        for i in 0..count {
+            if w.nodes[i] is .Table(table) && names.lookup(table) is .Some(name) {
+                w.nodes.replace(i,Tree.Relation(name)) ?? Tree.Empty
+            }
+        }
+        let query = root
+        if w.nodes[root.id] is .Exists(body,_) {
+            query = body
+        }
+        if w.nodes[root.id] is .Coalesce(member) && w.nodes[member.id] is .Member(_,body) {
+            query = body
+        }
+        let target = query
+        if w.nodes[target.id] is .With(ctes,body,_) {
+            for cte in ctes {
+                shared.push(cte)
+            }
+            query = body
+        }
+        let recursive = query != target
+
+        let index = w.nodes.len()
+        w.nodes.push(w.nodes[query.id].clone())
+        w.nodes.replace(target.id,Tree.With(shared,Node { id: index },recursive)) ?? Tree.Empty
+        w.out.clear()
+        w.order.clear()
+        render(mut w,root,false)
+    }
+}
+
+// CTE identifiers share the namespace of unqualified physical tables.
+priv fn source_name(reserved: Set<str>, mut serial: u64) -> str {
+    loop {
+        let name = "mapped_source_$serial"
+        serial += 1
+        if !reserved.contains(name) {
+            return name
+        }
+    }
 }
 
 priv fn line(mut w: Writer) {
@@ -93,7 +179,7 @@ priv fn render(mut w: Writer, node: Node, inline: bool) {
         .Empty => ()
         .Column(alias,name) => {
             if !alias.is_empty() {
-                w.out.push_str(alias)
+                w.out.push_str(w.aliases.lookup(alias) ?? alias)
                 w.out.push_byte(46)
             }
             w.out.push_str(name)
@@ -236,6 +322,7 @@ priv fn render(mut w: Writer, node: Node, inline: bool) {
             w.out.push_str(alias)
         }
         .Table(name) => {
+            w.scans.insert(name.clone(),(w.scans.get(name) ?? 0) + 1)
             let parts = name.split(".")
             for i in 0..parts.len() {
                 if i > 0 {
@@ -259,7 +346,22 @@ priv fn render(mut w: Writer, node: Node, inline: bool) {
             render(mut w,value,false)
             w.out.push_byte(41)
         }
-        .Derived(query) => block(mut w,query,false)
+        .Derived(query) => {
+            if w.definitions.lookup(query) is .Some(name) {
+                w.out.push_str(name)
+            } else {
+                block(mut w,query,false)
+            }
+        }
+        .Correlate(body,alias,name) => {
+            w.aliases.insert(alias.clone(),name.clone())
+            render(mut w,body,false)
+            let _ = w.aliases.remove(alias)
+        }
+        .Reuse(body) => {
+            w.uses.insert(node,(w.uses.lookup(node) ?? 0) + 1)
+            render(mut w,body,false)
+        }
         .Lateral(query) => {
             w.out.push_str("LATERAL ")
             block(mut w,query,false)
@@ -333,8 +435,19 @@ priv fn render(mut w: Writer, node: Node, inline: bool) {
             w.out.push_str(if materialized { " AS MATERIALIZED " } else { " AS " })
             block(mut w,query,false)
         }
-        .With(ctes,query) => {
-            w.out.push_str("WITH RECURSIVE ")
+        .SourceCte(name,body) => {
+            w.out.push_str(name)
+            w.out.push_str(" AS NOT MATERIALIZED ")
+            if w.nodes[body.id] is .Table(_) {
+                w.out.push_str("(SELECT * FROM ")
+                render(mut w,body,false)
+                w.out.push_byte(41)
+            } else {
+                block(mut w,body,false)
+            }
+        }
+        .With(ctes,query,recursive) => {
+            w.out.push_str(if recursive { "WITH RECURSIVE " } else { "WITH " })
             for i in 0..ctes.len() {
                 if i > 0 {
                     w.out.push_byte(44)

@@ -1,12 +1,13 @@
 -- op: authorize_0 | params: 2
 SELECT EXISTS (
   SELECT 1
-  FROM "repositories" AS rel_repo_visibility_1
-  WHERE rel_repo_visibility_1."visibility" COLLATE "C" = 'public'
-    AND rel_repo_visibility_1."id" COLLATE "C" = $1::text
-  UNION ALL
-  SELECT 1
   WHERE (EXISTS (
+      SELECT 1
+      FROM "repositories" AS rel_repo_visibility_1
+      WHERE rel_repo_visibility_1."visibility" COLLATE "C" = 'public'
+        AND rel_repo_visibility_1."id" COLLATE "C" = $1::text
+    )
+    OR (EXISTS (
       SELECT 1
       FROM "repo_roles" AS rel_has_role_2
       WHERE rel_has_role_2."user_id" COLLATE "C" = $2::text
@@ -20,18 +21,19 @@ SELECT EXISTS (
       WHERE rel_is_member_3."user_id" COLLATE "C" = $2::text
         AND rel_has_role_4."repo_id" COLLATE "C" = $1::text
         AND rel_has_role_4."role" COLLATE "C" IN ('triage', 'write', 'admin')
-    ))
+    )))
 ) AS allowed
 
 -- op: authorize_1 | params: 2
 SELECT EXISTS (
   SELECT 1
-  FROM "repositories" AS rel_repo_visibility_1
-  WHERE rel_repo_visibility_1."visibility" COLLATE "C" = 'public'
-    AND rel_repo_visibility_1."id" COLLATE "C" = $1::text
-  UNION ALL
-  SELECT 1
   WHERE (EXISTS (
+      SELECT 1
+      FROM "repositories" AS rel_repo_visibility_1
+      WHERE rel_repo_visibility_1."visibility" COLLATE "C" = 'public'
+        AND rel_repo_visibility_1."id" COLLATE "C" = $1::text
+    )
+    OR (EXISTS (
       SELECT 1
       FROM "repo_roles" AS rel_has_role_2
       WHERE rel_has_role_2."user_id" COLLATE "C" = $2::text
@@ -45,7 +47,7 @@ SELECT EXISTS (
       WHERE rel_is_member_3."user_id" COLLATE "C" = $2::text
         AND rel_has_role_4."repo_id" COLLATE "C" = $1::text
         AND rel_has_role_4."role" COLLATE "C" IN ('triage', 'write', 'admin')
-    ))
+    )))
 ) AS allowed
 
 -- op: authorize_2 | params: 2
@@ -129,12 +131,13 @@ WHERE rel_is_member_3."user_id" COLLATE "C" = $1::text
 -- op: sql_exists_6 | params: 1
 EXISTS (
   SELECT 1
-  FROM "repositories" AS rel_repo_visibility_1
-  WHERE rel_repo_visibility_1."visibility" COLLATE "C" = 'public'
-    AND rel_repo_visibility_1."id" COLLATE "C" = c.id
-  UNION ALL
-  SELECT 1
   WHERE (EXISTS (
+      SELECT 1
+      FROM "repositories" AS rel_repo_visibility_1
+      WHERE rel_repo_visibility_1."visibility" COLLATE "C" = 'public'
+        AND rel_repo_visibility_1."id" COLLATE "C" = c.id
+    )
+    OR (EXISTS (
       SELECT 1
       FROM "repo_roles" AS rel_has_role_2
       WHERE rel_has_role_2."user_id" COLLATE "C" = $1::text
@@ -148,7 +151,7 @@ EXISTS (
       WHERE rel_is_member_3."user_id" COLLATE "C" = $1::text
         AND rel_has_role_4."repo_id" COLLATE "C" = c.id
         AND rel_has_role_4."role" COLLATE "C" IN ('triage', 'write', 'admin')
-    ))
+    )))
 )
 
 -- op: sql_enumerate_7 | params: 2

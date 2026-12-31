@@ -74,7 +74,10 @@ priv enum Tree {
     Except(Node,Node,bool)
     LimitOne(Node)
     Cte(str,Node,bool)
-    With(Vec<Node>,Node)
+    Correlate(Node,str,str)
+    Reuse(Node)
+    SourceCte(str,Node)
+    With(Vec<Node>,Node,bool)
 }
 
 @derive(Copy,Eq,Hash)
@@ -204,7 +207,7 @@ priv fn with_ctes(mut plan: Plan, body: Node) -> Node {
     if plan.ctes.is_empty() {
         return body
     }
-    add(mut plan, Tree.With(std.mem.take(mut plan.ctes),body))
+    add(mut plan, Tree.With(std.mem.take(mut plan.ctes),body,true))
 }
 
 priv fn candidate_source(mut plan: Plan, slot: Node) -> Scan {

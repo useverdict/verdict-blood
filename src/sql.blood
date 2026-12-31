@@ -51,6 +51,7 @@ priv struct Plan {
     proof_candidates: Vec<Set<str>> = []
     decision: bool = false
     guards: Vec<Guard> = []
+    mapped: Map<str,Node> = Map.new()
     context: SqlContext
     outer_alias: str = ""
     outer_key: str = ""
@@ -356,7 +357,13 @@ priv fn fragment_membership(mut plan: Plan, sql: Node, paired: bool) -> Node {
         }
         return add(mut plan, Tree.Coalesce(add(mut plan, Tree.Member(outer,sql))))
     }
-    let row = Branch { sources: [derived(mut plan, sql,"permitted")],checks: [add(mut plan, Tree.Compare(column(mut plan,"permitted","v0"),"=",outer,""))] }
+    let value = column(mut plan,"permitted","v0")
+    // Compare on the text output of a mapped union. The host probe must
+    // leave the inner join's lookup column available to SQLite.
+    if plan.mapped.len() > 0 && plan.output_cast == "text" {
+        value = add(mut plan, Tree.Serialize(value))
+    }
+    let row = Branch { sources: [derived(mut plan, sql,"permitted")],checks: [add(mut plan, Tree.Compare(value,"=",outer,""))] }
     if paired {
         row.checks.push(add(mut plan, Tree.Compare(column(mut plan,"permitted","actor_id"),"=",actor,"")))
     }

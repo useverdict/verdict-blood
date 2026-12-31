@@ -128,6 +128,17 @@ test "SQLite prove selects the shortest cycle-free witness" {
     assert !result.contains("LATERAL")
 }
 
+test "shared scans preserve physical table names" {
+    let source = "@table(\"mapped_source_0\", id: \"text\") declare doc(Document); q(a) if doc(a) and doc(b) and doc(c) and doc(d) and doc(e);"
+    for dialect in ["postgres","sqlite"] {
+        let session = load(Request { dialect: dialect.clone(),profile: "general",policyVd: source.clone() })?
+        let op = Operation { kind: "query",predicate: "q",args: [Argument { free: "x" }] }
+        let result = compile(mut session,Request { operation: op })?
+        assert result.contains("FROM \\\"mapped_source_0\\\"")
+        assert !result.contains("WITH mapped_source_0 AS")
+    }
+}
+
 test "quoted identifiers stay opaque during emission" {
     let session = load(Request { policyVd: "@table(\"docs\", id: \"text\") declare doc(Document); allow(User:a, \"read\", d) if doc(d);" })?
     let op = Operation { kind: "sql.isAuthorized",actor: Ground { kind: "identity",entityType: "User",id: "a" },action: "read",resource: Ground { kind: "identity",entityType: "Document",id: "d" },correlated: true }

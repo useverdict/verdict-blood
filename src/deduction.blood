@@ -78,7 +78,9 @@ priv fn state(mut graph: Deduction, policy: verdict.language.Policy, demand: Dem
                 a.name = child
                 r.body.replace(j,a) ?? { continue }
             }
-            source.rules.push(r)
+            if !(source.rules.any { prior => prior.head == r.head && prior.body == r.body }) {
+                source.rules.push(r)
+            }
         }
         graph.dependencies.insert(id.clone(),edges)
         graph.sources.insert(id.clone(),source)
