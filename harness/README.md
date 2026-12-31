@@ -1,6 +1,12 @@
 # Blood Conformance Harness
 
-`harness/worker.mjs` bridges `@useverdict/conformance` to `bin/verdict-blood` over NDJSON stdio, executes emitted SQL against PostgreSQL 18 or in-memory SQLite (`node:sqlite`), and collects `EXPLAIN` telemetry. `harness/score.mjs` builds the Blood binary and runs the conformance CLI against it.
+`harness/worker.mjs` bridges `@useverdict/conformance` to `bin/verdict-stdio` over NDJSON stdio, executes emitted SQL against PostgreSQL 18 or in-memory SQLite (`node:sqlite`), and collects `EXPLAIN` telemetry. `harness/score.mjs` builds the Blood binary and runs the conformance CLI against it.
+
+The harness builds `verdict.stdio.main` from `stdio/`. The C and Wasm smoke tests
+use `blood build verdict.cabi` with the target flags in the
+[binding guide](../BINDING_GUIDE.md). Both packages depend on the pure root
+library. Blood consumers can use `blood pkg add github:useverdict/verdict-blood@vX.Y.Z`
+with a workspace release tag and `caps: []`.
 
 ## Dependencies
 
@@ -26,9 +32,9 @@ node harness/score.mjs [options]
 | -------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--suite <name>`           | `scenarios`                                                | Conformance or quality suite: `scenarios`, `level1`, `level2`, `negative`, `quality` (`scenarios` + SQL quality gates, plus PG fan-out on `--dialect pg`), `snapshots` (compare compiler SQL), `fanout` (`pg` only), or `prove-fanout` (proof benchmarks and extended fuzzing). |
 | `--update-snapshots`       | off                                                        | Regenerate the selected dialect’s snapshots with `--suite snapshots`.                                                                                                                                                                                                           |
-| `--dialect <name>`         | `pg`                                                       | Target dialect: `pg` or `sqlite` (not passed to the CLI for `negative`; `fanout` requires `pg`).                                                                                                                                                                                |
+| `--dialect <name>`         | `pg`                                                       | Target dialect: `pg` or `sqlite` (not passed to the stdio binary for `negative`; `fanout` requires `pg`).                                                                                                                                                                                |
 | `--seeds <N>`              | `25`                                                       | Positive integer seed count passed for `level1`, `level2`, `negative`, and `prove-fanout`.                                                                                                                                                                                      |
-| `--skip-build`             | off                                                        | Reuse existing `bin/verdict-blood` instead of running `blood build --dev -o bin/verdict-blood`.                                                                                                                                                                                 |
+| `--skip-build`             | off                                                        | Reuse existing `bin/verdict-stdio` instead of running `blood build verdict.stdio.main --dev -o bin/verdict-stdio`.                                                                                                                                                                                 |
 | `--postgres-url <URL>`     | unset                                                      | PostgreSQL connection URL forwarded to `worker.mjs`, overriding `VERDICT_PG_TEST_URL`.                                                                                                                                                                                          |
 | `--conformance-cli <PATH>` | `harness/node_modules/@useverdict/conformance/dist/cli.js` | Path to the `@useverdict/conformance` CLI entrypoint (also overridable via `VERDICT_CONFORMANCE_CLI`).                                                                                                                                                                          |
 | `--json`                   | off                                                        | Print the raw JSON report (conformance, quality, and/or fan-out results) instead of the human-readable summary.                                                                                                                                                                 |
@@ -78,7 +84,7 @@ For an intentional SQL change, append `--update-snapshots` to each command and r
 ### Examples
 
 ```sh
-# Default scenarios suite on PostgreSQL (builds bin/verdict-blood first)
+# Default scenarios suite on PostgreSQL (builds bin/verdict-stdio first)
 node harness/score.mjs
 
 # Reuse an existing build and inspect raw JSON output

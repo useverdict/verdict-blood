@@ -1,95 +1,95 @@
 namespace verdict
 
 @derive(std.Json)
-priv struct Ground {
-    kind: str = ""
-    entityType: str = ""
-    id: str = ""
-    iso: str = ""
-    epochMicros: str = ""
-    value: std.json.Value = .Null
+pub struct Ground {
+    pub kind: str = ""
+    pub entityType: str = ""
+    pub id: str = ""
+    pub iso: str = ""
+    pub epochMicros: str = ""
+    pub value: std.json.Value = .Null
 }
 
 @derive(std.Json)
-priv struct Argument {
-    free: str = ""
-    typeName: str = ""
-    bound: Ground = Ground {}
+pub struct Argument {
+    pub free: str = ""
+    pub typeName: str = ""
+    pub bound: Ground = Ground {}
 }
 
 @derive(std.Json)
-priv struct Fragment {
-    action: str = ""
+pub struct Fragment {
+    pub action: str = ""
 }
 
 @derive(std.Json)
-priv struct SqlContext {
-    startParameter: u64 = 1
-    outerColumn: str = "c.id"
-    outerActorColumn: str = "c.actor_id"
-    outerPhysicalType: str = "text"
-    outerActorPhysicalType: str = "text"
+pub struct SqlContext {
+    pub startParameter: u64 = 1
+    pub outerColumn: str = "c.id"
+    pub outerActorColumn: str = "c.actor_id"
+    pub outerPhysicalType: str = "text"
+    pub outerActorPhysicalType: str = "text"
 }
 
 @derive(std.Json)
-priv struct Operation {
-    kind: str = ""
-    actor: Ground = Ground {}
-    action: str = ""
-    resource: Ground = Ground {}
-    resourceType: str = ""
-    predicate: str = ""
-    relation: str = ""
-    candidates: Vec<Ground> = []
-    pairs: Vec<Vec<Ground>> = []
-    fragments: Vec<Fragment> = []
-    correlated: bool = false
-    mode: str = ""
-    candidateDomain: Vec<Ground> = []
-    args: Vec<Argument> = []
-    terms: Vec<Ground> = []
+pub struct Operation {
+    pub kind: str = ""
+    pub actor: Ground = Ground {}
+    pub action: str = ""
+    pub resource: Ground = Ground {}
+    pub resourceType: str = ""
+    pub predicate: str = ""
+    pub relation: str = ""
+    pub candidates: Vec<Ground> = []
+    pub pairs: Vec<Vec<Ground>> = []
+    pub fragments: Vec<Fragment> = []
+    pub correlated: bool = false
+    pub mode: str = ""
+    pub candidateDomain: Vec<Ground> = []
+    pub args: Vec<Argument> = []
+    pub terms: Vec<Ground> = []
 }
 
 @derive(std.Json)
-priv struct ContextFact {
-    predicate: str = ""
-    terms: Vec<Ground> = []
+pub struct ContextFact {
+    pub predicate: str = ""
+    pub terms: Vec<Ground> = []
 }
 
 @derive(std.Json)
-priv struct Column {
-    name: str = ""
-    sqlType: str = ""
-    nullable: bool = false
+pub struct Column {
+    pub name: str = ""
+    pub sqlType: str = ""
+    pub nullable: bool = false
 }
 
 @derive(std.Json)
-priv struct Index {
-    columns: Vec<str> = []
+pub struct Index {
+    pub columns: Vec<str> = []
 }
 
 @derive(std.Json)
-priv struct Table {
-    indexes: Vec<Index> = []
-    tableName: str = ""
-    columns: Vec<Column> = []
+pub struct Table {
+    pub indexes: Vec<Index> = []
+    pub tableName: str = ""
+    pub columns: Vec<Column> = []
 }
 
 @derive(std.Json)
-priv struct Request {
-    id: str = ""
-    op: str = ""
-    rows: std.json.Value = .Null
-    sessionId: str = ""
-    policyVd: str = ""
-    profile: str = ""
-    dialect: str = ""
-    tables: Vec<Table> = []
-    sqlContext: SqlContext = SqlContext {}
-    operation: Operation = Operation {}
-    runtimeBindings: Map<str,Ground> = Map.new()
-    contextPredicates: Vec<str> = []
-    contextFacts: Vec<ContextFact> = []
+pub struct Request {
+    pub id: str = ""
+    pub op: str = ""
+    pub rows: std.json.Value = .Null
+    pub sessionId: str = ""
+    pub policyVd: str = ""
+    pub profile: str = ""
+    pub dialect: str = ""
+    pub tables: Vec<Table> = []
+    pub sqlContext: SqlContext = SqlContext {}
+    pub operation: Operation = Operation {}
+    pub runtimeBindings: Map<str,Ground> = Map.new()
+    pub contextPredicates: Vec<str> = []
+    pub contextFacts: Vec<ContextFact> = []
 }
 
 priv fn ground(g: Ground) -> Term {
@@ -105,7 +105,7 @@ priv fn ground(g: Ground) -> Term {
     Term { typ: g.kind.clone(),value: g.value.as_str() ?? "" }
 }
 
-priv struct Session {
+pub struct Session {
     description: str
     policy: Policy
     templates: Map<str,Template> = Map.new()
@@ -118,7 +118,7 @@ priv struct Template {
     result: str
 }
 
-priv fn load(req: Request) -> Session fails { Problem } {
+pub fn load(req: Request) -> Session fails { Problem } {
     let policy = parse(req.policyVd,req.profile)?
     policy.schema = !req.tables.is_empty()
     if req.dialect == "sqlite" {
@@ -150,6 +150,11 @@ priv fn load(req: Request) -> Session fails { Problem } {
     }
     infer_storage(mut policy)
     Session { policy: policy, description: description }
+}
+
+priv fn invalid_json_response(detail: str, id: str = "null") -> str {
+    let message = std.json.encode("invalid request: $detail")
+    "{\"id\":$id,\"ok\":false,\"error\":{\"code\":\"INVALID_JSON\",\"message\":$message}}"
 }
 
 priv fn answer(req: Request, negative: bool, mut sessions: Map<str,Session>) -> str fails { Problem } {
@@ -190,7 +195,7 @@ priv fn answer(req: Request, negative: bool, mut sessions: Map<str,Session>) -> 
     response
 }
 
-priv fn response(line: str, negative: bool, mut sessions: Map<str,Session>) -> str {
+pub fn response(line: str, negative: bool, mut sessions: Map<str,Session>) -> str {
     let req = std.json.decode<Request>(line) catch {
         e => { return "${invalid_json_response(e.format())}\n" }
     }

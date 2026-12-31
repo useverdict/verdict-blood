@@ -13,7 +13,7 @@ For feedback or contribution ideas, email [hey@useverdict.dev](mailto:hey@usever
 Before submitting changes, verify:
 
 ```sh
-blood test && blood check && blood lint && blood build --dev -o bin/verdict-blood
+blood test && blood check && blood lint && blood build verdict.stdio.main --dev -o bin/verdict-stdio
 pnpm --dir harness install --node-linker=hoisted
 pnpm --dir harness test
 node harness/score.mjs --suite snapshots --dialect pg --skip-build

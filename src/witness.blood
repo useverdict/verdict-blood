@@ -12,7 +12,7 @@ priv struct Derivation {
     order: str
 }
 
-priv fn decode_proof(rows: std.json.Value) -> str fails { Problem } {
+pub fn decode_proof(rows: std.json.Value) -> str fails { Problem } {
     if !rows.is_array() {
         fail .Invalid { message: "expected proof rows" }
     }

@@ -30,6 +30,25 @@ This repository implements **only the standalone `.vd` -> SQL compiler**:
 - **Not included:** Database drivers or connection pools, runtime schema checks, typed client code generation, host-SQL inlining, or authoring tools (formatter, test runner, LSP).
 - **Pre-alpha toolchain:** Built on pre-alpha Blood (`0.0.26`). Language syntax, standard libraries, and binaries are experimental and not intended for production use.
 
+## Blood workspace
+
+The root package `verdict` compiles policies with `caps: []`. The `stdio/` package
+(`verdict.stdio`) handles NDJSON over stdio. The `cabi/` package (`verdict.cabi`)
+exports the C and WebAssembly ABI.
+
+From a Blood project, add the library with a release tag that includes the workspace.
+Replace `vX.Y.Z` with that tag.
+
+```sh
+blood pkg add github:useverdict/verdict-blood@vX.Y.Z
+blood check
+```
+
+The dependency needs no host capabilities or FFI permission. Use `verdict.load`
+with a `verdict.Request` to create a session. Call `verdict.describe` for policy
+metadata and `verdict.compile` with the mutable session and a query request.
+Use `verdict.decode_proof` to decode proof rows.
+
 ## Quick start
 
 ### Prerequisites
@@ -45,7 +64,7 @@ This repository implements **only the standalone `.vd` -> SQL compiler**:
 blood test
 blood check
 blood lint
-blood build --dev -o bin/verdict-blood
+blood build verdict.stdio.main --dev -o bin/verdict-stdio
 
 # Install the verification harness and verify SQL snapshots (no database required)
 pnpm --dir harness install --node-linker=hoisted
@@ -61,14 +80,14 @@ See [`SPEC.md`](SPEC.md) for the compiler protocol and [`harness/README.md`](har
 
 ## C FFI and bindings
 
-Host languages can embed the compiler in-process via the C shared library (`libverdict` + `verdict.h`), as a standalone zero-import WebAssembly module (`verdict.wasm`), or over stdin/stdout via the NDJSON CLI. Prebuilt tagged [GitHub Releases](https://github.com/useverdict/verdict-blood/releases) publish per-target tarballs (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `wasm32`) alongside `SHA256SUMS.txt` for pinning builds. See [`BINDING_GUIDE.md`](BINDING_GUIDE.md) for the C and WebAssembly ABI references, download verification, and host-integration guide.
+Host languages can embed the compiler in-process via the C shared library (`libverdict` + `verdict.h`), as a standalone zero-import WebAssembly module (`verdict.wasm`), or over stdin/stdout via the NDJSON stdio binary. Prebuilt tagged [GitHub Releases](https://github.com/useverdict/verdict-blood/releases) publish per-target tarballs (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `wasm32`) alongside `SHA256SUMS.txt` for pinning builds. See [`BINDING_GUIDE.md`](BINDING_GUIDE.md) for the C and WebAssembly ABI references, download verification, and host-integration guide.
 
 For dynamic proofs, pass the SQL result rows to `verdict_decode_proof` in C or WebAssembly, or send `decodeProof` over NDJSON. All three interfaces use the same [witness selection rules](SPEC.md#proof-results).
 
 The `verdict-blood-<tag>-wasm32.tar.gz` release includes `verdict.wasm`. To build it locally, run
 
 ```sh
-blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o bin/verdict.wasm
+blood build verdict.cabi --release --opt z --target wasm32-unknown-unknown --emit cdylib -o bin/verdict.wasm
 ```
 
 ## Status and contributing
