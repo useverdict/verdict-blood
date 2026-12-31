@@ -86,7 +86,28 @@ try {
       assert.equal(meta.tables[0].tableName, "docs");
       const compile = (op, status) =>
         call(e.verdict_session_compile, [handle], { operation: op }, status);
+      assert.deepEqual(meta.authorizations, [
+        { actorType: "User", resourceType: "Document", actions: ["read"], openAction: false },
+      ]);
+      assert.deepEqual(
+        meta.predicateSignatures.find((p) => p.predicate === "authorize").signatures,
+        [["User", "string", "Document"]],
+      );
+      const template = call(e.verdict_session_compile, [handle], {
+        templateOnly: true,
+        operation: {
+          ...operation,
+          actor: { kind: "identity", entityType: "User" },
+          resource: { kind: "identity", entityType: "Document" },
+        },
+      });
+      assert.deepEqual(template.params, [
+        { kind: "text", origin: { source: "actor" } },
+        { kind: "text", origin: { source: "resource" } },
+      ]);
       const plan = compile(operation);
+      assert.equal(plan.cacheHit, true);
+      assert.equal(plan.sql, template.sql);
       assert.equal(plan.ok, true);
       assert.equal(plan.resultKind, "boolean");
       assert.deepEqual(

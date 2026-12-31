@@ -26,6 +26,8 @@ static void *describe_on_thread(void *arg) {
     assert(strstr((char *)buf, "\"protocolVersion\":1"));
     assert(strstr((char *)buf, "\"tableName\":\"docs\""));
     assert(strstr((char *)buf, "\"actions\":[\"read\"]"));
+    assert(strstr((char *)buf, "\"predicateSignatures\":"));
+    assert(strstr((char *)buf, "\"authorizations\":[{\"actorType\":\"User\""));
     verdict_rt_thread_leave();
     return NULL;
 }
@@ -133,7 +135,11 @@ int main(void) {
         "\"actor\":{\"kind\":\"identity\",\"entityType\":\"User\",\"id\":\"a\"},"
         "\"resource\":{\"kind\":\"identity\",\"entityType\":\"Document\",\"id\":\"d\"},"
         "\"action\":\"read\"}}";
-    compile(handle, authorize, 0, "\"sql\":");
+    compile(handle, "{\"templateOnly\":true,\"operation\":{\"kind\":\"authorize\","
+                    "\"actor\":{\"kind\":\"identity\",\"entityType\":\"User\"},"
+                    "\"resource\":{\"kind\":\"identity\",\"entityType\":\"Document\"},"
+                    "\"action\":\"read\"}}", 0, "\"origin\":{\"source\":\"actor\"}");
+    compile(handle, authorize, 0, "\"origin\":{\"source\":\"resource\"},\"value\":\"d\"");
     compile(handle, authorize, 0, "\"cacheHit\":true");
     compile(handle, "{\"operation\":{\"kind\":\"prove\",\"predicate\":\"missing\","
                     "\"terms\":[{\"kind\":\"int\",\"value\":\"1\"}]}}", 0, "\"staticResult\":");

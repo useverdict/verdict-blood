@@ -25,6 +25,8 @@ pub struct Fragment {
 @derive(std.Json)
 pub struct SqlContext {
     pub startParameter: u64 = 1
+    pub outerTable: str = ""
+    pub useSearchPath: bool = false
     pub outerColumn: str = "c.id"
     pub outerActorColumn: str = "c.actor_id"
     pub outerPhysicalType: str = "text"
@@ -86,6 +88,7 @@ pub struct Request {
     pub dialect: str = ""
     pub tables: Vec<Table> = []
     pub sqlContext: SqlContext = SqlContext {}
+    pub templateOnly: bool = false
     pub operation: Operation = Operation {}
     pub runtimeBindings: Map<str,Ground> = Map.new()
     pub contextPredicates: Vec<str> = []
@@ -135,8 +138,7 @@ pub fn load(req: Request) -> Session fails { Problem } {
             m.context = contextual
         }
     }
-    let description = metadata(policy)
-    specialize(mut policy)?
+    let description = metadata(mut policy)?
     match policy.dialect {
         .Postgres => ()
         .Sqlite => {

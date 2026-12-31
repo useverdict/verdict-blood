@@ -33,6 +33,7 @@ pub struct Rule {
 pub struct Mapping {
     pub head: Atom
     pub table: str = ""
+    pub primary_key: str = ""
     pub columns: Vec<str> = []
     pub physical: Vec<str> = []
     pub context: bool = false
@@ -364,10 +365,19 @@ priv fn mapping(mut p: Parser, mut policy: Policy, context: bool, table: bool) f
             m.physical.push(unquote(next(mut p)?)?)
         }
         expect(mut p,")")?
-        if accept(mut p,"@") {
-            expect(mut p,"where")?
+        while accept(mut p,"@") {
+            let annotation = next(mut p)?
             expect(mut p,"(")?
-            m.filters = condition(mut p,true,0)?
+            if annotation == "primary_key" && m.primary_key.is_empty() {
+                m.primary_key = unquote(next(mut p)?)?
+                if m.primary_key.is_empty() || !m.columns.contains(m.primary_key) {
+                    fail .Invalid { message: "primary key must name a mapped column" }
+                }
+            } else if annotation == "where" && m.filters.is_empty() {
+                m.filters = condition(mut p,true,0)?
+            } else {
+                fail .Invalid { message: "unexpected or duplicate table annotation" }
+            }
             expect(mut p,")")?
         }
     }

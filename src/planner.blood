@@ -3,7 +3,12 @@ namespace verdict
 priv fn alias(mut plan: Plan, relation: str) -> str {
     plan.serial += 1
     let label = relation.split("#")[0].split("/")[0]
-    "rel_${label}_${plan.serial}"
+    let name = "rel_${label}_${plan.serial}"
+    if name == plan.outer_alias {
+        plan.serial += 1
+        return "rel_${label}_${plan.serial}"
+    }
+    name
 }
 
 priv fn match_field(mut plan: Plan, mut row: Branch, col: Field, value: Field) {
@@ -712,6 +717,9 @@ priv fn query(mut plan: Plan, policy: verdict.language.Policy, op: Operation, k:
 
 priv fn decision(mut plan: Plan, policy: verdict.language.Policy, op: Operation, k: str, resource: str) -> Node fails { Problem } {
     plan.decision = true
+    // Empty demand keeps every action branch and its runtime comparison.
+    let action = if op.mode == "shared" { "" } else { op.action.clone() }
+    let values: Vec<str> = ["",action.clone(),""]
     let names = policy.variants.get(k) ?? []
     let branches: Vec<Node> = []
     for name in names {
@@ -728,14 +736,14 @@ priv fn decision(mut plan: Plan, policy: verdict.language.Policy, op: Operation,
         if !matches {
             continue
         }
-        let id = state(mut plan.deduction,policy,Demand { relation: relation_key.clone(),values: ["",op.action.clone(),""] })
+        let id = state(mut plan.deduction,policy,Demand { relation: relation_key.clone(),values: values.clone() })
         let node = plan.deduction.sources.get(id) ?? { fail .Invalid { message: "missing decision" } }
         if node.rules.is_empty() {
             continue
         }
         let inputs: Vec<Field> = []
         let origins = [Origin.Actor,Origin.Action,Origin.Resource]
-        let semi = op.kind == "sql.exists" && !op.correlated
+        let semi = op.kind == "sql.isAuthorized" && !op.correlated
         for i in 0..3 {
             let cast = if i == 0 { plan.actor_cast.clone() } else if i == 2 { plan.output_cast.clone() } else { "text" }
             let sql = Node {}
@@ -744,20 +752,20 @@ priv fn decision(mut plan: Plan, policy: verdict.language.Policy, op: Operation,
             } else if i == 0 && !op.pairs.is_empty() {
                 sql = add(mut plan, Tree.Outer(plan.context.outerActorColumn.clone()))
                 cast = plan.context.outerActorPhysicalType.clone()
-            } else if i == 2 && op.kind == "sql.exists" {
-                sql = add(mut plan, Tree.Outer(plan.context.outerColumn.clone()))
+            } else if i == 2 && op.kind == "sql.isAuthorized" {
+                sql = if plan.outer_alias.is_empty() { add(mut plan, Tree.Outer(plan.context.outerColumn.clone())) } else { plan.outer_node }
                 cast = plan.context.outerPhysicalType.clone()
             } else if i < 2 || op.kind == "authorize" {
                 sql = parameter(mut plan, origins[i],cast)
             }
-            inputs.push(Field { expr: sql,typ: wanted[i].clone(),physical: cast,known: if i == 1 { op.action.clone() } else { "" } })
+            inputs.push(Field { expr: sql,typ: wanted[i].clone(),physical: cast,known: if i == 1 { action.clone() } else { "" } })
         }
-        for row in root(mut plan, policy,relation_key,inputs,["",op.action.clone(),""])? {
+        for row in root(mut plan, policy,relation_key,inputs,values)? {
             let columns: Vec<Node> = []
             if semi && !op.pairs.is_empty() {
                 columns.push(named(mut plan, project(mut plan, row.fields[0],plan.actor_cast),"actor_id"))
             }
-            if op.kind == "authorize" || (op.kind == "sql.exists" && !semi) {
+            if op.kind == "authorize" || (op.kind == "sql.isAuthorized" && !semi) {
                 columns.push(number(mut plan,"1"))
             } else {
                 columns.push(named(mut plan, project(mut plan, row.fields[2],plan.output_cast),"v0"))
@@ -772,12 +780,75 @@ priv fn decision(mut plan: Plan, policy: verdict.language.Policy, op: Operation,
     compound(mut plan, branches,true)
 }
 
+priv fn sql_identifier(name: str) -> bool {
+    if name.is_empty() || (!std.text.is_ascii_alpha(name.byte(0)) && name.byte(0) != 95) {
+        return false
+    }
+    for i in 1..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != 95 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn table_identity(table: str, search_path: bool) -> str {
+    if !search_path && !table.contains(".") {
+        return "public.$table"
+    }
+    table.clone()
+}
+
+// Return the mapped slot only when the entire host assertion matches.
+priv fn outer_slot(plan: Plan, m: verdict.language.Mapping, resource: str) -> u64 {
+    let context = plan.context
+    if m.primary_key == plan.outer_key && table_identity(m.table,context.useSearchPath) == table_identity(context.outerTable,context.useSearchPath) {
+        for i in 0..m.columns.len() {
+            if m.columns[i] == plan.outer_key && m.physical[i] == context.outerPhysicalType && m.head.args[i].typ == resource {
+                return i
+            }
+        }
+    }
+    m.columns.len()
+}
+
+// Validate the host assertion before pruning rules, even for an unknown action.
+priv fn resolve_outer(mut plan: Plan, policy: verdict.language.Policy, resource: str) fails { Problem } {
+    let table = plan.context.outerTable.split(".")
+    let parts = plan.context.outerColumn.split(".")
+    if table.len() > 2 || !(table.all { name => sql_identifier(name) }) || parts.len() != 2 || !sql_identifier(parts[0]) {
+        fail .Invalid { message: "invalid outer table or column" }
+    }
+    let key = parts[1].clone()
+    if key.starts_with("\"") && key.ends_with("\"") && key.len() > 2 {
+        key = parts[1][1..key.len()-1].clone().replace("\"\"","\"")
+        if quote(key) != parts[1] {
+            fail .Invalid { message: "invalid outer column" }
+        }
+    } else if !sql_identifier(key) {
+        fail .Invalid { message: "invalid outer column" }
+    }
+    plan.outer_alias = parts[0].clone()
+    plan.outer_key = key.clone()
+    for m in policy.mappings {
+        if outer_slot(plan,m,resource) < m.columns.len() {
+            plan.outer_resource = resource.clone()
+            plan.outer_node = add(mut plan, Tree.MappedColumn(plan.outer_alias.clone(),key.clone()))
+            return
+        }
+    }
+    fail .Invalid { message: "outer table has no matching resource primary key" }
+}
+
 priv fn template(policy: verdict.language.Policy, op: Operation, resource: str, context: SqlContext) -> Template fails { Problem } {
     let plan = Plan { dialect: policy.dialect,features: features(policy.dialect),context: context.clone() }
     check_limits(plan.dialect,"",context.startParameter,0)?
     let types: Vec<str> = []
     let result = "tuples"
     let sql = Node {}
+    if op.kind == "sql.isAuthorized" && !context.outerTable.is_empty() {
+        resolve_outer(mut plan,policy,resource)?
+    }
     if op.kind == "prove" {
         return proof_template(policy,op,context)?
     }
@@ -811,11 +882,11 @@ priv fn template(policy: verdict.language.Policy, op: Operation, resource: str, 
                 }
             }
         }
-        if op.kind != "sql.exists" {
+        if op.kind != "sql.isAuthorized" {
             output_cast(mut plan, policy,resource)
         }
         let allow = decision(mut plan, policy,op,"allow/3",resource)?
-        if !empty(allow) && verdict.language.one_of(["filter","sql.enumerate"],op.kind) {
+        if !empty(allow) && verdict.language.one_of(["filter","sql.authorizedIds"],op.kind) {
             for r in policy.rules {
                 if r.head.name.starts_with("allow#") && r.head.args.len() == 3 && r.head.args[2].name == "_" {
                     let slot = parameter(mut plan, Origin.Domain,"${plan.output_cast}[]")
@@ -827,10 +898,10 @@ priv fn template(policy: verdict.language.Policy, op: Operation, resource: str, 
         let deny = decision(mut plan, policy,op,"deny/3",resource)?
         sql = allow
         if !empty(allow) && !empty(deny) {
-            let boolean = op.kind == "authorize" || (op.kind == "sql.exists" && op.correlated)
-            let columns: Vec<Node> = if boolean { [number(mut plan,"1")] } else if op.kind == "sql.exists" && !op.pairs.is_empty() { [column(mut plan,"","actor_id"),column(mut plan,"","v0")] } else { [column(mut plan,"","v0")] }
+            let boolean = op.kind == "authorize" || (op.kind == "sql.isAuthorized" && op.correlated)
+            let columns: Vec<Node> = if boolean { [number(mut plan,"1")] } else if op.kind == "sql.isAuthorized" && !op.pairs.is_empty() { [column(mut plan,"","actor_id"),column(mut plan,"","v0")] } else { [column(mut plan,"","v0")] }
             sql = difference(mut plan, allow,deny,columns,true)
-            if op.kind != "authorize" && op.kind != "sql.exists" {
+            if op.kind != "authorize" && op.kind != "sql.isAuthorized" {
                 for r in policy.rules {
                     if r.head.name.starts_with("deny#") && r.head.args.len() == 3 && r.head.args[2].name == "_" {
                         sql = wildcard_filter(mut plan, derived(mut plan, allow,"permitted"),deny,true)
@@ -845,7 +916,7 @@ priv fn template(policy: verdict.language.Policy, op: Operation, resource: str, 
         if op.kind == "authorize" {
             result = "boolean"
             sql = select_sql(mut plan, Branch {},[named(mut plan, add(mut plan, Tree.Exists(sql,false)),"allowed")])
-        } else if op.kind == "sql.exists" {
+        } else if op.kind == "sql.isAuthorized" {
             result = "predicate"
             if op.correlated {
                 sql = add(mut plan, Tree.Exists(sql,false))
@@ -866,7 +937,9 @@ priv fn template(policy: verdict.language.Policy, op: Operation, resource: str, 
 }
 
 priv fn shape(op: Operation, resource: str, context: SqlContext) -> str {
-    let parts: Vec<str> = [op.kind.clone(),op.predicate.clone(),op.relation.clone(),ground(op.actor).typ,op.action.clone(),resource.clone(),std.json.encode(context),"${op.pairs.len()}","${op.correlated}"]
+    let action = if op.mode == "shared" { "" } else { op.action.clone() }
+    let parts: Vec<str> = [op.kind.clone(),op.predicate.clone(),op.relation.clone(),ground(op.actor).typ,
+        op.mode.clone(),action,resource.clone(),std.json.encode(context),"${op.pairs.len()}","${op.correlated}"]
     parts.push("${op.candidates.is_empty()}")
     for term in op.terms {
         let t = ground(term)
@@ -943,6 +1016,7 @@ priv fn paired(mut session: Session, req: Request) -> str fails { Problem } {
     if fragments.is_empty() {
         fragments.push(Fragment { action: req.operation.action.clone() })
     }
+    let hit = true
     let expressions: Vec<str> = []
     let params: Vec<std.json.Value> = []
     for fragment in fragments {
@@ -952,6 +1026,7 @@ priv fn paired(mut session: Session, req: Request) -> str fails { Problem } {
         part.sqlContext.startParameter += params.len()
         let response = compile(mut session,part)?
         let result = std.json.decode<FragmentPlan>(response) ?? { fail .Invalid { message: "invalid fragment" } }
+        hit = hit && result.cacheHit
         expressions.push(result.sql.clone())
         for param in result.params {
             params.push(param.clone())
@@ -959,19 +1034,29 @@ priv fn paired(mut session: Session, req: Request) -> str fails { Problem } {
     }
     let sql = emit_fragments(expressions)
     check_limits(session.policy.dialect,sql,req.sqlContext.startParameter,params.len())?
-    "{\"id\":${std.json.encode(req.id)},\"ok\":true,\"resultKind\":\"predicate\",\"sql\":${std.json.encode(sql)},\"params\":${std.json.encode(params)}}"
+    "{\"id\":${std.json.encode(req.id)},\"ok\":true,\"cacheHit\":$hit,\"resultKind\":\"predicate\",\"sql\":${std.json.encode(sql)},\"params\":${std.json.encode(params)}}"
 }
 
 @derive(std.Json)
 priv struct FragmentPlan {
+    cacheHit: bool = false
     sql: str = "FALSE"
     params: Vec<std.json.Value> = []
 }
 
 pub fn compile(mut session: Session, req: Request) -> str fails { Problem } {
     let id = std.json.encode(req.id)
-    let op = req.operation
-    if op.kind == "sql.exists" && !op.pairs.is_empty() && !op.fragments.is_empty() {
+    let op = req.operation.clone()
+    if !verdict.language.one_of(["","specialized","shared"],op.mode) {
+        fail .Invalid { message: "unknown operation mode" }
+    }
+    if op.kind == "sql.isAuthorized" && !req.sqlContext.outerTable.is_empty() {
+        if !op.pairs.is_empty() {
+            fail .Invalid { message: "outerTable cannot be used with pairs" }
+        }
+        op.correlated = true
+    }
+    if op.kind == "sql.isAuthorized" && !op.pairs.is_empty() && !op.fragments.is_empty() {
         return paired(mut session,req)?
     }
     if op.kind == "prove" {
@@ -979,13 +1064,15 @@ pub fn compile(mut session: Session, req: Request) -> str fails { Problem } {
             fail .Invalid { message: "invalid proof goal" }
         }
     }
-    if !verdict.language.one_of(["prove","query","authorize","filter","enumerate","sql.exists","sql.enumerate"],op.kind) {
+    if !verdict.language.one_of(["prove","query","authorize","filter","enumerate","sql.isAuthorized","sql.authorizedIds"],op.kind) {
         fail .Invalid { message: "unknown operation" }
     }
-    for name in req.runtimeBindings.keys_view() {
-        let g = session.policy.globals.get("$$name") ?? verdict.language.Term { name: "unknown" }
-        if g.name.is_empty() {
-            fail .Invalid { message: "cannot bind constant" }
+    if !req.templateOnly {
+        for name in req.runtimeBindings.keys_view() {
+            let g = session.policy.globals.get("$$name") ?? verdict.language.Term { name: "unknown" }
+            if g.name.is_empty() {
+                fail .Invalid { message: "cannot bind constant" }
+            }
         }
     }
     if !op.pairs.is_empty() && op.actor.kind.is_empty() && op.pairs[0].len() == 2 {
@@ -994,7 +1081,7 @@ pub fn compile(mut session: Session, req: Request) -> str fails { Problem } {
     let resource = op.resourceType.clone()
     if op.kind == "authorize" {
         resource = ground(op.resource).typ
-    } else if op.kind == "filter" || op.kind == "sql.exists" {
+    } else if op.kind == "filter" || op.kind == "sql.isAuthorized" {
         let types = session.policy.types.get("allow/3") ?? []
         resource = types.get_cloned(2) ?? "Document"
         if !op.pairs.is_empty() && op.pairs[0].len() == 2 {
@@ -1009,19 +1096,49 @@ pub fn compile(mut session: Session, req: Request) -> str fails { Problem } {
             }
         }
     }
-    for fact in req.contextFacts {
-        let k = "${fact.predicate}/${fact.terms.len()}"
-        let types = session.policy.types.get(k) ?? []
-        if types.len() != fact.terms.len() {
-            fail .Invalid { message: "unknown context predicate $k" }
+    if op.kind == "sql.isAuthorized" && !req.sqlContext.outerTable.is_empty() {
+        if !op.resourceType.is_empty() {
+            resource = op.resourceType.clone()
+        } else if !op.resource.kind.is_empty() {
+            resource = ground(op.resource).typ
         }
-        for i in 0..types.len() {
-            if ground(fact.terms[i]).typ != types[i] {
-                fail .Invalid { message: "invalid context type for $k" }
+    }
+    if !req.templateOnly {
+        for fact in req.contextFacts {
+            let k = "${fact.predicate}/${fact.terms.len()}"
+            let types = session.policy.types.get(k) ?? []
+            if types.len() != fact.terms.len() {
+                fail .Invalid { message: "unknown context predicate $k" }
+            }
+            for i in 0..types.len() {
+                if ground(fact.terms[i]).typ != types[i] {
+                    fail .Invalid { message: "invalid context type for $k" }
+                }
             }
         }
     }
-    let cache_key = shape(op,resource,req.sqlContext)
+    if op.mode == "specialized" {
+        op.mode = ""
+    }
+    // A warmed symbolic plan takes precedence over value-specialized string demands.
+    let cache_key = ""
+    if op.kind == "query" || op.kind == "prove" {
+        let symbolic = op.clone()
+        for arg in mut symbolic.args {
+            arg.bound.value = .Null
+        }
+        for term in mut symbolic.terms {
+            term.value = .Null
+        }
+        let symbolic_key = shape(symbolic,resource,req.sqlContext)
+        if req.templateOnly || session.templates.contains(symbolic_key) {
+            cache_key = symbolic_key
+            op = symbolic
+        }
+    }
+    if cache_key.is_empty() {
+        cache_key = shape(op,resource,req.sqlContext)
+    }
     let hit = session.templates.contains(cache_key)
     if !hit {
         session.templates.insert(cache_key.clone(),template(session.policy,op,resource,req.sqlContext)?)
@@ -1045,10 +1162,18 @@ pub fn compile(mut session: Session, req: Request) -> str fails { Problem } {
             "boolean[]" => "bool[]"
             _ => cast.clone()
         }
+        if cast.ends_with("[]") && session.policy.dialect is .Sqlite {
+            kind = "json"
+        }
+        let descriptor = "\"kind\":${std.json.encode(kind)},\"origin\":${origin_json(origin)}"
+        if req.templateOnly {
+            params.push("{$descriptor}")
+            continue
+        }
         let value = ""
         if cast.ends_with("[]") {
             value = array_binding(req,origin,resource,cast,session.policy.dialect)
-            value = array_parameter(session.policy.dialect,mut kind,value)
+            value = array_parameter(session.policy.dialect,value)
         } else {
             let t = binding(req,session.policy,origin)?
             if cast == "uuid" && !valid_uuid(t.value) {
@@ -1056,7 +1181,7 @@ pub fn compile(mut session: Session, req: Request) -> str fails { Problem } {
             }
             value = if cast == "boolean" { t.value.clone() } else { std.json.encode(t.value) }
         }
-        params.push("{\"kind\":${std.json.encode(kind)},\"value\":$value}")
+        params.push("{$descriptor,\"value\":$value}")
     }
     "{\"id\":$id,\"ok\":true,\"cacheHit\":$hit,\"sql\":${std.json.encode(plan.sql)},\"params\":[${std.text.join(params,",")}],\"resultKind\":${std.json.encode(plan.result)},\"resultTypes\":${std.json.encode(plan.types)}}"
 }

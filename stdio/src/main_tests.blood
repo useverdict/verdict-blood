@@ -79,7 +79,7 @@ test "describe reports sorted public policy metadata and rejects unknown session
 
 test "invalid field type includes JSON diagnostic" {
     provide { std.sys.Stdio.Capture } {
-        std.sys.Stdio.Capture.feed_text("{\"id\":\"x\",\"operation\":{\"kind\":\"sql.exists\",\"correlated\":\"resource\"}}\n")
+        std.sys.Stdio.Capture.feed_text("{\"id\":\"x\",\"operation\":{\"kind\":\"sql.isAuthorized\",\"correlated\":\"resource\"}}\n")
         run(false) ?? ()
         let output = std.sys.Stdio.Capture.stdout_text() ?? ""
         assert output.contains("\"id\":null")

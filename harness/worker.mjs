@@ -405,7 +405,13 @@ async function evaluate(bundle) {
           requestId: request.id,
           runtimeBindings: request.runtimeBindings,
           contextFacts: request.contextFacts,
-          operation,
+          operation: {
+            ...operation,
+            kind:
+              { "sql.exists": "sql.isAuthorized", "sql.enumerate": "sql.authorizedIds" }[
+                operation.kind
+              ] ?? operation.kind,
+          },
           ...(operation.kind.startsWith("sql.") ? { sqlContext } : {}),
         });
         if (snapshots) {

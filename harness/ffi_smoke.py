@@ -131,7 +131,7 @@ def main():
             assert call_raw(lib.verdict_decode_proof, *args, buf, size.value, C.byref(size)) == -2
             assert json.loads(bytes(buf[:size.value]))["error"]["code"] == "INVALID_JSON"
 
-        plan = compile_op({"operation": {"kind": "sql.exists", "actor": actor, "action": "read", "correlated": True},
+        plan = compile_op({"operation": {"kind": "sql.isAuthorized", "actor": actor, "action": "read", "correlated": True},
                            "sqlContext": {"startParameter": 2, "outerColumn": "d.id", "outerPhysicalType": "text"}})
         titles = [r[0] for r in db.execute(f"SELECT d.title FROM documents d WHERE d.tenant_id = ?1 AND ({plan['sql']}) ORDER BY d.id", {"1": "t1", **bind_params(plan["params"], start=2)})]
         assert titles == ["Alpha", "Beta"]

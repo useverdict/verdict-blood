@@ -21,6 +21,9 @@ function assertRow(row) {
 for await (const line of createInterface({input:process.stdin})) {
  const r=JSON.parse(line); let x={id:r.id,ok:true};
  if(r.op==='compile' && r.operation.kind!=='prove') {
+   if (r.operation.id === 'sql.exists' && r.operation.kind !== 'sql.isAuthorized') throw Error('exists translation failed');
+   if (r.operation.id === 'sql.enumerate' && r.operation.kind !== 'sql.authorizedIds') throw Error('enumerate translation failed');
+   if (['correlated', 'paired'].includes(r.operation.id) && r.operation.kind !== 'sql.isAuthorized') throw Error('predicate translation failed');
    const plans={
      authorize:{sql:'SELECT EXISTS(SELECT 1 FROM docs WHERE id = ?1) AS allowed',params:[{kind:'text',value:'a'}],resultKind:'boolean'},
      query:{sql:'SELECT id AS v0 FROM docs',resultKind:'tuples',resultTypes:['Document']},
