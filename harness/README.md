@@ -22,6 +22,8 @@ Run the worker unit test (uses SQLite only; no database server required):
 pnpm --dir harness test
 ```
 
+Run the seven-suite conformance report with `pnpm --dir harness conformance` (smoke) or `pnpm --dir harness conformance full`. Set `VERDICT_PG_TEST_URL` for PostgreSQL and `CONFORMANCE_REPORT_DIR` to save the JSON report and Markdown summary. Add `--build` to rebuild the compiler.
+
 ## Running `node harness/score.mjs`
 
 ```sh
