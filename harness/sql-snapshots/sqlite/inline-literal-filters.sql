@@ -119,26 +119,19 @@ FROM (
 -- op: query_6 | params: 1
 SELECT DISTINCT v0
 FROM (
-  SELECT rel_belongs_to_4."document_id" COLLATE BINARY AS v0
+  SELECT rel_belongs_to_3."document_id" COLLATE BINARY AS v0
   FROM "project_roles" AS rel_role_1
-  CROSS JOIN "project_documents" AS rel_belongs_to_4 ON rel_belongs_to_4."project_id" COLLATE BINARY = rel_role_1."project_id"
+  CROSS JOIN "project_documents" AS rel_belongs_to_3 ON rel_belongs_to_3."project_id" COLLATE BINARY = rel_role_1."project_id"
   WHERE rel_role_1."actor_id" COLLATE BINARY = ?1
     AND rel_role_1."role" COLLATE BINARY = 'admin'
-    AND rel_belongs_to_4."document_id" IS NOT NULL
+    AND rel_belongs_to_3."document_id" IS NOT NULL
   UNION ALL
-  SELECT rel_belongs_to_5."document_id" COLLATE BINARY AS v0
+  SELECT rel_belongs_to_4."document_id" COLLATE BINARY AS v0
   FROM "project_roles" AS rel_role_2
-  CROSS JOIN "project_documents" AS rel_belongs_to_5 ON rel_belongs_to_5."project_id" COLLATE BINARY = rel_role_2."project_id"
+  CROSS JOIN "project_documents" AS rel_belongs_to_4 ON rel_belongs_to_4."project_id" COLLATE BINARY = rel_role_2."project_id"
   WHERE rel_role_2."actor_id" COLLATE BINARY = ?1
-    AND rel_role_2."role" COLLATE BINARY = 'admin'
-    AND rel_belongs_to_5."document_id" IS NOT NULL
-  UNION ALL
-  SELECT rel_belongs_to_6."document_id" COLLATE BINARY AS v0
-  FROM "project_roles" AS rel_role_3
-  CROSS JOIN "project_documents" AS rel_belongs_to_6 ON rel_belongs_to_6."project_id" COLLATE BINARY = rel_role_3."project_id"
-  WHERE rel_role_3."actor_id" COLLATE BINARY = ?1
-    AND rel_role_3."role" COLLATE BINARY = 'editor'
-    AND rel_belongs_to_6."document_id" IS NOT NULL
+    AND rel_role_2."role" COLLATE BINARY = 'editor'
+    AND rel_belongs_to_4."document_id" IS NOT NULL
 ) AS matches
 
 -- op: query_7 | params: 1

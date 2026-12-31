@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { conformanceArgs } from "./conformance-args.mjs";
 import {
   mkdirSync,
   readdirSync,
@@ -195,7 +196,7 @@ function scenarios(log) {
     .map(q)
     .join(" ");
   const cmd = [resolve(values["conformance-cli"]), suite, "--worker", `blood=${worker}`, "--json"];
-  if (suite !== "negative") cmd.push("--dialect", values.dialect, "--require-telemetry");
+  cmd.push(...conformanceArgs(suite, values.dialect));
   if (suite !== "scenarios") cmd.push("--seeds", values.seeds);
   const run = spawnSync(process.execPath, cmd, {
     cwd: root,

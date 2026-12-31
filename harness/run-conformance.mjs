@@ -1,3 +1,4 @@
+import { conformanceArgs } from "./conformance-args.mjs";
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -61,7 +62,7 @@ const suites = definitions.map(([id, label, suite, dialect]) => {
           : 500
         : mode === "smoke"
           ? 25
-          : 100;
+          : 250;
   const target = dialect ? `blood-${dialect}` : "blood-negative";
   const worker = [
     process.execPath,
@@ -79,7 +80,7 @@ const suites = definitions.map(([id, label, suite, dialect]) => {
     "--worker",
     `${target}=${worker}`,
     "--json",
-    ...(dialect ? ["--dialect", dialect, "--require-telemetry"] : []),
+    ...conformanceArgs(suite, dialect),
     ...(suite === "scenarios" ? [] : ["--seeds", String(requested)]),
   ];
   console.log(`==> ${label} (${requested})`);

@@ -1,43 +1,55 @@
 -- op: authorize_0 | params: 2
 SELECT EXISTS (
   SELECT 1
-  FROM "documents" AS rel_in_workspace_1
-  JOIN "workspace_members" AS rel_is_member_2 ON rel_is_member_2."workspace_id" COLLATE BINARY = rel_in_workspace_1."workspace_id"
-  WHERE rel_in_workspace_1."id" COLLATE BINARY = ?1
-    AND rel_is_member_2."user_id" COLLATE BINARY = ?2
-  UNION ALL
-  SELECT 1
-  FROM "document_shares" AS rel_shared_with_3
-  WHERE rel_shared_with_3."document_id" COLLATE BINARY = ?1
-    AND rel_shared_with_3."user_id" COLLATE BINARY = ?2
+  WHERE (EXISTS (
+      SELECT 1
+      FROM "documents" AS rel_in_workspace_1
+      JOIN "workspace_members" AS rel_is_member_2 ON rel_is_member_2."workspace_id" COLLATE BINARY = rel_in_workspace_1."workspace_id"
+      WHERE rel_in_workspace_1."id" COLLATE BINARY = ?1
+        AND rel_is_member_2."user_id" COLLATE BINARY = ?2
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM "document_shares" AS rel_shared_with_3
+      WHERE rel_shared_with_3."document_id" COLLATE BINARY = ?1
+        AND rel_shared_with_3."user_id" COLLATE BINARY = ?2
+    ))
 ) AS allowed
 
 -- op: authorize_1 | params: 2
 SELECT EXISTS (
   SELECT 1
-  FROM "documents" AS rel_in_workspace_1
-  JOIN "workspace_members" AS rel_is_member_2 ON rel_is_member_2."workspace_id" COLLATE BINARY = rel_in_workspace_1."workspace_id"
-  WHERE rel_in_workspace_1."id" COLLATE BINARY = ?1
-    AND rel_is_member_2."user_id" COLLATE BINARY = ?2
-  UNION ALL
-  SELECT 1
-  FROM "document_shares" AS rel_shared_with_3
-  WHERE rel_shared_with_3."document_id" COLLATE BINARY = ?1
-    AND rel_shared_with_3."user_id" COLLATE BINARY = ?2
+  WHERE (EXISTS (
+      SELECT 1
+      FROM "documents" AS rel_in_workspace_1
+      JOIN "workspace_members" AS rel_is_member_2 ON rel_is_member_2."workspace_id" COLLATE BINARY = rel_in_workspace_1."workspace_id"
+      WHERE rel_in_workspace_1."id" COLLATE BINARY = ?1
+        AND rel_is_member_2."user_id" COLLATE BINARY = ?2
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM "document_shares" AS rel_shared_with_3
+      WHERE rel_shared_with_3."document_id" COLLATE BINARY = ?1
+        AND rel_shared_with_3."user_id" COLLATE BINARY = ?2
+    ))
 ) AS allowed
 
 -- op: authorize_2 | params: 2
 SELECT EXISTS (
   SELECT 1
-  FROM "documents" AS rel_in_workspace_1
-  JOIN "workspace_members" AS rel_is_member_2 ON rel_is_member_2."workspace_id" COLLATE BINARY = rel_in_workspace_1."workspace_id"
-  WHERE rel_in_workspace_1."id" COLLATE BINARY = ?1
-    AND rel_is_member_2."user_id" COLLATE BINARY = ?2
-  UNION ALL
-  SELECT 1
-  FROM "document_shares" AS rel_shared_with_3
-  WHERE rel_shared_with_3."document_id" COLLATE BINARY = ?1
-    AND rel_shared_with_3."user_id" COLLATE BINARY = ?2
+  WHERE (EXISTS (
+      SELECT 1
+      FROM "documents" AS rel_in_workspace_1
+      JOIN "workspace_members" AS rel_is_member_2 ON rel_is_member_2."workspace_id" COLLATE BINARY = rel_in_workspace_1."workspace_id"
+      WHERE rel_in_workspace_1."id" COLLATE BINARY = ?1
+        AND rel_is_member_2."user_id" COLLATE BINARY = ?2
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM "document_shares" AS rel_shared_with_3
+      WHERE rel_shared_with_3."document_id" COLLATE BINARY = ?1
+        AND rel_shared_with_3."user_id" COLLATE BINARY = ?2
+    ))
 ) AS allowed
 
 -- op: filter_3 | params: 2
@@ -71,15 +83,19 @@ WHERE rel_shared_with_3."document_id" IS NOT NULL
 -- op: sql_exists_5 | params: 1
 EXISTS (
   SELECT 1
-  FROM "documents" AS rel_in_workspace_1
-  JOIN "workspace_members" AS rel_is_member_2 ON rel_is_member_2."workspace_id" COLLATE BINARY = rel_in_workspace_1."workspace_id"
-  WHERE rel_in_workspace_1."id" COLLATE BINARY = c.id
-    AND rel_is_member_2."user_id" COLLATE BINARY = ?1
-  UNION ALL
-  SELECT 1
-  FROM "document_shares" AS rel_shared_with_3
-  WHERE rel_shared_with_3."document_id" COLLATE BINARY = c.id
-    AND rel_shared_with_3."user_id" COLLATE BINARY = ?1
+  WHERE (EXISTS (
+      SELECT 1
+      FROM "documents" AS rel_in_workspace_1
+      JOIN "workspace_members" AS rel_is_member_2 ON rel_is_member_2."workspace_id" COLLATE BINARY = rel_in_workspace_1."workspace_id"
+      WHERE rel_in_workspace_1."id" COLLATE BINARY = c.id
+        AND rel_is_member_2."user_id" COLLATE BINARY = ?1
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM "document_shares" AS rel_shared_with_3
+      WHERE rel_shared_with_3."document_id" COLLATE BINARY = c.id
+        AND rel_shared_with_3."user_id" COLLATE BINARY = ?1
+    ))
 )
 
 -- op: sql_enumerate_6 | params: 2

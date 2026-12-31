@@ -1,12 +1,13 @@
 -- op: authorize_0 | params: 2
 SELECT EXISTS (
   SELECT 1
-  FROM "repositories" AS rel_repo_visibility_1
-  WHERE rel_repo_visibility_1."visibility" COLLATE BINARY = 'public'
-    AND rel_repo_visibility_1."id" COLLATE BINARY = ?1
-  UNION ALL
-  SELECT 1
   WHERE (EXISTS (
+      SELECT 1
+      FROM "repositories" AS rel_repo_visibility_1
+      WHERE rel_repo_visibility_1."visibility" COLLATE BINARY = 'public'
+        AND rel_repo_visibility_1."id" COLLATE BINARY = ?1
+    )
+    OR (EXISTS (
       SELECT 1
       FROM "repo_roles" AS rel_has_role_2
       WHERE rel_has_role_2."user_id" COLLATE BINARY = ?2
@@ -20,18 +21,19 @@ SELECT EXISTS (
       WHERE rel_is_member_3."user_id" COLLATE BINARY = ?2
         AND rel_has_role_4."repo_id" COLLATE BINARY = ?1
         AND rel_has_role_4."role" COLLATE BINARY IN ('triage', 'write', 'admin')
-    ))
+    )))
 ) AS allowed
 
 -- op: authorize_1 | params: 2
 SELECT EXISTS (
   SELECT 1
-  FROM "repositories" AS rel_repo_visibility_1
-  WHERE rel_repo_visibility_1."visibility" COLLATE BINARY = 'public'
-    AND rel_repo_visibility_1."id" COLLATE BINARY = ?1
-  UNION ALL
-  SELECT 1
   WHERE (EXISTS (
+      SELECT 1
+      FROM "repositories" AS rel_repo_visibility_1
+      WHERE rel_repo_visibility_1."visibility" COLLATE BINARY = 'public'
+        AND rel_repo_visibility_1."id" COLLATE BINARY = ?1
+    )
+    OR (EXISTS (
       SELECT 1
       FROM "repo_roles" AS rel_has_role_2
       WHERE rel_has_role_2."user_id" COLLATE BINARY = ?2
@@ -45,7 +47,7 @@ SELECT EXISTS (
       WHERE rel_is_member_3."user_id" COLLATE BINARY = ?2
         AND rel_has_role_4."repo_id" COLLATE BINARY = ?1
         AND rel_has_role_4."role" COLLATE BINARY IN ('triage', 'write', 'admin')
-    ))
+    )))
 ) AS allowed
 
 -- op: authorize_2 | params: 2
@@ -133,12 +135,13 @@ WHERE rel_is_member_3."user_id" COLLATE BINARY = ?1
 -- op: sql_exists_6 | params: 1
 EXISTS (
   SELECT 1
-  FROM "repositories" AS rel_repo_visibility_1
-  WHERE rel_repo_visibility_1."visibility" COLLATE BINARY = 'public'
-    AND rel_repo_visibility_1."id" COLLATE BINARY = c.id
-  UNION ALL
-  SELECT 1
   WHERE (EXISTS (
+      SELECT 1
+      FROM "repositories" AS rel_repo_visibility_1
+      WHERE rel_repo_visibility_1."visibility" COLLATE BINARY = 'public'
+        AND rel_repo_visibility_1."id" COLLATE BINARY = c.id
+    )
+    OR (EXISTS (
       SELECT 1
       FROM "repo_roles" AS rel_has_role_2
       WHERE rel_has_role_2."user_id" COLLATE BINARY = ?1
@@ -152,7 +155,7 @@ EXISTS (
       WHERE rel_is_member_3."user_id" COLLATE BINARY = ?1
         AND rel_has_role_4."repo_id" COLLATE BINARY = c.id
         AND rel_has_role_4."role" COLLATE BINARY IN ('triage', 'write', 'admin')
-    ))
+    )))
 )
 
 -- op: sql_enumerate_7 | params: 2

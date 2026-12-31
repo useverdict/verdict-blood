@@ -222,15 +222,12 @@ const literal = (v) => {
   return "'" + String(x).replaceAll("'", "''") + "'";
 };
 function hostDomain(candidates, cols) {
-  if (dialect === "sqlite") {
-    // VALUES has no compound SELECT limit. Name its columns for correlation.
-    const rows = candidates.map((pair) => `(${pair.map(literal).join(", ")})`);
-    const fields = cols.map((col, i) => `column${i + 1} AS ${quote(col)}`);
-    return `SELECT ${fields.join(", ")} FROM (VALUES ${rows.join(", ")})`;
+  const rows = candidates.map((pair) => `(${pair.map(literal).join(", ")})`);
+  if (dialect === "pg") {
+    return `SELECT ${cols.map(quote).join(", ")} FROM (VALUES ${rows.join(", ")}) AS domain(${cols.map(quote).join(", ")})`;
   }
-  return candidates
-    .map((pair) => `SELECT ${pair.map((v, i) => `${literal(v)} AS ${quote(cols[i])}`).join(", ")}`)
-    .join(" UNION ALL ");
+  const fields = cols.map((col, i) => `column${i + 1} AS ${quote(col)}`);
+  return `SELECT ${fields.join(", ")} FROM (VALUES ${rows.join(", ")})`;
 }
 async function explainPlan(db, sql, params) {
   if (dialect === "sqlite") return db.exec("EXPLAIN QUERY PLAN " + sql, params);

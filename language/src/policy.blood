@@ -10,6 +10,7 @@ pub enum Problem {
     Invalid { message: str }
 }
 
+@derive(Eq)
 pub struct Term {
     pub name: str = ""
     pub typ: str = ""
@@ -17,6 +18,7 @@ pub struct Term {
     pub literal: bool = false
 }
 
+@derive(Eq)
 pub struct Atom {
     pub name: str
     pub args: Vec<Term>
