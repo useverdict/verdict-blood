@@ -1,5 +1,7 @@
 # Verdict for Blood
 
+[![BloodPkg](https://bloodpkg.org/badge/useverdict/verdict-blood.svg)](https://bloodpkg.org/pkg/useverdict/verdict-blood/)
+
 [Verdict](https://useverdict.dev) is a logic-to-SQL compiler for authorization. It compiles declarative authorization rules into parameterized SQL that runs directly against existing PostgreSQL or SQLite tables.
 
 This repository is an experimental implementation of the Verdict compiler in [Blood](https://blood-lang.org).
