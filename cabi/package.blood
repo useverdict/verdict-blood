@@ -1,6 +1,6 @@
 Package {
     name: "verdict.cabi"
-    version: "0.0.4"
+    version: "0.0.5"
     src: "src"
     caps: []
     deps: [Dep { name: "verdict" }]
