@@ -9,14 +9,7 @@ SELECT EXISTS (
       FROM "project_roles" AS rel_role_2
       WHERE rel_role_2."actor_id" COLLATE "C" = $2::text
         AND rel_role_2."project_id" COLLATE "C" = rel_belongs_to_1."project_id"
-        AND rel_role_2."role" COLLATE "C" = 'viewer'
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM "project_roles" AS rel_role_3
-      WHERE rel_role_3."actor_id" COLLATE "C" = $2::text
-        AND rel_role_3."project_id" COLLATE "C" = rel_belongs_to_1."project_id"
-        AND rel_role_3."role" COLLATE "C" = 'editor'
+        AND rel_role_2."role" COLLATE "C" IN ('viewer', 'editor')
     ))
     AND NOT EXISTS (
       SELECT 1
@@ -69,14 +62,7 @@ SELECT EXISTS (
       FROM "project_roles" AS rel_role_2
       WHERE rel_role_2."actor_id" COLLATE "C" = $2::text
         AND rel_role_2."project_id" COLLATE "C" = rel_belongs_to_1."project_id"
-        AND rel_role_2."role" COLLATE "C" = 'viewer'
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM "project_roles" AS rel_role_3
-      WHERE rel_role_3."actor_id" COLLATE "C" = $2::text
-        AND rel_role_3."project_id" COLLATE "C" = rel_belongs_to_1."project_id"
-        AND rel_role_3."role" COLLATE "C" = 'editor'
+        AND rel_role_2."role" COLLATE "C" IN ('viewer', 'editor')
     ))
     AND NOT EXISTS (
       SELECT 1
@@ -96,14 +82,7 @@ WHERE rel_belongs_to_1."document_id" IS NOT NULL
   FROM "project_roles" AS rel_role_2
   WHERE rel_role_2."actor_id" COLLATE "C" = $1::text
     AND rel_role_2."project_id" COLLATE "C" = rel_belongs_to_1."project_id"
-    AND rel_role_2."role" COLLATE "C" = 'viewer'
-)
-  OR EXISTS (
-  SELECT 1
-  FROM "project_roles" AS rel_role_3
-  WHERE rel_role_3."actor_id" COLLATE "C" = $1::text
-    AND rel_role_3."project_id" COLLATE "C" = rel_belongs_to_1."project_id"
-    AND rel_role_3."role" COLLATE "C" = 'editor'
+    AND rel_role_2."role" COLLATE "C" IN ('viewer', 'editor')
 ))
   AND NOT EXISTS (
   SELECT 1
@@ -122,14 +101,7 @@ WHERE rel_belongs_to_1."document_id" IS NOT NULL
   FROM "project_roles" AS rel_role_2
   WHERE rel_role_2."actor_id" COLLATE "C" = $1::text
     AND rel_role_2."project_id" COLLATE "C" = rel_belongs_to_1."project_id"
-    AND rel_role_2."role" COLLATE "C" = 'viewer'
-)
-  OR EXISTS (
-  SELECT 1
-  FROM "project_roles" AS rel_role_3
-  WHERE rel_role_3."actor_id" COLLATE "C" = $1::text
-    AND rel_role_3."project_id" COLLATE "C" = rel_belongs_to_1."project_id"
-    AND rel_role_3."role" COLLATE "C" = 'editor'
+    AND rel_role_2."role" COLLATE "C" IN ('viewer', 'editor')
 ))
   AND NOT EXISTS (
   SELECT 1
@@ -149,14 +121,7 @@ EXISTS (
       FROM "project_roles" AS rel_role_2
       WHERE rel_role_2."actor_id" COLLATE "C" = $1::text
         AND rel_role_2."project_id" COLLATE "C" = rel_belongs_to_1."project_id"
-        AND rel_role_2."role" COLLATE "C" = 'viewer'
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM "project_roles" AS rel_role_3
-      WHERE rel_role_3."actor_id" COLLATE "C" = $1::text
-        AND rel_role_3."project_id" COLLATE "C" = rel_belongs_to_1."project_id"
-        AND rel_role_3."role" COLLATE "C" = 'editor'
+        AND rel_role_2."role" COLLATE "C" IN ('viewer', 'editor')
     ))
     AND NOT EXISTS (
       SELECT 1
@@ -177,14 +142,7 @@ SELECT d.v0 FROM (
       FROM "project_roles" AS rel_role_2
       WHERE rel_role_2."actor_id" COLLATE "C" = $1::text
         AND rel_role_2."project_id" COLLATE "C" = rel_belongs_to_1."project_id"
-        AND rel_role_2."role" COLLATE "C" = 'viewer'
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM "project_roles" AS rel_role_3
-      WHERE rel_role_3."actor_id" COLLATE "C" = $1::text
-        AND rel_role_3."project_id" COLLATE "C" = rel_belongs_to_1."project_id"
-        AND rel_role_3."role" COLLATE "C" = 'editor'
+        AND rel_role_2."role" COLLATE "C" IN ('viewer', 'editor')
     ))
     AND NOT EXISTS (
       SELECT 1
@@ -195,14 +153,8 @@ SELECT d.v0 FROM (
 ) AS d WHERE d.v0 = ANY($2::text[])
 
 -- op: query_8 | params: 1
-SELECT rel_role_1."project_id" COLLATE "C" AS v0
+SELECT DISTINCT rel_role_1."project_id" COLLATE "C" AS v0
 FROM "project_roles" AS rel_role_1
 WHERE rel_role_1."project_id" IS NOT NULL
   AND rel_role_1."actor_id" COLLATE "C" = $1::text
-  AND rel_role_1."role" COLLATE "C" = 'viewer'
-UNION
-SELECT rel_role_2."project_id" COLLATE "C" AS v0
-FROM "project_roles" AS rel_role_2
-WHERE rel_role_2."project_id" IS NOT NULL
-  AND rel_role_2."actor_id" COLLATE "C" = $1::text
-  AND rel_role_2."role" COLLATE "C" = 'editor'
+  AND rel_role_1."role" COLLATE "C" IN ('viewer', 'editor')

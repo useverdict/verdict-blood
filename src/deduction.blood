@@ -33,7 +33,29 @@ priv struct Demand {
 }
 
 priv fn state(mut graph: Deduction, policy: verdict.language.Policy, demand: Demand) -> str {
-    let id = "${demand.relation}:${std.json.encode(demand.values)}"
+    // A moving endpoint belongs to the walk, not the specialization key.
+    // Keep the actual bound field for the reverse seed or final lookup.
+    let requested = demand.clone()
+    if !graph.proof && (demand.values.any { value => !value.is_empty() }) {
+        for rule in policy.rules {
+            if verdict.language.key(rule.head) != demand.relation {
+                continue
+            }
+            for atom in rule.body {
+                if !atom.op.is_empty() || verdict.language.key(atom) != demand.relation {
+                    continue
+                }
+                for i in 0..requested.values.len() {
+                    let head = rule.head.args[i]
+                    let prior = atom.args[i]
+                    if verdict.language.variable(head) && verdict.language.variable(prior) && head.name != prior.name {
+                        requested.values.replace(i,"") ?? ""
+                    }
+                }
+            }
+        }
+    }
+    let id = "${demand.relation}:${std.json.encode(requested.values)}"
     if !graph.sources.contains(id) {
         let source = source_for(policy,demand.relation)
         graph.sources.insert(id.clone(),source.clone())
@@ -49,7 +71,7 @@ priv fn state(mut graph: Deduction, policy: verdict.language.Policy, demand: Dem
             let known: Map<str,str> = Map.new()
             let compatible = true
             for i in 0..rule.head.args.len() {
-                let value = demand.values[i]
+                let value = requested.values[i]
                 let t = rule.head.args[i]
                 if !value.is_empty() {
                     if t.literal && (t.typ != "string" || t.value != value) {

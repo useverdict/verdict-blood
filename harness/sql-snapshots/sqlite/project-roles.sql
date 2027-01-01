@@ -9,14 +9,7 @@ SELECT EXISTS (
       FROM "project_roles" AS rel_role_2
       WHERE rel_role_2."actor_id" COLLATE BINARY = ?2
         AND rel_role_2."project_id" COLLATE BINARY = rel_belongs_to_1."project_id"
-        AND rel_role_2."role" COLLATE BINARY = 'viewer'
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM "project_roles" AS rel_role_3
-      WHERE rel_role_3."actor_id" COLLATE BINARY = ?2
-        AND rel_role_3."project_id" COLLATE BINARY = rel_belongs_to_1."project_id"
-        AND rel_role_3."role" COLLATE BINARY = 'editor'
+        AND rel_role_2."role" COLLATE BINARY IN ('viewer', 'editor')
     ))
     AND NOT EXISTS (
       SELECT 1
@@ -69,14 +62,7 @@ SELECT EXISTS (
       FROM "project_roles" AS rel_role_2
       WHERE rel_role_2."actor_id" COLLATE BINARY = ?2
         AND rel_role_2."project_id" COLLATE BINARY = rel_belongs_to_1."project_id"
-        AND rel_role_2."role" COLLATE BINARY = 'viewer'
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM "project_roles" AS rel_role_3
-      WHERE rel_role_3."actor_id" COLLATE BINARY = ?2
-        AND rel_role_3."project_id" COLLATE BINARY = rel_belongs_to_1."project_id"
-        AND rel_role_3."role" COLLATE BINARY = 'editor'
+        AND rel_role_2."role" COLLATE BINARY IN ('viewer', 'editor')
     ))
     AND NOT EXISTS (
       SELECT 1
@@ -97,14 +83,7 @@ SELECT d.v0 FROM (
       FROM "project_roles" AS rel_role_2
       WHERE rel_role_2."actor_id" COLLATE BINARY = ?1
         AND rel_role_2."project_id" COLLATE BINARY = rel_belongs_to_1."project_id"
-        AND rel_role_2."role" COLLATE BINARY = 'viewer'
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM "project_roles" AS rel_role_3
-      WHERE rel_role_3."actor_id" COLLATE BINARY = ?1
-        AND rel_role_3."project_id" COLLATE BINARY = rel_belongs_to_1."project_id"
-        AND rel_role_3."role" COLLATE BINARY = 'editor'
+        AND rel_role_2."role" COLLATE BINARY IN ('viewer', 'editor')
     ))
     AND NOT EXISTS (
       SELECT 1
@@ -126,14 +105,7 @@ WHERE rel_belongs_to_1."document_id" COLLATE BINARY >= ''
   FROM "project_roles" AS rel_role_2
   WHERE rel_role_2."actor_id" COLLATE BINARY = ?1
     AND rel_role_2."project_id" COLLATE BINARY = rel_belongs_to_1."project_id"
-    AND rel_role_2."role" COLLATE BINARY = 'viewer'
-)
-  OR EXISTS (
-  SELECT 1
-  FROM "project_roles" AS rel_role_3
-  WHERE rel_role_3."actor_id" COLLATE BINARY = ?1
-    AND rel_role_3."project_id" COLLATE BINARY = rel_belongs_to_1."project_id"
-    AND rel_role_3."role" COLLATE BINARY = 'editor'
+    AND rel_role_2."role" COLLATE BINARY IN ('viewer', 'editor')
 ))
   AND NOT EXISTS (
   SELECT 1
@@ -153,14 +125,7 @@ EXISTS (
       FROM "project_roles" AS rel_role_2
       WHERE rel_role_2."actor_id" COLLATE BINARY = ?1
         AND rel_role_2."project_id" COLLATE BINARY = rel_belongs_to_1."project_id"
-        AND rel_role_2."role" COLLATE BINARY = 'viewer'
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM "project_roles" AS rel_role_3
-      WHERE rel_role_3."actor_id" COLLATE BINARY = ?1
-        AND rel_role_3."project_id" COLLATE BINARY = rel_belongs_to_1."project_id"
-        AND rel_role_3."role" COLLATE BINARY = 'editor'
+        AND rel_role_2."role" COLLATE BINARY IN ('viewer', 'editor')
     ))
     AND NOT EXISTS (
       SELECT 1
@@ -181,14 +146,7 @@ SELECT d.v0 FROM (
       FROM "project_roles" AS rel_role_2
       WHERE rel_role_2."actor_id" COLLATE BINARY = ?1
         AND rel_role_2."project_id" COLLATE BINARY = rel_belongs_to_1."project_id"
-        AND rel_role_2."role" COLLATE BINARY = 'viewer'
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM "project_roles" AS rel_role_3
-      WHERE rel_role_3."actor_id" COLLATE BINARY = ?1
-        AND rel_role_3."project_id" COLLATE BINARY = rel_belongs_to_1."project_id"
-        AND rel_role_3."role" COLLATE BINARY = 'editor'
+        AND rel_role_2."role" COLLATE BINARY IN ('viewer', 'editor')
     ))
     AND NOT EXISTS (
       SELECT 1
@@ -201,17 +159,8 @@ SELECT d.v0 FROM (
 )
 
 -- op: query_8 | params: 1
-SELECT DISTINCT v0
-FROM (
-  SELECT rel_role_1."project_id" COLLATE BINARY AS v0
-  FROM "project_roles" AS rel_role_1
-  WHERE rel_role_1."project_id" IS NOT NULL
-    AND rel_role_1."actor_id" COLLATE BINARY = ?1
-    AND rel_role_1."role" COLLATE BINARY = 'viewer'
-  UNION ALL
-  SELECT rel_role_2."project_id" COLLATE BINARY AS v0
-  FROM "project_roles" AS rel_role_2
-  WHERE rel_role_2."project_id" IS NOT NULL
-    AND rel_role_2."actor_id" COLLATE BINARY = ?1
-    AND rel_role_2."role" COLLATE BINARY = 'editor'
-) AS matches
+SELECT DISTINCT rel_role_1."project_id" COLLATE BINARY AS v0
+FROM "project_roles" AS rel_role_1
+WHERE rel_role_1."project_id" IS NOT NULL
+  AND rel_role_1."actor_id" COLLATE BINARY = ?1
+  AND rel_role_1."role" COLLATE BINARY IN ('viewer', 'editor')

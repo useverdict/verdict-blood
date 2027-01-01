@@ -339,7 +339,11 @@ priv fn finish_rule(mut plan: Plan, policy: verdict.language.Policy, target: Sou
     for a in r.body {
         if a.neg {
             for child in premise(mut plan, policy,a,vars)? {
-                row.checks.push(exists(mut plan, child,true))
+                if child.sources.is_empty() && child.checks.is_empty() && child.guards.len() == 1 && plan.nodes[child.guards[0].id] is .Exists(body,false) {
+                    row.checks.push(add(mut plan, Tree.Exists(body,true)))
+                } else {
+                    row.checks.push(exists(mut plan, child,true))
+                }
             }
         } else if !a.op.is_empty() {
             let left = scalar(mut plan, policy,a.args[0],vars,"")
@@ -493,6 +497,9 @@ priv fn reverse_slot(node: Source, id: str, inputs: Vec<Field>) -> u64 {
             for i in 0..inputs.len() {
                 let head = r.head.args[i]
                 let prior = a.args[i]
+                if head == prior && head.literal {
+                    continue
+                }
                 if !verdict.language.variable(head) || !verdict.language.variable(prior) || head.typ != prior.typ {
                     return inputs.len()
                 }
@@ -782,6 +789,9 @@ priv fn query(mut plan: Plan, policy: verdict.language.Policy, op: Operation, k:
     }
     let tagged = compatible_names.len() > 1
     let distinct = false
+    let bound = op.args.all { arg => arg.free.is_empty() }
+    plan.decision = bound
+    let tests: Vec<Node> = []
     for name in compatible_names {
         let relation_key = "$name/${op.args.len()}"
         let source = source_for(policy,relation_key)
@@ -806,7 +816,26 @@ priv fn query(mut plan: Plan, policy: verdict.language.Policy, op: Operation, k:
             values.push(v.known.clone())
             inputs.push(v)
         }
-        for result in root(mut plan, policy,relation_key,inputs,values)? {
+        let rows = root(mut plan, policy,relation_key,inputs,values)?
+        if bound && !rows.is_empty() {
+            let row = if rows.len() == 1 { rows[0].clone() } else { existence(mut plan, rows,inputs) }
+            if !row.sources.is_empty() {
+                tests.push(exists(mut plan, row,false))
+            } else if row.checks.is_empty() && row.guards.is_empty() {
+                return select_sql(mut plan, row,[named(mut plan, number(mut plan,"1"),"v0")])
+            } else {
+                tests.push(add(mut plan, Tree.And(predicates(row))))
+            }
+            continue
+        }
+        if free.len() == 1 && rows.len() > 1 && (op.args.filter { arg => !arg.free.is_empty() }).len() == 1 {
+            for i in 0..op.args.len() {
+                if !op.args[i].free.is_empty() {
+                    rows = group_projection(mut plan, rows,i)
+                }
+            }
+        }
+        for result in rows {
             let row = result.clone()
             let fields: Vec<Node> = []
             let seen: Map<str,Field> = Map.new()
@@ -834,6 +863,10 @@ priv fn query(mut plan: Plan, policy: verdict.language.Policy, op: Operation, k:
             branches.push(select_sql(mut plan, row,columns))
         }
         types = signature
+    }
+    if !tests.is_empty() {
+        let condition = if tests.len() == 1 { tests[0] } else { add(mut plan, Tree.Group(add(mut plan, Tree.Or(tests,true)))) }
+        return select_sql(mut plan, Branch { checks: [condition] },[named(mut plan, number(mut plan,"1"),"v0")])
     }
     if branches.is_empty() {
         return select_sql(mut plan, Branch { checks: [add(mut plan, Tree.Truth(false))] },[named(mut plan, number(mut plan,"1"),"v0")])
@@ -891,7 +924,7 @@ priv fn decision(mut plan: Plan, policy: verdict.language.Policy, op: Operation,
             rows = [existence(mut plan, rows,inputs)]
         }
         if rows.len() > 1 && empty(inputs[2].expr) && op.pairs.is_empty() {
-            rows = group_projection(mut plan, rows)
+            rows = group_projection(mut plan, rows,2)
         }
         for row in rows {
             let columns: Vec<Node> = []
@@ -916,17 +949,39 @@ priv fn decision(mut plan: Plan, policy: verdict.language.Policy, op: Operation,
 @derive(Eq,Hash)
 priv struct ProjectionKey {
     source: Node = Node {}
+    table: str = ""
+    lookup: Node = Node {}
+    filter: str = ""
     column: str = ""
 }
 
 // A shared mapped column can supply the result for several alternatives.
 // Keep the projected scan once and test each remaining join as a semijoin.
-priv fn group_projection(mut plan: Plan, rows: Vec<Branch>) -> Vec<Branch> {
+priv fn group_projection(mut plan: Plan, rows: Vec<Branch>, slot: u64) -> Vec<Branch> {
     let groups: std.OrderedMap<ProjectionKey,Vec<Branch>> = std.OrderedMap.new()
     let keys: Vec<ProjectionKey> = []
     for row in rows {
         let key = ProjectionKey {}
-        let value = row.fields[2].expr
+        let value = row.fields[slot].expr
+        if plan.nodes[value.id] is .MappedColumn(alias,col) && !row.sources.is_empty() && row.sources[0].alias == alias {
+            let table = physical_table(plan,row.sources[0])
+            if !table.is_empty() {
+                // Keep a selective driver in place. A joined projection
+                // needs a shared lookup on the driver itself.
+                for check in row.checks {
+                    if plan.nodes[check.id] is .Compare(left,"=",right,_) && plan.nodes[right.id] is .Bind(_) {
+                        let filter = probe_column(plan,left,alias)
+                        if !filter.is_empty() {
+                            key = ProjectionKey { table: table.clone(),column: col.clone(),lookup: right,filter: filter }
+                            break
+                        }
+                    }
+                }
+                if empty(key.lookup) && row.sources.len() == 1 {
+                    key = ProjectionKey { table: table,column: col.clone() }
+                }
+            }
+        }
         if plan.nodes[value.id] is .Column(alias,col) {
             for scan in row.sources {
                 if scan.alias == alias && plan.nodes[scan.body.id] is .Named(body,_) && plan.nodes[body.id] is .Derived(query) && plan.nodes[query.id] is .Reuse(_) {
@@ -934,7 +989,7 @@ priv fn group_projection(mut plan: Plan, rows: Vec<Branch>) -> Vec<Branch> {
                 }
             }
         }
-        if empty(key.source) {
+        if empty(key.source) && key.table.is_empty() {
             key.column = "${keys.len()}"
         }
         if !groups.contains(key) {
@@ -947,17 +1002,38 @@ priv fn group_projection(mut plan: Plan, rows: Vec<Branch>) -> Vec<Branch> {
     let result: Vec<Branch> = []
     for key in keys {
         let members = groups.get(key) ?? []
+        if !key.table.is_empty() {
+            members = merge_probes(mut plan, members)
+            // Without a common lookup, an OR across different indexed
+            // columns can turn independent seeks into a full scan.
+            if empty(key.lookup) {
+                for member in members {
+                    result.push(member.clone())
+                }
+                continue
+            }
+        }
         if members.len() == 1 {
             result.push(members[0].clone())
             continue
         }
-        let value = members[0].fields[2].clone()
+        let value = members[0].fields[slot].clone()
         let name = qualifier(plan,value.expr)
         let row = Branch { fields: members[0].fields.clone(),sources: members[0].sources.filter { scan => scan.alias == name } }
         let tests: Vec<Node> = []
+        if !empty(key.lookup) {
+            for check in members[0].checks {
+                if plan.nodes[check.id] is .Compare(left,"=",right,_) && right == key.lookup && probe_column(plan,left,name) == key.filter {
+                    row.checks.push(check)
+                }
+            }
+        }
         for member in members {
             let branch = member.clone()
-            let alias = qualifier(plan,branch.fields[2].expr)
+            let alias = qualifier(plan,branch.fields[slot].expr)
+            if !empty(key.lookup) {
+                branch.checks = branch.checks.filter { check => !(plan.nodes[check.id] is .Compare(left,"=",right,_) && right == key.lookup && probe_column(plan,left,alias) == key.filter) }
+            }
             branch.sources = branch.sources.filter { scan => scan.alias != alias }
             if branch.sources.is_empty() && predicates(branch).is_empty() {
                 tests.clear()
@@ -972,7 +1048,7 @@ priv fn group_projection(mut plan: Plan, rows: Vec<Branch>) -> Vec<Branch> {
         if !tests.is_empty() {
             row.checks.push(add(mut plan, Tree.Group(add(mut plan, Tree.Or(tests,true)))))
         }
-        if plan.features.index_ranges && (members.any { m => m.sources.len() > 1 }) {
+        if key.table.is_empty() && plan.features.index_ranges && (members.any { m => m.sources.len() > 1 }) {
             let distinct = select_sql(mut plan, row,[named(mut plan, value.expr,key.column)])
             if plan.nodes[distinct.id] is .Select(projections,joins,checks,_) {
                 let query = add(mut plan, Tree.Select(projections.clone(),joins.clone(),checks.clone(),true))

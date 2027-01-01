@@ -185,7 +185,7 @@ priv fn render(mut w: Writer, node: Node, inline: bool) {
             w.out.push_str(name)
         }
         .MappedColumn(alias,name) => {
-            w.out.push_str(alias)
+            w.out.push_str(w.aliases.lookup(alias) ?? alias)
             w.out.push_byte(46)
             w.out.push_str(quote(name))
         }
