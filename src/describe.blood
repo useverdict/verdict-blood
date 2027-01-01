@@ -72,7 +72,7 @@ priv fn collect_entities(atom: verdict.language.Atom, mut entities: Set<str>) {
 }
 
 // Capture public names before specialization assigns internal variant names.
-priv fn metadata(mut policy: verdict.language.Policy) -> str fails { Problem } {
+priv fn metadata(mut policy: verdict.language.Policy, logical_only: bool) -> str fails { Problem } {
     let tables: Vec<str> = []
     let contexts: Vec<str> = []
     let globals: Vec<str> = []
@@ -102,7 +102,7 @@ priv fn metadata(mut policy: verdict.language.Policy) -> str fails { Problem } {
                 types.push(arg.typ.clone())
             }
             contexts.push(std.json.encode(DescribedContext { predicate: head.name.clone(), argumentTypes: types }))
-        } else {
+        } else if !logical_only {
             let columns: Vec<DescribedColumn> = []
             for i in 0..mapping.columns.len() {
                 columns.push(DescribedColumn { name: mapping.columns[i].clone(), sqlType: mapping.physical[i].clone() })

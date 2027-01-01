@@ -86,6 +86,9 @@ pub struct Request {
     pub policyVd: str = ""
     pub profile: str = ""
     pub dialect: str = ""
+    pub hostMode: str = ""
+    pub ignoreDatabaseDirectives: bool = false
+    pub synthesizeUndeclaredFacts: bool = false
     pub tables: Vec<Table> = []
     pub sqlContext: SqlContext = SqlContext {}
     pub templateOnly: bool = false
@@ -121,14 +124,40 @@ priv struct Template {
     result: str
 }
 
+priv fn request_policy(req: Request) -> verdict.language.Policy fails { Problem } {
+    let policy = parse(req.policyVd,req.profile,verdict.language.ParseOptions {
+        host_mode: req.hostMode.clone()
+        ignore_database_directives: req.ignoreDatabaseDirectives
+        synthesize_undeclared_facts: req.synthesizeUndeclaredFacts
+    })?
+    if req.hostMode == "mapped" && !req.dialect.is_empty() {
+        let declared = match policy.dialect {
+            .Postgres => "postgres"
+            .Sqlite => "sqlite"
+        }
+        if req.dialect != declared {
+            fail .Invalid { message: "requested dialect disagrees with @database" }
+        }
+    }
+    policy
+}
+
 pub fn load(req: Request) -> Session fails { Problem } {
-    let policy = parse(req.policyVd,req.profile)?
-    policy.schema = !req.tables.is_empty()
+    let policy = request_policy(req)?
+    let logical_only = req.hostMode == "managed" || req.hostMode == "test"
+    policy.schema = !logical_only && !req.tables.is_empty()
     if req.dialect == "sqlite" {
         policy.dialect = .Sqlite
     }
     for m in mut policy.mappings {
         let contextual = req.contextPredicates.contains(m.head.name)
+        if logical_only {
+            m.table = ""
+            m.columns.clear()
+            m.physical.clear()
+            m.primary_key = ""
+            m.filters.clear()
+        }
         if m.table.is_empty() && !m.context {
             m.table = m.head.name.clone()
             for i in 0..m.head.args.len() {
@@ -138,7 +167,11 @@ pub fn load(req: Request) -> Session fails { Problem } {
             m.context = contextual
         }
     }
-    let description = metadata(mut policy)?
+    let description = metadata(mut policy,logical_only)?
+    if logical_only {
+        infer_storage(mut policy)
+        return Session { policy: policy, description: description }
+    }
     match policy.dialect {
         .Postgres => ()
         .Sqlite => {
@@ -162,8 +195,11 @@ priv fn invalid_json_response(detail: str, id: str = "null") -> str {
 priv fn answer(req: Request, negative: bool, mut sessions: Map<str,Session>) -> str fails { Problem } {
     let id = std.json.encode(req.id)
     if negative {
-        let _policy = parse(req.policyVd,"")?
+        let _policy = request_policy(req)?
         return "{\"id\":$id,\"ok\":true,\"rejected\":false}"
+    }
+    if req.op == "frontend" {
+        return describe(load(req)?,req.id)
     }
     if req.op == "load" {
         if req.sessionId.trim().is_empty() {
