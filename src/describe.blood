@@ -141,6 +141,7 @@ priv fn metadata(mut policy: verdict.language.Policy) -> str fails { Problem } {
     }
     specialize(mut policy)?
     let fields: Vec<str> = [
+        "\"dataInvariants\":${data_invariants(policy)}",
         "\"predicateSignatures\":${signatures(policy,predicates)}",
         "\"authorizations\":${authorizations(policy)}",
         "\"protocolVersion\":$protocol_version",
@@ -154,6 +155,58 @@ priv fn metadata(mut policy: verdict.language.Policy) -> str fails { Problem } {
         "\"actions\":${std.json.encode(sorted_names(actions))}"
     ]
     std.text.join(fields,",")
+}
+
+@derive(std.Json)
+priv struct DescribedInvariant {
+    id: str
+    @std.Json(omit_empty)
+    label: str
+    rule: str
+    @std.Json(omit_empty)
+    rationale: str
+    predicates: Vec<str>
+    contextPredicates: Vec<str>
+}
+
+// DNF expansion and specialization keep each declaration's branches together.
+priv fn data_invariants(policy: verdict.language.Policy) -> str {
+    let context_keys: Set<str> = Set.new()
+    for mapping in policy.mappings {
+        if mapping.context {
+            context_keys.insert(verdict.language.key(mapping.head))
+        }
+    }
+    let result: Vec<DescribedInvariant> = []
+    let i: u64 = 0
+    while i < policy.invariants.len() {
+        let source = policy.invariants[i].source.clone()
+        let names: Set<str> = Set.new()
+        let contexts: Set<str> = Set.new()
+        while i < policy.invariants.len() && policy.invariants[i].source.id == source.id {
+            let item = policy.invariants[i]
+            collect_predicates(item.premise,context_keys,mut names,mut contexts)
+            collect_predicates(item.conclusion,context_keys,mut names,mut contexts)
+            i += 1
+        }
+        result.push(DescribedInvariant {
+            id: source.id,label: source.label,rule: source.rule,rationale: source.rationale,
+            predicates: sorted_names(names),contextPredicates: sorted_names(contexts)
+        })
+    }
+    std.json.encode(result)
+}
+
+priv fn collect_predicates(atoms: Vec<verdict.language.Atom>, context_keys: Set<str>, mut names: Set<str>, mut contexts: Set<str>) {
+    for atom in atoms {
+        if atom.op.is_empty() {
+            let name = atom.name.split("#")[0]
+            names.insert(name.clone())
+            if context_keys.contains(verdict.language.key(atom)) {
+                contexts.insert(name.clone())
+            }
+        }
+    }
 }
 
 // Specialization assigns one variant per distinct signature. Keep the public

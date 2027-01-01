@@ -37,12 +37,9 @@ priv fn check_terms(policy: Policy, a: Atom, mut qualifiers: Map<str,str>) fails
     }
 }
 
-priv fn check_rule(policy: Policy, r: Rule, options: ParseOptions) fails { Problem } {
+priv fn bound_names(body: Vec<Atom>) -> Set<str> {
     let names: Set<str> = Set.new()
-    let qualifiers: Map<str,str> = Map.new()
-    check_terms(policy,r.head,mut qualifiers)?
-    for a in r.body {
-        check_terms(policy,a,mut qualifiers)?
+    for a in body {
         if a.op.is_empty() && !a.neg {
             for t in a.args {
                 if variable(t) {
@@ -53,7 +50,7 @@ priv fn check_rule(policy: Policy, r: Rule, options: ParseOptions) fails { Probl
     }
     loop {
         let before = names.len()
-        for a in r.body {
+        for a in body {
             if a.op == "=" {
                 for i in 0..2 {
                     if bound(a.args[1-i],names) && variable(a.args[i]) {
@@ -66,6 +63,16 @@ priv fn check_rule(policy: Policy, r: Rule, options: ParseOptions) fails { Probl
             break
         }
     }
+    names
+}
+
+priv fn check_rule(policy: Policy, r: Rule, options: ParseOptions) fails { Problem } {
+    let qualifiers: Map<str,str> = Map.new()
+    check_terms(policy,r.head,mut qualifiers)?
+    for a in r.body {
+        check_terms(policy,a,mut qualifiers)?
+    }
+    let names = bound_names(r.body)
     for t in r.head.args {
         let terminal = policy.profile == "authorization" && one_of(["allow","deny"],r.head.name) && r.head.args.len() == 3
         if t.name == "_" || (terminal && ( (!t.typ.is_empty() && !bound(t,names)))) {
@@ -150,6 +157,169 @@ pub fn logical(policy: Policy, t: Term, vars: Map<str,str>) -> str {
     vars.get(t.name) ?? ""
 }
 
+priv struct Alternative {
+    body: Vec<Atom> = []
+    vars: Map<str,str> = Map.new()
+}
+
+pub fn match_types(policy: Policy, a: Atom, types: Vec<str>, mut vars: Map<str,str>) -> bool {
+    for i in 0..a.args.len() {
+        let t = a.args[i]
+        let typ = logical(policy,t,vars)
+        if !typ.is_empty() && !types[i].is_empty() && typ != types[i] {
+            return false
+        }
+        if variable(t) && !types[i].is_empty() {
+            vars.insert(t.name.clone(),types[i].clone())
+        }
+    }
+    true
+}
+
+pub fn argument_types(a: Atom) -> Vec<str> {
+    let types: Vec<str> = []
+    for t in a.args {
+        types.push(t.typ.clone())
+    }
+    types
+}
+
+priv fn resolve_constants(policy: Policy, mut atoms: Vec<Atom>) fails { Problem } {
+    for a in mut atoms {
+        for t in mut a.args {
+            if t.name.starts_with("$") {
+                let value = policy.globals.get(t.name) ?? { fail .Invalid { message: "unknown invariant constant" } }
+                if !value.literal {
+                    fail .Invalid { message: "runtime variable in invariant" }
+                }
+                t = value
+            }
+        }
+    }
+}
+
+// Preserve the selected signature even for independent wildcards.
+priv fn invariant_types(policy: Policy, atoms: Vec<Atom>, qualifiers: Map<str,str>) -> Vec<Alternative> fails { Problem } {
+    let branches: Vec<Alternative> = [Alternative { vars: qualifiers.clone() }]
+    for a in atoms {
+        if !a.op.is_empty() {
+            for branch in mut branches {
+                branch.body.push(a.clone())
+            }
+            continue
+        }
+        let signatures: Vec<Vec<str>> = []
+        for m in policy.mappings {
+            if key(m.head) == key(a) {
+                let types = argument_types(m.head)
+                if !signatures.contains(types) {
+                    signatures.push(types)
+                }
+            }
+        }
+        let next: Vec<Alternative> = []
+        for branch in branches {
+            for types in signatures {
+                let candidate = branch.clone()
+                if match_types(policy,a,types,mut candidate.vars) {
+                    let typed = a.clone()
+                    for i in 0..typed.args.len() {
+                        typed.args[i].typ = types[i].clone()
+                    }
+                    candidate.body.push(typed)
+                    next.push(candidate)
+                    if next.len() > 4096 {
+                        fail .Invalid { message: "too many typed invariant alternatives" }
+                    }
+                }
+            }
+        }
+        branches = next
+    }
+    let valid: Vec<Alternative> = []
+    for branch in mut branches {
+        loop {
+            let before = branch.vars.len()
+            for a in atoms {
+                if a.op == "=" {
+                    for i in 0..2 {
+                        let t = a.args[i]
+                        let typ = logical(policy,a.args[1-i],branch.vars)
+                        if variable(t) && !typ.is_empty() && !branch.vars.contains(t.name) {
+                            branch.vars.insert(t.name.clone(),typ)
+                        }
+                    }
+                }
+            }
+            if branch.vars.len() == before {
+                break
+            }
+        }
+        let compatible = for a in atoms {
+            if !a.op.is_empty() {
+                let left = logical(policy,a.args[0],branch.vars)
+                let right = logical(policy,a.args[1],branch.vars)
+                if left.is_empty() || left != right || (entity(left) && !one_of(["=","!="],a.op)) {
+                    break false
+                }
+            }
+        } else { true }
+        if compatible {
+            valid.push(branch.clone())
+        }
+    }
+    valid
+}
+
+priv fn validate_invariants(mut policy: Policy) fails { Problem } {
+    let invariants = std.mem.take(mut policy.invariants)
+    for original in invariants {
+        let item = original.clone()
+        resolve_constants(policy,mut item.premise)?
+        resolve_constants(policy,mut item.conclusion)?
+        let atoms = item.premise.clone()
+        for a in item.conclusion {
+            atoms.push(a.clone())
+        }
+        let qualifiers: Map<str,str> = Map.new()
+        for a in atoms {
+            check_terms(policy,a,mut qualifiers)?
+            if a.op.is_empty() {
+                let k = key(a)
+                if policy.profile == "authorization" && one_of(["allow","deny","authorize"],a.name) {
+                    fail .Invalid { message: "terminal predicate in invariant" }
+                }
+                for rule in policy.rules {
+                    if key(rule.head) == k && !rule.body.is_empty() {
+                        fail .Invalid { message: "derived predicate in invariant" }
+                    }
+                }
+            }
+        }
+        let bindings = if item.negated && item.premise.is_empty() { atoms.clone() } else { item.premise.clone() }
+        let names = bound_names(bindings)
+        for a in atoms {
+            for t in a.args {
+                if !bound(t,names) {
+                    fail .Invalid { message: "unbound invariant variable" }
+                }
+            }
+        }
+        let branches = invariant_types(policy,atoms,qualifiers)?
+        if branches.is_empty() {
+            fail .Invalid { message: "no matching invariant declaration" }
+        }
+        for branch in branches {
+            let split = item.premise.len()
+            policy.invariants.push(Invariant {
+                source: item.source.clone(), negated: item.negated,
+                premise: branch.body.slice(0,split),
+                conclusion: branch.body.slice(split,branch.body.len())
+            })
+        }
+    }
+}
+
 priv fn validate(mut policy: Policy, options: ParseOptions) fails { Problem } {
     for m in policy.mappings {
         let k = key(m.head)
@@ -203,6 +373,7 @@ priv fn validate(mut policy: Policy, options: ParseOptions) fails { Problem } {
             }
         }
     }
+    validate_invariants(mut policy)?
     for r in policy.rules {
         check_rule(policy,r,options)?
     }

@@ -119,6 +119,16 @@ Response (success):
   "authorizations": [
     { "actorType": "User", "resourceType": "Document", "actions": ["read", "write"], "openAction": false }
   ],
+  "dataInvariants": [
+    {
+      "id": "disjoint_token_member",
+      "label": "disjoint_token_member",
+      "rule": "assume not (member(u) and token_group(u, g))",
+      "rationale": "external tokens exclude local membership",
+      "predicates": ["member", "token_group"],
+      "contextPredicates": ["token_group"]
+    }
+  ],
   "compileMicros": 12
 }
 ```
@@ -131,6 +141,7 @@ Response (success):
 - `predicates`, `entityTypes`, `actions`: deterministically sorted string arrays reflecting public policy symbols (unaffected by internal specialization).
 - `predicateSignatures`: deterministically sorted array of `{ predicate, arity, signatures }` entries for public predicates (unaffected by internal specialization). Each entry's `signatures` is a sorted list of argument-type tuples using `"any"` for untyped positions; under the `"authorization"` profile, `authorize` derives its signatures from `allow`.
 - `authorizations`: deterministically sorted array of `{ actorType, resourceType, actions, openAction }` entries grouped by `(actorType, resourceType)` from `allow` rules, with sorted literal `actions` and boolean `openAction` (`true` when an `allow` rule accepts a non-literal/variable action). Always `[]` under the `"general"` profile.
+- `dataInvariants`: array of `{ id, label?, rule, rationale?, predicates, contextPredicates }` entries for `@data_invariant` declarations in source declaration order (`[]` when none are declared). Each declaration appears once, deduplicated across disjunctive premise branches and specialized predicate variants: `id` is the statement label or 1-based `#assume_<k>` ordinal across all top-level `assume` statements, `label` and `rationale` are omitted when empty, `rule` is the canonical pre-specialization `assume ...` text, `predicates` is the sorted list of referenced public predicate names, and `contextPredicates` is the sorted list of referenced `@context` predicate names (distinguishing `@context` overloads from non-context overloads of the same predicate).
 
 #### `compile` — compile one operation against a loaded session
 

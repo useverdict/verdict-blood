@@ -10,7 +10,7 @@ Concise, self-contained contract for the `.vd` policy language accepted by the V
   - Predicates, variables, rule labels: `[a-z][a-zA-Z0-9_]*` (lowercase initial, typically `snake_case`).
   - Entity types: `[A-Z][a-zA-Z0-9_]*` (`PascalCase`), excluding reserved primitive spellings.
 - **Reserved keywords:** `if`, `and`, `or`, `not`, `true`, `false`.
-- **Contextual keywords:** `declare`, `const`, `let`, `test`, `assert`, `commit`, `delete`, `query`, `invariant`, `assume` (remain valid predicate names when followed by `(`).
+- **Contextual keywords:** `declare`, `const`, `let`, `test`, `verify`, `assert`, `commit`, `delete`, `query`, `assume` (remain valid predicate names when followed by `(`; `verify` and `assume` also remain valid statement labels when followed by `:`).
 - **Reserved type spellings (rejected as entity types or aliases):**
   - Canonical primitive types: `int`, `string`, `boolean`, `timestamptz`.
   - Rejected aliases/entity names: `Int`, `Integer`, `integer`, `Number`, `number`, `String`, `Boolean`, `Bool`, `bool`.
@@ -101,7 +101,31 @@ owner_read: allow(user: User, "read", doc: Document) if
 ```
 - Multiple rules for the same predicate are additive (`or` alternatives); rule order never affects semantics.
 - Bodyless rules with variables are invalid.
-- Inline `test "..." { ... }`, `invariant "..." { ... }`, and `assume ...;` blocks (if present in a `.vd` file) are ignored during library/SQL compilation.
+- Statement labels (`label: ...`) share a single policy-wide namespace across rules, static facts, bare `assume` statements, and `@data_invariant` assumptions; duplicate labels are rejected.
+- Inline `test "..." { ... }`, `verify "..." { ... }`, and bare `assume ...;` statements (without `@data_invariant`) are ignored during library/SQL compilation. Bare `assume ...;` statements must terminate with `;` and stay at root scope.
+
+### Data invariants
+
+```verdict
+@data_invariant("single owner per document")
+unique_owner: assume u1 = u2 if owner(u1, doc) and owner(u2, doc);
+
+@data_invariant
+assume not (archived(doc) and published(doc));
+```
+
+A `@data_invariant` directive declares a validated base-fact assumption at root scope:
+
+- **Syntax:** `@data_invariant` or `@data_invariant("rationale")`, followed by an optional `<label>:` and `assume <conclusion> [if <premise>];` (trailing `;` is required). Empty `()`, non-string, or multi-argument rationales are rejected.
+- **Identifiers and ordinals:** Labeled invariants use `<label>` as their `id` (sharing the policy-wide statement-label namespace). Unlabeled invariants receive `#assume_<k>`, where `<k>` is the 1-based source-order ordinal across all top-level `assume` statements in the policy, including both `@data_invariant` assumptions and bare `assume ...;` statements.
+- **Canonical `rule` text:** Computed from the parsed statement before specialization as `assume <conclusion>` or `assume <conclusion> if <premise>`. Leading `not` tokens on the conclusion are normalized by parity (for example, `not not p(x)` normalizes to `p(x)`). Negated multi-atom conjunctions render as `assume not (a and b)`.
+- **Conclusion and premise forms:** Positive conclusions must be a single atom (predicate or comparison) and require an `if <premise>`. Negated conclusions allow a single atom or a conjunction (`not (a and b)`) and may omit `if <premise>`. Disjunction (`or`) and nested `not` inside conclusions are rejected. Premises may use `and` and `or`.
+- **Validation rules:**
+  - Every referenced predicate must be a declared base predicate (`declare`, `@table`, or `@context`) with no derivation rules; undeclared and derived predicates are rejected.
+  - Compile-time `const $name` constants are inlined; runtime `declare $name` variables and unknown `$name` references are rejected.
+  - Under the `"authorization"` profile, `allow`, `deny`, and `authorize` are rejected.
+  - Every variable must be range-restricted (bound by positive predicate atoms or `=` unification) in every `or` premise branch, or in the positive conclusion atoms for a bodyless negated invariant.
+  - Variable type qualifiers must agree, every atom must match a declared predicate signature, comparison operands must share a logical type, and ordering comparisons (`<`, `<=`, `>`, `>=`) on entity identities are rejected.
 
 ### Statement tags
 
@@ -116,7 +140,7 @@ Add tags after a rule or ground fact, before the optional semicolon. Tags record
 
 Use `#key` or `#key:value` with no spaces around the punctuation. Keys match `[a-zA-Z_][a-zA-Z0-9_-]*`. Unquoted values match `[a-zA-Z0-9_.-]+`. For other nonempty values, use a double-quoted string with the usual escapes.
 
-A tag block applies its tags to every enclosed rule and fact. Nested blocks and postfix tags add to the inherited set. Each distinct key and value pair appears once, sorted by key and then value. Declarations remain visible outside the block. Keep database and profile directives at file scope.
+A tag block applies its tags to every enclosed rule and fact. Nested blocks and postfix tags add to the inherited set. Each distinct key and value pair appears once, sorted by key and then value. Declarations remain visible outside the block, and statement labels inside a tag block still share the policy-wide label namespace. Keep `@database`, `@profile`, `@data_invariant`, bare `assume`, `test`, and `verify` blocks at root scope; assumptions do not accept postfix `#tag` annotations.
 
 ### Operators and precedence (highest to lowest)
 1. Comparisons (non-associative): `=`, `!=`, `<`, `<=`, `>`, `>=` (also callable as `eq(a, b)`, `neq(a, b)`, `lt(a, b)`, `lte(a, b)`, `gt(a, b)`, `gte(a, b)`).

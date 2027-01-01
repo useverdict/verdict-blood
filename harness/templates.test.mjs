@@ -520,3 +520,28 @@ test("SQLite hoists only shared lookups across a mapped union", () => {
   assert.doesNotMatch(plans[1].sql, /\bOR\b/);
   db.close();
 });
+
+test("describe groups invariant branches and distinguishes context overloads", () => {
+  const policyVd = `
+    @context declare p(int);
+    @context declare p(string);
+    @table("pairs", a: "integer", b: "integer") declare p(int,int);
+    declare q(int);
+    assume not q(1);
+    @data_invariant("unique") unique_pair: assume x = y if p(x,y) or q(x) and q(y);
+    @data_invariant assume not p(x);
+  `;
+  const [loaded, meta] = requests([{ op: "load", policyVd }, { op: "describe" }]);
+  assert.equal(loaded.ok, true, JSON.stringify(loaded));
+  assert.deepEqual(meta.dataInvariants, [
+    {
+      id: "unique_pair",
+      label: "unique_pair",
+      rule: "assume x = y if p(x, y) or q(x) and q(y)",
+      rationale: "unique",
+      predicates: ["p", "q"],
+      contextPredicates: [],
+    },
+    { id: "#assume_3", rule: "assume not p(x)", predicates: ["p"], contextPredicates: ["p"] },
+  ]);
+});

@@ -63,6 +63,7 @@ test "describe reports sorted public policy metadata and rejects unknown session
     let _loaded = verdict.response(std.json.encode(request),false,mut sessions)
     let query = "{\"id\":\"d\",\"op\":\"describe\",\"sessionId\":\"s\"}"
     let result = verdict.response(query,false,mut sessions)
+    assert result.contains("\"dataInvariants\":[]")
     assert result.contains("\"protocolVersion\":1")
     assert result.contains("\"dialect\":\"sqlite\"")
     assert result.contains("\"profile\":\"authorization\"")
