@@ -70,6 +70,8 @@ pub struct Mapping {
 }
 
 pub struct Policy {
+    pub has_database: bool = false
+    pub has_physical_mappings: bool = false
     pub schema: bool = false
     pub profile: str = "authorization"
     pub dialect: Dialect = .Postgres
@@ -315,7 +317,7 @@ priv fn lex(source: str) -> Vec<str> fails { Problem } {
             if i < source.len() && source.byte(i) == 61 {
                 i += 1
             }
-        } else if !byte_in([40,41,44,46,58,59,64,123,125],b) {
+        } else if !byte_in([40,41,44,46,58,59,63,64,123,125],b) {
             fail .Invalid { message: "unexpected character" }
         }
         tokens.push(source[start..i].clone())
@@ -557,7 +559,7 @@ priv fn condition(mut p: Parser, filter: bool, depth: u64) -> Vec<Vec<Atom>> fai
     branches
 }
 
-priv fn compatible(typ: str, physical: str) -> bool {
+pub fn compatible(typ: str, physical: str) -> bool {
     if typ == "int" {
         return one_of(["integer","bigint","timestamptz:s","timestamptz:ms"],physical)
     }
@@ -567,9 +569,10 @@ priv fn compatible(typ: str, physical: str) -> bool {
     one_of(["text","varchar","uuid"],physical)
 }
 
-priv fn mapping(mut p: Parser, mut policy: Policy, context: bool, table: bool) fails { Problem } {
+priv fn mapping(mut p: Parser, mut policy: Policy, mut labels: Set<str>, context: bool, table: bool) fails { Problem } {
     let m = Mapping { head: Atom { name: "", args: [] }, context: context }
     if table {
+        policy.has_physical_mappings = true
         expect(mut p,"(")?
         m.table = unquote(next(mut p)?)?
         if m.table.is_empty() {
@@ -587,7 +590,7 @@ priv fn mapping(mut p: Parser, mut policy: Policy, context: bool, table: bool) f
             expect(mut p,"(")?
             if annotation == "primary_key" && m.primary_key.is_empty() {
                 m.primary_key = unquote(next(mut p)?)?
-                if m.primary_key.is_empty() || !m.columns.contains(m.primary_key) {
+                if m.primary_key.is_empty() {
                     fail .Invalid { message: "primary key must name a mapped column" }
                 }
             } else if annotation == "where" && m.filters.is_empty() {
@@ -598,17 +601,11 @@ priv fn mapping(mut p: Parser, mut policy: Policy, context: bool, table: bool) f
             expect(mut p,")")?
         }
     }
-    expect(mut p,"declare")?
+    if table || context {
+        let _label = statement_label(mut p,mut labels)?
+        expect(mut p,"declare")?
+    }
     m.head = atom(mut p,next(mut p)?,true)?
-    if table && m.columns.len() != m.head.args.len() {
-        fail .Invalid { message: "mapping arity" }
-    }
-    for i in 0..m.head.args.len() {
-        let t = m.head.args[i]
-        if (!t.name.is_empty() && t.typ.is_empty()) || (table && !compatible(t.typ,m.physical[i])) {
-            fail .Invalid { message: "invalid declaration" }
-        }
-    }
     policy.mappings.push(m)
 }
 
@@ -692,6 +689,8 @@ priv fn bare_assumption(p: Parser) -> bool {
 
 /// Select the profile and optional validation rules for a policy.
 pub struct ParseOptions {
+    pub host_mode: str = ""
+    pub ignore_database_directives: bool = false
     /// Preserve each ground assertion, including repeated facts with different tags.
     pub allow_duplicate_facts: bool = false
     pub profile: str = "authorization"
@@ -708,10 +707,15 @@ pub fn parse(source: str, profile: str) -> Policy fails { Problem } {
 
 /// Parse and validate a policy, including predicate dependencies and logical types.
 pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Policy fails { Problem } {
+    let policy = parse_syntax(source,options)?
+    validate(mut policy,options)?
+    policy
+}
+
+priv fn parse_syntax(source: str, options: ParseOptions) -> Policy fails { Problem } {
     let profile = options.profile
     let p = Parser { tokens: lex(source)? }
     let policy = Policy {}
-    let has_database = false
     if profile == "general" {
         policy.profile = profile.clone()
     } else if !profile.is_empty() && profile != "authorization" {
@@ -723,7 +727,11 @@ pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Pol
     let ordinal: u64 = 0
     let scopes: Vec<Vec<Tag>> = []
     while !peek(p).is_empty() {
+        let label = statement_label(mut p,mut labels)?
         let name = next(mut p)?
+        if !label.is_empty() && (name == "@" || name == "}") {
+            fail .Invalid { message: "expected statement after label" }
+        }
         if name == "}" {
             if scopes.is_empty() {
                 fail .Invalid { message: "unexpected }" }
@@ -761,10 +769,10 @@ pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Pol
                 let value = unquote(next(mut p)?)?
                 expect(mut p,")")?
                 if directive == "database" {
-                    if has_database || !one_of(["postgres","sqlite"],value) {
+                    if policy.has_database || !one_of(["postgres","sqlite"],value) {
                         fail .Invalid { message: "invalid database" }
                     }
-                    has_database = true
+                    policy.has_database = true
                     policy.dialect = if value == "sqlite" { .Sqlite } else { .Postgres }
                 } else {
                     if explicit || !one_of(["authorization","general"],value) || (!profile.is_empty() && profile != value) {
@@ -773,12 +781,15 @@ pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Pol
                     explicit = true
                     policy.profile = value
                 }
+                if peek(p) == ";" {
+                    p.pos += 1
+                }
                 continue
             }
             if directive != "table" && directive != "context" {
                 fail .Invalid { message: "unexpected directive" }
             }
-            mapping(mut p,mut policy,directive == "context",directive == "table")?
+            mapping(mut p,mut policy,mut labels,directive == "context",directive == "table")?
         } else if (name == "declare" || name == "const") && peek(p).starts_with("$") {
             let global = next(mut p)?
             if !identifier(global[1..global.len()]) || policy.globals.contains(global) {
@@ -798,8 +809,9 @@ pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Pol
             }
             policy.globals.insert(global,t)
         } else if name == "declare" && peek(p) != "(" {
-            p.pos -= 1
-            mapping(mut p,mut policy,false,false)?
+            mapping(mut p,mut policy,mut labels,false,false)?
+        } else if one_of(["commit","delete","let","query","assert"],name) && peek(p) != "(" {
+            fail .Invalid { message: "script statement $name is not allowed in a policy" }
         } else if one_of(["test","verify"],name) && peek(p).starts_with("\"") {
             if !scopes.is_empty() {
                 fail .Invalid { message: "block inside tag block" }
@@ -816,10 +828,7 @@ pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Pol
                 }
             }
         } else {
-            p.pos -= 1
-            let _label = statement_label(mut p,mut labels)?
-            let pred = next(mut p)?
-            if pred == "assume" && bare_assumption(p) {
+            if name == "assume" && bare_assumption(p) {
                 if !scopes.is_empty() {
                     fail .Invalid { message: "assumption inside tag block" }
                 }
@@ -828,10 +837,15 @@ pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Pol
                 if accept(mut p,"if") {
                     skip_formula(mut p,0)?
                 }
-                expect(mut p,";")?
+                if peek(p) == ";" {
+                    p.pos += 1
+                }
                 continue
             }
-            let head = atom(mut p,pred,false)?
+            let head = atom(mut p,name,false)?
+            if peek(p) == "?" {
+                fail .Invalid { message: "script statement query is not allowed in a policy" }
+            }
             if !p.attributes.is_empty() {
                 fail .Invalid { message: "attribute in head" }
             }
@@ -862,7 +876,6 @@ pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Pol
     if !scopes.is_empty() {
         fail .Invalid { message: "unclosed tag block" }
     }
-    validate(mut policy,options)?
     policy
 }
 

@@ -321,14 +321,48 @@ priv fn validate_invariants(mut policy: Policy) fails { Problem } {
 }
 
 priv fn validate(mut policy: Policy, options: ParseOptions) fails { Problem } {
+    let mode = options.host_mode
+    if !one_of(["","mapped","managed","test"],mode) {
+        fail .Invalid { message: "unknown host mode" }
+    }
+    if mode == "mapped" && !policy.has_database {
+        fail .Invalid { message: "mapped mode requires @database" }
+    }
+    if mode == "managed" && !options.ignore_database_directives && (policy.has_database || policy.has_physical_mappings) {
+        fail .Invalid { message: "physical database directives are not allowed in managed mode" }
+    }
+    let logical_only = mode == "managed" || mode == "test"
     for m in policy.mappings {
         let k = key(m.head)
+        if mode == "mapped" && m.table.is_empty() && !m.context {
+            fail .Invalid { message: "mapped declaration $k requires @table or @context" }
+        }
+        let physical = !logical_only && !m.table.is_empty()
+        if physical && m.columns.len() != m.head.args.len() {
+            fail .Invalid { message: "mapping arity" }
+        }
+        if physical && !m.primary_key.is_empty() && !m.columns.contains(m.primary_key) {
+            fail .Invalid { message: "primary key must name a mapped column" }
+        }
+        let sqlite = physical && policy.has_database && policy.dialect is .Sqlite
+        for i in 0..m.head.args.len() {
+            let t = m.head.args[i]
+            if sqlite && !one_of(["text","integer","boolean"],m.physical[i]) {
+                fail .Invalid { message: "unsupported SQLite column type ${m.physical[i]}" }
+            }
+            if (!t.name.is_empty() && t.typ.is_empty()) || (physical && !compatible(t.typ,m.physical[i])) {
+                fail .Invalid { message: "invalid declaration" }
+            }
+        }
         let types: Vec<str> = []
         for t in m.head.args {
             types.push(t.typ.clone())
         }
         policy.types.insert(k.clone(),types)
         policy.graph.insert(k,[])
+        if logical_only {
+            continue
+        }
         for clause in m.filters {
             for a in clause {
                 let t = a.args[0]
@@ -367,6 +401,8 @@ priv fn validate(mut policy: Policy, options: ParseOptions) fails { Problem } {
             for a in r.body {
                 if a.op.is_empty() && a.args.len() >= 1 && a.args.len() <= 3 && !policy.graph.contains(key(a)) {
                     let k = key(a)
+                    let head = Atom { name: a.name.clone(), args: Vec.filled(a.args.len(),Term {}) }
+                    policy.mappings.push(Mapping { head: head })
                     policy.types.insert(k.clone(),Vec.filled(a.args.len(),""))
                     policy.graph.insert(k,[])
                 }

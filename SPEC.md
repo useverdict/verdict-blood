@@ -32,7 +32,7 @@ Stdout must contain **only** one JSON object per response line; diagnostics or d
 
 ### 2.1 `--compile-stdio` commands
 
-Every request has a string `id` and string `op` (`"load"`, `"describe"`, `"compile"`, or `"unload"`). Every response echoes `id` and sets `ok: true` or `ok: false`.
+Every request has a string `id` and string `op` (`"load"`, `"describe"`, `"frontend"`, `"compile"`, `"decodeProof"`, or `"unload"`). Every response echoes `id` and sets `ok: true` or `ok: false`.
 
 #### `load` — parse, validate, and cache one policy session
 
@@ -61,6 +61,14 @@ Request:
 - `dialect`: `"postgres"` or `"sqlite"`.
 - `profile`: `"authorization"` or `"general"`.
 - `tables` (optional): physical schema metadata matching `SemanticBundle.physicalTables` (useful for Level 1 canonical 1:1 table projections or schema checks). Note that unqualified `@table("foo", ...)` references resolve against the active database search path (`search_path` in PostgreSQL, `main` in SQLite), so the compiler must **not** force a `"public".` prefix onto unqualified table names.
+- `hostMode` (optional string, default `""`): controls frontend validation and physical-mapping handling for the loaded policy:
+  - `""` (omitted or empty): legacy default mode; preserves existing behavior (`@database(...)` optional, physical `@table(...)` mappings validated and emitted).
+  - `"mapped"`: requires a root-level `@database(...)` directive in `policyVd`; when the request also specifies `dialect`, `@database(...)` must match the requested `dialect` (missing or mismatched `@database(...)` fails with `COMPILE_ERROR`). Each predicate declaration requires `@table(...)` or `@context`. The compiler validates column types, primary keys, and row filters.
+  - `"managed"`: rejects physical mappings (`@database(...)`, `@table(...)`, `@primary_key(...)`, `@where(...)`) with `COMPILE_ERROR` unless `ignoreDatabaseDirectives` is `true`.
+  - `"test"`: accepts policies with or without physical mappings and ignores physical mapping validation.
+  - Any other non-empty `hostMode` value fails with `COMPILE_ERROR`.
+- `ignoreDatabaseDirectives` (optional boolean, default `false`): when `true` under `hostMode: "managed"`, accepts database directives and skips physical mapping validation. The compiler still validates predicate signatures and uses `@database(...)` to select the dialect.
+- `synthesizeUndeclaredFacts` (optional boolean, default `false`): when `true`, registers undeclared rule-body predicates (arities 1–3) as base fact predicates with untyped positions during validation instead of rejecting them as unknown predicates.
 
 Response (success):
 ```json
@@ -142,6 +150,28 @@ Response (success):
 - `predicateSignatures`: deterministically sorted array of `{ predicate, arity, signatures }` entries for public predicates (unaffected by internal specialization). Each entry's `signatures` is a sorted list of argument-type tuples using `"any"` for untyped positions; under the `"authorization"` profile, `authorize` derives its signatures from `allow`.
 - `authorizations`: deterministically sorted array of `{ actorType, resourceType, actions, openAction }` entries grouped by `(actorType, resourceType)` from `allow` rules, with sorted literal `actions` and boolean `openAction` (`true` when an `allow` rule accepts a non-literal/variable action). Always `[]` under the `"general"` profile.
 - `dataInvariants`: array of `{ id, label?, rule, rationale?, predicates, contextPredicates }` entries for `@data_invariant` declarations in source declaration order (`[]` when none are declared). Each declaration appears once, deduplicated across disjunctive premise branches and specialized predicate variants: `id` is the statement label or 1-based `#assume_<k>` ordinal across all top-level `assume` statements, `label` and `rationale` are omitted when empty, `rule` is the canonical pre-specialization `assume ...` text, `predicates` is the sorted list of referenced public predicate names, and `contextPredicates` is the sorted list of referenced `@context` predicate names (distinguishing `@context` overloads from non-context overloads of the same predicate).
+- **Managed and test host modes:** When a session is loaded with `hostMode: "managed"` or `hostMode: "test"`, `describe` reports logical `predicateSignatures`, `predicates`, `entityTypes`, `actions`, `globals`, `authorizations`, and `contextPredicates`, emits an empty `tables: []` array, and resolves `dialect` using the existing dialect rules (`"postgres"` or `"sqlite"`).
+
+#### `frontend` — parse, validate, and describe without creating a session
+
+Validates a policy and returns the `describe` response envelope directly without storing a session or requiring `sessionId`.
+
+Request:
+```json
+{
+  "id": "req_fe",
+  "op": "frontend",
+  "dialect": "postgres",
+  "profile": "authorization",
+  "hostMode": "managed",
+  "ignoreDatabaseDirectives": false,
+  "synthesizeUndeclaredFacts": false,
+  "policyVd": "declare member(User, Document);\nallow(u: User, \"read\", d: Document) if member(u, d);"
+}
+```
+- Accepts the same policy and frontend-mode fields as `load` (`policyVd`, optional `dialect`, `profile`, `tables`, `contextPredicates`, `hostMode`, `ignoreDatabaseDirectives`, `synthesizeUndeclaredFacts`).
+- On success, returns the same JSON envelope as `describe` (`id`, `ok: true`, `protocolVersion`, `dialect`, `profile`, `tables`, `contextPredicates`, `globals`, `predicates`, `entityTypes`, `actions`, `predicateSignatures`, `authorizations`, `dataInvariants`, `compileMicros`). Under `"managed"` and `"test"` host modes, `tables` is `[]`, logical signatures and `contextPredicates` are populated, and `dialect` follows the existing resolution rules.
+- On parse or validation failure, returns `{ "id": "...", "ok": false, "error": { "code": "COMPILE_ERROR", "message": "..." } }`.
 
 #### `compile` — compile one operation against a loaded session
 
@@ -331,6 +361,9 @@ Response: `{ "id": "req_3", "ok": true }`
 ### 2.2 `--negative-stdio` contract
 
 Request: `{ "id": "neg_1", "policyVd": "<arbitrary/mutated .vd text>" }`
+
+Optional validation fields matching `load` (`profile`, `dialect`, `hostMode`, `ignoreDatabaseDirectives`, `synthesizeUndeclaredFacts`) are also accepted so callers can test malformed or mode-incompatible policies under a specific host mode. Omitting them preserves legacy default validation.
+
 Response:
 ```json
 {
@@ -374,6 +407,7 @@ blood build verdict.cabi --dev --emit cdylib --emit-header bin/verdict.h --rt-pr
 - Native `cdylib` exports return `0` on a runtime trap; immediately check `verdict_rt_last_trap_code()` on the **same OS thread** before calling `verdict_rt_thread_leave()` (`0` = no trap), and read `verdict_rt_last_trap_msg()` (if non-null) for diagnostics.
 - Session handles are cross-thread shared handles with exclusive access; callers must serialize concurrent calls targeting the same handle.
 - C ABI requests accept the same JSON objects as `--compile-stdio` without requiring `id`, `op`, or `sessionId`. Responses use the same JSON format without `compileMicros` or a trailing newline, and `id` defaults to `""` when omitted.
+- `verdict_session_load` accepts the optional frontend-mode fields (`hostMode`, `ignoreDatabaseDirectives`, `synthesizeUndeclaredFacts`) with the same validation semantics as `--compile-stdio` `load`, and `verdict_session_describe` returns the matching `describe` envelope (including `tables: []`, logical signatures, `contextPredicates`, and existing `dialect` resolution when the session was loaded in `"managed"` or `"test"` mode).
 
 See [`BINDING_GUIDE.md`](BINDING_GUIDE.md) for full host-language integration details and a Python `ctypes` example.
 

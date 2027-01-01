@@ -132,3 +132,14 @@ test "decodeProof preserves scalar and identity terms" {
     let output = verdict.response("{\"id\":\"x\",\"op\":\"decodeProof\",\"rows\":[{\"vertex\":null,\"premises\":[[\"p\",\"boolean\",1,\"int\",\"9223372036854775807\",\"User\",\"a\",\"timestamptz\",\"1969-12-31T23:59:59.123000Z\"]]}]}",false,mut sessions)
     assert output.contains("\"epochMicros\":\"-877000\",\"iso\":\"1969-12-31T23:59:59.123000Z\"")
 }
+
+test "managed frontend ignores database directives only when requested" {
+    provide { std.sys.Stdio.Capture } {
+        let request = "\"op\":\"frontend\",\"hostMode\":\"managed\",\"policyVd\":\"@database(\\\"sqlite\\\")\""
+        std.sys.Stdio.Capture.feed_text("{\"id\":\"strict\",$request}\n{\"id\":\"ignore\",$request,\"ignoreDatabaseDirectives\":true}\n")
+        run(false) ?? ()
+        let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert output.contains("\"id\":\"strict\",\"ok\":false")
+        assert output.contains("\"id\":\"ignore\",\"ok\":true")
+    }
+}

@@ -180,12 +180,13 @@ test "bare assumptions preserve predicate errors and directive boundaries" {
         "assume(a, b, c) and p(a);",
         "assume(1,); p(1);",
         "assume x = y @data_invariant assume p(x) if q(x);",
-        "assume x = y @database(\"sqlite\") declare p(int);",
-        "assume x = y"
+        "assume x = y @database(\"bad\") declare p(int);"
     ] {
         let result = try parse(source,"")
         assert result.is_err()
     }
+    let mapped = parse("assume x = y @database(\"sqlite\") declare p(int);","")?
+    assert mapped.has_database
     let policy = parse("assume (a = b) if p(a,b); assume (p(x) and q(x)); assume(1,2,3); p(1);","")?
     assert policy.rules.len() == 2
     assert policy.rules[0].head.name == "assume"
@@ -241,12 +242,11 @@ test "invariant rules render stable dot attributes and round trip" {
     assert again.invariants[0].source.rule == rule
 }
 
-test "bare assumptions require a terminator at the formula boundary" {
+test "bare assumptions reject postfix tags and preserve duplicate label checks" {
     for statement in [
         "assume not p(1) #tag;",
         "lbl: assume not p(1) #tag;",
-        "assume not p(1) duplicate: p(2); duplicate: p(3);",
-        "assume x = y p(1);"
+        "assume not p(1) duplicate: p(2); duplicate: p(3);"
     ] {
         assert (try parse("declare p(int); $statement","")).is_err()
     }
@@ -260,4 +260,90 @@ test "bare assumptions discard compound formulas and isolate attributes" {
     }
     let policy = parse("$source $product; p(1);","")?
     assert policy.rules.len() == 1
+}
+
+test "policy compilation skips verification and rejects script statements" {
+    let policy = parse("verify \"check\" { commit { p(1); } p(x)? } verify(1);","")?
+    assert policy.rules.len() == 1
+    for source in ["commit {}","delete p(1);","let $$x = 1;","query {}","p(x)?","assert p(1);"] {
+        assert rejection(source,ParseOptions {}).contains("script statement")
+    }
+}
+
+test "assume accepts EOF without a semicolon" {
+    let policy = parse("assume p(1)","")?
+    assert policy.rules.is_empty()
+}
+
+test "assume ends after its optional condition" {
+    let policy = parse("assume p(1) if q(1) p(2); r(x) if p(x);","")?
+    assert policy.rules.len() == 2
+    assert policy.rules[1].head.name == "r"
+    let attributes = parse("assume p(x.id) p(2);","")?
+    assert attributes.rules.len() == 1
+}
+
+test "assume leaves a following mutation for policy validation" {
+    assert rejection("assume p(1) delete p(1); p(2);",ParseOptions {}).contains("script statement delete")
+}
+
+test "explicit SQLite mappings reject PostgreSQL column types" {
+    let mapping = "@table(\"t\", id: \"bigint\") declare p(int);"
+    let sqlite = "@database(\"sqlite\") $mapping"
+    assert (try parse(sqlite,"")).is_err()
+    assert (try parse("@database(\"postgres\") $mapping","")).is_ok()
+    assert (try parse(mapping,"")).is_ok()
+    assert (try parse_policy(sqlite,ParseOptions { host_mode: "test" })).is_ok()
+}
+
+test "labels cover declarations blocks assumptions and clauses" {
+    let source = "@database(\"sqlite\"); @profile(\"general\");"
+    source.push("@table(\"items\", id: \"integer\") @primary_key(\"id\") @where(id > 0) items_decl: declare p(int);")
+    source.push("@context ctx_decl: declare visible(Document); input: declare q(int);")
+    source.push("declare: declare $$g: int; const: const $$k = 1;")
+    source.push("check: verify \"ok\" { fact: p(1); nested: commit { p(2); } } sample: test \"ok\" { fact: p(1); }")
+    source.push("hint: assume p(1); @data_invariant(\"reason\") guard: assume not p(1);")
+    source.push("@tag(#a, #b) { fact: p(1) #c #d; rule: r(x) if p(x); }")
+    let policy = parse(source,"")?
+    assert policy.has_database && policy.dialect is .Sqlite
+    assert policy.profile == "general"
+    assert policy.mappings.len() == 3
+    assert policy.mappings[0].primary_key == "id"
+    assert policy.mappings[1].context
+    assert policy.globals.contains("$$g") && policy.globals.contains("$$k")
+    assert policy.invariants[0].source.id == "guard"
+    assert policy.rules.len() == 2
+    assert policy.rules[0].tags.len() == 4
+}
+
+test "labeled contextual calls remain predicates" {
+    for name in ["verify","test","commit","delete","query","assert","declare","const","let","assume","equals","contains","null"] {
+        let policy = parse("l1: $name(1);","")?
+        assert policy.rules[0].head.name == name
+    }
+}
+
+test "labels are unique across statement kinds and tag scopes" {
+    for source in [
+        "a: declare p(int); a: const $$k = 1;",
+        "a: declare $$g: int; @context a: declare p(int);",
+        "@table(\"t\", id: \"integer\") a: declare p(int); @tag(#x) { a: p(1); }",
+        "a: verify \"ok\" {} a: test \"ok\" {}",
+        "@tag(#x) { a: declare p(int); } a: verify \"ok\" {}",
+        "a: test \"ok\" {} @data_invariant a: assume not p(1);"
+    ] {
+        assert rejection(source,ParseOptions {}) == "invalid or duplicate label"
+    }
+    for statement in ["a: verify \"ok\" {}", "a: test \"ok\" {}"] {
+        assert rejection("@tag(#x) { $statement }",ParseOptions {}) == "block inside tag block"
+    }
+    for directive in ["@database(\"sqlite\")","@profile(\"general\")","@tag(#x) {}","@context declare p(int);","@data_invariant assume not p(1);"] {
+        assert (try parse("a: $directive","")).is_err()
+    }
+}
+
+test "labeled scripts retain policy diagnostics" {
+    for statement in ["commit {}","delete p(1);","let $$x = 1;","query {}","assert p(1);","p(1)?;","query(1)?;"] {
+        assert rejection("l1: $statement",ParseOptions {}).contains("script statement")
+    }
 }

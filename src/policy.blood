@@ -5,8 +5,10 @@ pub enum Problem {
 }
 
 // Preserve the compiler's public error type at the language boundary.
-priv fn parse(source: str, profile: str) -> verdict.language.Policy fails { Problem } {
-    verdict.language.parse(source,profile) catch {
+priv fn parse(source: str, profile: str, options: verdict.language.ParseOptions = verdict.language.ParseOptions {}) -> verdict.language.Policy fails { Problem } {
+    let settings = options.clone()
+    settings.profile = profile.clone()
+    verdict.language.parse_policy(source,settings) catch {
         verdict.language.Problem.Invalid { message } => { fail .Invalid { message: message } }
     }
 }

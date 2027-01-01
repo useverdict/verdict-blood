@@ -1,16 +1,16 @@
-# Verdict Policy Language (`.vd`) Reference
+# Verdict Language (`.vd`) Reference
 
-Concise, self-contained contract for the `.vd` policy language accepted by the Verdict SQL compiler.
+Concise, self-contained contract for Verdict (`.vd`) programs accepted by the Verdict SQL compiler.
 
 ## 1. Lexical Rules
 
 - **Line comments:** `// ...` to end of line. (No `/* */` block comments.)
 - **Semicolons:** Statements conventionally end with `;` (the parser accepts adjacent statements without trailing semicolons where unambiguous).
 - **Identifiers:**
-  - Predicates, variables, rule labels: `[a-z][a-zA-Z0-9_]*` (lowercase initial, typically `snake_case`).
+  - Predicates, variables, statement labels: `[a-z][a-zA-Z0-9_]*` (lowercase initial, typically `snake_case`).
   - Entity types: `[A-Z][a-zA-Z0-9_]*` (`PascalCase`), excluding reserved primitive spellings.
 - **Reserved keywords:** `if`, `and`, `or`, `not`, `true`, `false`.
-- **Contextual keywords:** `declare`, `const`, `let`, `test`, `verify`, `assert`, `commit`, `delete`, `query`, `assume` (remain valid predicate names when followed by `(`; `verify` and `assume` also remain valid statement labels when followed by `:`).
+- **Contextual keywords:** `declare`, `const`, `let`, `test`, `verify`, `assert`, `commit`, `delete`, `query`, `assume`, `equals`, `contains`, `null`. These words can name predicates when followed by `(` and labels when followed by `:`.
 - **Reserved type spellings (rejected as entity types or aliases):**
   - Canonical primitive types: `int`, `string`, `boolean`, `timestamptz`.
   - Rejected aliases/entity names: `Int`, `Integer`, `integer`, `Number`, `number`, `String`, `Boolean`, `Bool`, `bool`.
@@ -30,9 +30,9 @@ Concise, self-contained contract for the `.vd` policy language accepted by the V
 
 ## 3. File Directives
 
-Placed at root scope (no trailing `;`), each at most once:
+Place each directive at root scope at most once. A trailing `;` is optional after `@database` and `@profile`.
 
-- `@database("postgres")` or `@database("sqlite")` — selects target SQL dialect.
+- `@database("postgres")` or `@database("sqlite")` — selects target SQL dialect. Required at root scope and matched against the host's requested dialect in `mapped` host mode; rejected in `managed` host mode unless the host sets `ignoreDatabaseDirectives` to `true`; accepted without physical validation in `test` host mode; optional in legacy mode.
 - `@profile("authorization")` or `@profile("general")` — selects validation and execution profile (mismatch with host profile is a validation error `profile-mismatch`).
 - `// @verdict:validate negation=fact_only|unrestricted strict_arity=warn|off mode=program|script` — optional comment directive; each option key may appear at most once.
 
@@ -91,7 +91,7 @@ declare token_group(User, Group);
 
 ### Rules and static facts
 ```verdict
-// Static policy fact (concrete ground terms only; duplicates are errors)
+// Static ground fact (concrete ground terms only; duplicates are errors)
 role_implies("admin", "editor");
 
 // Rule with optional label
@@ -101,8 +101,14 @@ owner_read: allow(user: User, "read", doc: Document) if
 ```
 - Multiple rules for the same predicate are additive (`or` alternatives); rule order never affects semantics.
 - Bodyless rules with variables are invalid.
-- Statement labels (`label: ...`) share a single policy-wide namespace across rules, static facts, bare `assume` statements, and `@data_invariant` assumptions; duplicate labels are rejected.
-- Inline `test "..." { ... }`, `verify "..." { ... }`, and bare `assume ...;` statements (without `@data_invariant`) are ignored during library/SQL compilation. Bare `assume ...;` statements must terminate with `;` and stay at root scope.
+- Inline `test "..." { ... }`, `verify "..." { ... }`, and bare `assume ...;` statements (without `@data_invariant`) are ignored during library/SQL compilation. Bare assumptions stay at root scope and may omit the trailing `;`.
+- Top-level script statements (`let`, `assert`, `commit`, `delete`, `query`, and calls such as `member(u, d)?`) are rejected during program compilation.
+
+### Statement and block labels
+
+Place an optional `label:` immediately before a statement or block, after any prefix annotations. For example, write `@context visible_input: declare visible(Document);` or `@table("items", id: "integer") @where(id > 0) items_decl: declare p(int);`. The directives `@database`, `@profile`, and `@tag` take no labels.
+
+Labels on `declare`, `const`, `verify`, and `test` record provenance without changing program behavior. A label on an `@data_invariant` assumption supplies its identifier. Labels on rules, facts, and bare assumptions also share the root program namespace. Duplicate labels are rejected, including across tag blocks. The outer `verify` or `test` label belongs to that namespace. Labels inside the block have their own scope.
 
 ### Data invariants
 
@@ -117,9 +123,9 @@ assume not (archived(doc) and published(doc));
 A `@data_invariant` directive declares a validated base-fact assumption at root scope:
 
 - **Syntax:** `@data_invariant` or `@data_invariant("rationale")`, followed by an optional `<label>:` and `assume <conclusion> [if <premise>];` (trailing `;` is required). Empty `()`, non-string, or multi-argument rationales are rejected.
-- **Identifiers and ordinals:** Labeled invariants use `<label>` as their `id` (sharing the policy-wide statement-label namespace). Unlabeled invariants receive `#assume_<k>`, where `<k>` is the 1-based source-order ordinal across all top-level `assume` statements in the policy, including both `@data_invariant` assumptions and bare `assume ...;` statements.
+- **Identifiers and ordinals:** Labeled invariants use `<label>` as their `id` (sharing the root program statement-label namespace). Unlabeled invariants receive `#assume_<k>`, where `<k>` is the 1-based source-order ordinal across all top-level `assume` statements in the program, including both `@data_invariant` assumptions and bare `assume` statements.
 - **Canonical `rule` text:** Computed from the parsed statement before specialization as `assume <conclusion>` or `assume <conclusion> if <premise>`. Leading `not` tokens on the conclusion are normalized by parity (for example, `not not p(x)` normalizes to `p(x)`). Negated multi-atom conjunctions render as `assume not (a and b)`.
-- **Conclusion and premise forms:** Positive conclusions must be a single atom (predicate or comparison) and require an `if <premise>`. Negated conclusions allow a single atom or a conjunction (`not (a and b)`) and may omit `if <premise>`. Disjunction (`or`) and nested `not` inside conclusions are rejected. Premises may use `and` and `or`.
+- **Conclusion and premise forms:** Positive conclusions must be a single atom (predicate or comparison) and require an `if <premise>`. Negated conclusions allow a single atom or a conjunction (`not (a and b)`) and may omit `if <premise>`. Even `not` prefixes (`not not ...`) cancel by parity inside conclusions (including nested parenthesized atoms and conjunction items), whereas disjunction (`or`) and any odd inner `not` inside conclusions are rejected. Premises may use `and` and `or`.
 - **Validation rules:**
   - Every referenced predicate must be a declared base predicate (`declare`, `@table`, or `@context`) with no derivation rules; undeclared and derived predicates are rejected.
   - Compile-time `const $name` constants are inlined; runtime `declare $name` variables and unknown `$name` references are rejected.
@@ -129,7 +135,7 @@ A `@data_invariant` directive declares a validated base-fact assumption at root 
 
 ### Statement tags
 
-Add tags after a rule or ground fact, before the optional semicolon. Tags record metadata without changing validation, inferred types, or generated SQL.
+Separate tags in an `@tag` header with commas, as in `@tag(#a, #b)`. Separate postfix tags with whitespace, as in `p(1) #a #b;`. Place postfix tags after a rule or ground fact, before the optional semicolon. Tags record metadata without changing validation, inferred types, or generated SQL.
 
 ```verdict
 @tag(#imported, #source:okta) {
@@ -140,7 +146,7 @@ Add tags after a rule or ground fact, before the optional semicolon. Tags record
 
 Use `#key` or `#key:value` with no spaces around the punctuation. Keys match `[a-zA-Z_][a-zA-Z0-9_-]*`. Unquoted values match `[a-zA-Z0-9_.-]+`. For other nonempty values, use a double-quoted string with the usual escapes.
 
-A tag block applies its tags to every enclosed rule and fact. Nested blocks and postfix tags add to the inherited set. Each distinct key and value pair appears once, sorted by key and then value. Declarations remain visible outside the block, and statement labels inside a tag block still share the policy-wide label namespace. Keep `@database`, `@profile`, `@data_invariant`, bare `assume`, `test`, and `verify` blocks at root scope; assumptions do not accept postfix `#tag` annotations.
+A tag block applies its tags to every enclosed rule and fact. Nested blocks and postfix tags add to the inherited set. Each distinct key and value pair appears once, sorted by key and then value. Declarations remain visible outside the block, and statement labels inside a tag block still share the root program label namespace. Keep `@database`, `@profile`, `@data_invariant`, bare `assume`, `test`, and `verify` blocks at root scope; assumptions do not accept postfix `#tag` annotations.
 
 ### Operators and precedence (highest to lowest)
 1. Comparisons (non-associative): `=`, `!=`, `<`, `<=`, `>`, `>=` (also callable as `eq(a, b)`, `neq(a, b)`, `lt(a, b)`, `lte(a, b)`, `gt(a, b)`, `gte(a, b)`).
