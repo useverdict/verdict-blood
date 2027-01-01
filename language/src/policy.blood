@@ -27,7 +27,14 @@ pub struct Atom {
     pub choices: Vec<Term> = []
 }
 
+@derive(Eq)
+pub struct Tag {
+    pub key: str
+    pub value: str = ""
+}
+
 pub struct Rule {
+    pub tags: Vec<Tag> = []
     pub head: Atom
     pub body: Vec<Atom>
 }
@@ -71,7 +78,7 @@ priv fn byte_in(items: Vec<u8>, b: u8) -> bool {
 }
 
 pub fn entity(s: str) -> bool {
-    !s.is_empty() && std.text.is_ascii_upper(s.byte(0))
+    !s.is_empty() && std.text.is_ascii_upper(s.byte(0)) && name_tail(s)
 }
 
 pub fn valid_type(s: str) -> bool {
@@ -82,7 +89,179 @@ pub fn valid_type(s: str) -> bool {
 }
 
 pub fn identifier(s: str) -> bool {
-    !s.is_empty() && std.text.is_ascii_lower(s.byte(0)) && !one_of(["if","and","or","not","true","false"],s)
+    !s.is_empty() && std.text.is_ascii_lower(s.byte(0)) && name_tail(s) && !one_of(["if","and","or","not","true","false"],s)
+}
+
+priv fn name_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 95
+}
+
+priv fn name_tail(s: str) -> bool {
+    for i in 1..s.len() {
+        if !name_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn valid_tag_key(s: str) -> bool {
+    if s.is_empty() || (!std.text.is_ascii_alpha(s.byte(0)) && s.byte(0) != 95) {
+        return false
+    }
+    for i in 1..s.len() {
+        if !tag_key_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tag_key_byte(b: u8) -> bool {
+    name_byte(b) || b == 45
+}
+
+pub fn valid_unquoted_tag_value(s: str) -> bool {
+    for i in 0..s.len() {
+        if !tag_value_byte(s.byte(i)) {
+            return false
+        }
+    }
+    !s.is_empty()
+}
+
+priv fn tag_value_byte(b: u8) -> bool {
+    tag_key_byte(b) || b == 46
+}
+
+pub fn quote_string(s: str) -> str {
+    let out = "\""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 32 && b != 34 && b != 92 {
+            continue
+        }
+        out.push(s[start..i])
+        match b {
+            34 => out.push("\\\"")
+            92 => out.push("\\\\")
+            10 => out.push("\\n")
+            13 => out.push("\\r")
+            9 => out.push("\\t")
+            _ => {
+                out.push("\\u")
+                std.text.push_hex_u64(mut out,b.to_u64(),4)
+            }
+        }
+        start = i + 1
+    }
+    out.push(s[start..s.len()])
+    out.push("\"")
+    out
+}
+
+pub fn format_identity_id(id: str) -> str {
+    if !id.is_empty() && name_byte(id.byte(0)) && !std.text.is_ascii_digit(id.byte(0)) && name_tail(id) {
+        return id.clone()
+    }
+    let start: u64 = if id.starts_with("-") { 1 } else { 0 }
+    if start < id.len() {
+        for i in start..id.len() {
+            if !std.text.is_ascii_digit(id.byte(i)) {
+                return quote_string(id)
+            }
+        }
+        return id.clone()
+    }
+    quote_string(id)
+}
+
+pub fn format_tag(t: Tag) -> str {
+    let out = "#"
+    out.push(t.key)
+    if !t.value.is_empty() {
+        out.push(":")
+        out.push(if valid_unquoted_tag_value(t.value) { t.value.clone() } else { quote_string(t.value) })
+    }
+    out
+}
+
+pub fn parse_tag(text: str) -> Tag fails { Problem } {
+    if !text.starts_with("#") || tag_end(text,0)? != text.len() {
+        fail .Invalid { message: "invalid tag" }
+    }
+    let colon = text.find(":") ?? { return Tag { key: text[1..text.len()].clone() } }
+    let raw = text[colon+1..text.len()]
+    let value = if raw.starts_with("\"") { unquote(raw)? } else { raw.clone() }
+    if value.is_empty() {
+        fail .Invalid { message: "empty tag value" }
+    }
+    Tag { key: text[1..colon].clone(), value: value }
+}
+
+priv fn tag_end(source: str, start: u64) -> u64 fails { Problem } {
+    let i = start + 1
+    while i < source.len() && tag_key_byte(source.byte(i)) {
+        i += 1
+    }
+    if !valid_tag_key(source[start+1..i]) {
+        fail .Invalid { message: "invalid tag key" }
+    }
+    if i == source.len() || source.byte(i) != 58 {
+        return i
+    }
+    i += 1
+    if i < source.len() && source.byte(i) == 34 {
+        return string_end(source,i)?
+    }
+    let value = i
+    while i < source.len() && tag_value_byte(source.byte(i)) {
+        i += 1
+    }
+    if i == value {
+        fail .Invalid { message: "empty tag value" }
+    }
+    i
+}
+
+priv fn string_end(source: str, start: u64) -> u64 fails { Problem } {
+    let i = start + 1
+    let needs_low = false
+    while i < source.len() {
+        let b = source.byte(i)
+        if needs_low && (b != 92 || i+1 >= source.len() || source.byte(i+1) != 117) {
+            fail .Invalid { message: "invalid string" }
+        }
+        if b == 34 {
+            return i + 1
+        }
+        if b < 32 {
+            fail .Invalid { message: "control character" }
+        }
+        if b == 92 {
+            i += 1
+            if i < source.len() && source.byte(i) == 117 {
+                let unit: u16 = 0
+                for digit in 1..5 {
+                    if i+digit >= source.len() {
+                        fail .Invalid { message: "invalid escape" }
+                    }
+                    let nibble = std.enc.hex_nibble(source.byte(i+digit)) ?? { fail .Invalid { message: "invalid escape" } }
+                    unit = unit * 16 + nibble.to_u16()
+                }
+                if std.utf16.is_low_surrogate(unit) != needs_low {
+                    fail .Invalid { message: "invalid string" }
+                }
+                needs_low = std.utf16.is_high_surrogate(unit)
+                i += 4
+            } else if i >= source.len() || !byte_in([34,92,110,114,116],source.byte(i)) {
+                fail .Invalid { message: "invalid escape" }
+            }
+        }
+        i += 1
+    }
+    fail .Invalid { message: "unterminated string" }
 }
 
 priv fn lex(source: str) -> Vec<str> fails { Problem } {
@@ -102,23 +281,11 @@ priv fn lex(source: str) -> Vec<str> fails { Problem } {
             continue
         }
         if b == 34 {
-            while i < source.len() && source.byte(i) != 34 {
-                if source.byte(i) == 92 {
-                    i += 1
-                    if i >= source.len() || !byte_in([34,92,110,114,116],source.byte(i)) {
-                        fail .Invalid { message: "invalid escape" }
-                    }
-                } else if source.byte(i) < 32 {
-                    fail .Invalid { message: "control character" }
-                }
-                i += 1
-            }
-            if i == source.len() {
-                fail .Invalid { message: "unterminated string" }
-            }
-            i += 1
+            i = string_end(source,start)?
+        } else if b == 35 {
+            i = tag_end(source,start)?
         } else if std.text.is_ascii_alpha(b) || b == 95 || b == 36 {
-            while i < source.len() && (std.text.is_ascii_alnum(source.byte(i)) || source.byte(i) == 95) {
+            while i < source.len() && name_byte(source.byte(i)) {
                 i += 1
             }
         } else if std.text.is_ascii_digit(b) || b == 45 {
@@ -399,6 +566,8 @@ priv fn mapping(mut p: Parser, mut policy: Policy, context: bool, table: bool) f
 
 /// Select the profile and optional validation rules for a policy.
 pub struct ParseOptions {
+    /// Preserve each ground assertion, including repeated facts with different tags.
+    pub allow_duplicate_facts: bool = false
     pub profile: str = "authorization"
     /// Register undeclared body predicates as facts with untyped positions.
     pub synthesize_undeclared_facts: bool = false
@@ -424,11 +593,34 @@ pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Pol
     }
     let explicit = false
     let facts: Set<str> = Set.new()
+    let scopes: Vec<Vec<Tag>> = []
     while !peek(p).is_empty() {
         let name = next(mut p)?
-        if name == "@" {
+        if name == "}" {
+            if scopes.is_empty() {
+                fail .Invalid { message: "unexpected }" }
+            }
+            let _scope = scopes.pop() ?? []
+        } else if name == "@" {
             let directive = next(mut p)?
+            if directive == "tag" {
+                expect(mut p,"(")?
+                let tags: Vec<Tag> = []
+                loop {
+                    tags.push(parse_tag(next(mut p)?)?)
+                    if !accept(mut p,",") {
+                        break
+                    }
+                }
+                expect(mut p,")")?
+                expect(mut p,"{")?
+                scopes.push(tags)
+                continue
+            }
             if directive == "database" || directive == "profile" {
+                if !scopes.is_empty() {
+                    fail .Invalid { message: "file directive inside tag block" }
+                }
                 expect(mut p,"(")?
                 let value = unquote(next(mut p)?)?
                 expect(mut p,")")?
@@ -478,6 +670,8 @@ pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Pol
                 let token = next(mut p)?
                 if token == "{" {
                     nesting += 1
+                } else if token == "}" && nesting == 0 {
+                    fail .Invalid { message: "unexpected }" }
                 } else if token == "}" && nesting > 0 {
                     nesting -= 1
                     if nesting == 0 {
@@ -501,8 +695,9 @@ pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Pol
             }
             if accept(mut p,"if") {
                 let clauses = condition(mut p,false,0)?
+                let tags = statement_tags(mut p,scopes)?
                 for clause in combine_choices(clauses) {
-                    policy.rules.push(Rule { head: head.clone(),body: clause.clone() })
+                    policy.rules.push(Rule { head: head.clone(),body: clause.clone(),tags: tags.clone() })
                 }
             } else {
                 let fact = key(head)
@@ -512,18 +707,43 @@ pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Pol
                     }
                     fact.push("${t.typ}:${std.json.encode(t.value)}")
                 }
-                if !facts.insert(fact) {
+                if !options.allow_duplicate_facts && !facts.insert(fact) {
                     fail .Invalid { message: "duplicate fact" }
                 }
-                policy.rules.push(Rule { head: head, body: [] })
+                policy.rules.push(Rule { head: head, body: [], tags: statement_tags(mut p,scopes)? })
             }
         }
         if peek(p) == ";" {
             p.pos += 1
         }
     }
+    if !scopes.is_empty() {
+        fail .Invalid { message: "unclosed tag block" }
+    }
     validate(mut policy,options)?
     policy
+}
+
+priv fn statement_tags(mut p: Parser, scopes: Vec<Vec<Tag>>) -> Vec<Tag> fails { Problem } {
+    let all: Vec<Tag> = []
+    for scope in scopes {
+        for tag in scope {
+            all.push(tag.clone())
+        }
+    }
+    while peek(p).starts_with("#") {
+        all.push(parse_tag(next(mut p)?)?)
+    }
+    all.sort_by { a,b =>
+        if a.key == b.key { std.text.cmp(a.value,b.value) } else { std.text.cmp(a.key,b.key) }
+    }
+    let tags: Vec<Tag> = []
+    for i in 0..all.len() {
+        if i == 0 || all[i] != all[i-1] {
+            tags.push(all[i].clone())
+        }
+    }
+    tags
 }
 
 // Factor literal disjunctions before expanding joins or recursive walks.

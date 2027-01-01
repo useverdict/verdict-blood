@@ -55,3 +55,65 @@ test "stratified derived negation" {
     assert rejection("p(1); q(x) if p(x) and not p(y);",options) == "unbound variable y"
     assert rejection("p(x) if absent(x);",options) == "unknown predicate absent/1"
 }
+
+test "whole names and unicode escapes" {
+    assert !identifier("a-b")
+    assert !entity("A.b")
+    let policy = parse_policy("p(\"\\u0041\");")?
+    assert policy.rules[0].head.args[0].value == "A"
+}
+
+test "scoped statement metadata" {
+    let policy = parse_policy("@tag(#outer) { p(1) #local; @tag(#inner) { p(2) } } p(3)")?
+    assert policy.rules.len() == 3
+    assert policy.rules[0].tags == [Tag { key: "local" },Tag { key: "outer" }]
+    assert policy.rules[1].tags == [Tag { key: "inner" },Tag { key: "outer" }]
+    assert policy.rules[2].tags.is_empty()
+}
+
+test "tag tokens round trip without losing values" {
+    for text in ["#_x-2","#source:okta","#tx:99812","#env:us-east-1","#v:1.2","#note:\"a b\""] {
+        let tag = parse_tag(text)?
+        assert valid_tag_key(tag.key)
+        assert format_tag(tag) == text
+    }
+    for text in ["#","#1","#-a","# a","#a :b","#a: b","#a:","#a:\"\"","#a:b!","#a:b c","#a:\"x\"y","#a:\"\\ud800\""] {
+        assert (try parse_tag(text)).is_err()
+    }
+    assert !valid_unquoted_tag_value("")
+    assert !valid_unquoted_tag_value("a/b")
+    assert !valid_tag_key("a.b")
+}
+
+test "tag unions apply to each alternative and preserve repeated assertions" {
+    let source = "@tag(#z, #a:b) { declare p(int); p(1) #a; @tag(#a:b) { q(x) if p(x) or p(x) and p(x) #a:c #a #z; } } p(1)"
+    assert rejection(source,ParseOptions {}) == "duplicate fact"
+    let policy = parse_policy(source,ParseOptions { allow_duplicate_facts: true })?
+    let tags = [Tag { key: "a" },Tag { key: "a",value: "b" },Tag { key: "a",value: "c" },Tag { key: "z" }]
+    assert policy.rules.len() == 4
+    assert policy.rules[1].tags == tags
+    assert policy.rules[2].tags == tags
+    assert policy.rules[3].tags.is_empty()
+    for invalid in ["}","@tag() {}","@tag(#a,) {}","@tag(#a) {","@tag(#a) { @database(\"sqlite\") }","@tag(#a) { @profile(\"general\") }","p(1) #a:","p(1) #a:\"\""] {
+        assert (try parse_policy(invalid)).is_err()
+    }
+}
+
+test "string and identity formatting preserve exact bytes" {
+    let value = std.json.decode<str>("\"\\u0000\\u000b\\u001F\"")?
+    assert quote_string(value) == "\"\\u0000\\u000b\\u001f\""
+    for id in ["","-","-12","_user","0","001","12abc","a-b","a.b","true","é","a\\b\"\n\r\t",value.clone()] {
+        let literal = format_identity_id(id)
+        let policy = parse_policy("p(User:$literal)")?
+        assert policy.rules[0].head.args[0].value == id
+        let tag = Tag { key: "id",value: id.clone() }
+        assert parse_tag(format_tag(tag))? == tag
+    }
+    for invalid in ["p(\"\\u\")","p(\"\\u123\")","p(\"\\u12X4\")","p(\"\\u123"] {
+        assert rejection(invalid,ParseOptions {}) == "invalid escape"
+    }
+    assert (try parse_policy("p(\"\\uD83D\\uDE00\")")).is_ok()
+    assert rejection("p(\"\\uDC00\")",ParseOptions {}) == "invalid string"
+    assert rejection("p(\"\\ud800\")",ParseOptions {}) == "invalid string"
+    assert rejection("p(\"$value\")",ParseOptions {}) == "control character"
+}
