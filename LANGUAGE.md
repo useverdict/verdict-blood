@@ -20,7 +20,7 @@ Concise, self-contained contract for the `.vd` policy language accepted by the V
 | Category | Syntax | Notes |
 | --- | --- | --- |
 | **Typed identity** | `User:alice`, `Document:123`, `User:"alice@example.com"` | Pairs `PascalCase` entity type with string ID. Unquoted IDs allow identifier or integer tokens (including negative ints); quoted IDs use string escaping. `User:123`, `123`, and `"123"` are distinct. |
-| **String** | `"read"`, `"a\"b\\c"` | Double-quoted; supports `\"`, `\\` (and `\n`, `\r`, `\t` in rendered bundles). Raw unescaped newlines in strings are invalid. |
+| **String** | `"read"`, `"a\"b\\c"` | Double-quoted; supports `\"`, `\\`, `\n`, `\r`, and `\t`. Use `\uXXXX` for a UTF-16 code unit with four hexadecimal digits. Surrogates must form a pair. Escape all control characters below U+0020. |
 | **Integer** | `0`, `42`, `-9223372036854775808` | Signed 64-bit integer (`i64`). No floating-point literals. |
 | **Boolean** | `true`, `false` | Distinct from `1`/`0` and `"true"`/`"false"`. |
 | **Timestamp** | `"2026-01-01T00:00:00Z"` (in `timestamptz` context) | UTC RFC 3339 timestamp with microsecond precision. |
@@ -102,6 +102,21 @@ owner_read: allow(user: User, "read", doc: Document) if
 - Multiple rules for the same predicate are additive (`or` alternatives); rule order never affects semantics.
 - Bodyless rules with variables are invalid.
 - Inline `test "..." { ... }`, `invariant "..." { ... }`, and `assume ...;` blocks (if present in a `.vd` file) are ignored during library/SQL compilation.
+
+### Statement tags
+
+Add tags after a rule or ground fact, before the optional semicolon. Tags record metadata without changing validation, inferred types, or generated SQL.
+
+```verdict
+@tag(#imported, #source:okta) {
+  member(User:alice, "editor") #tx:99812;
+  can_edit(u) if member(u, "editor") #note:"editor access";
+}
+```
+
+Use `#key` or `#key:value` with no spaces around the punctuation. Keys match `[a-zA-Z_][a-zA-Z0-9_-]*`. Unquoted values match `[a-zA-Z0-9_.-]+`. For other nonempty values, use a double-quoted string with the usual escapes.
+
+A tag block applies its tags to every enclosed rule and fact. Nested blocks and postfix tags add to the inherited set. Each distinct key and value pair appears once, sorted by key and then value. Declarations remain visible outside the block. Keep database and profile directives at file scope.
 
 ### Operators and precedence (highest to lowest)
 1. Comparisons (non-associative): `=`, `!=`, `<`, `<=`, `>`, `>=` (also callable as `eq(a, b)`, `neq(a, b)`, `lt(a, b)`, `lte(a, b)`, `gt(a, b)`, `gte(a, b)`).
