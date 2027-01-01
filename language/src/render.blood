@@ -1,0 +1,62 @@
+namespace verdict.language
+
+priv fn vd_term(t: Term, attributes: Map<str,str>) -> str {
+    if attributes.lookup(t.name) is .Some(path) {
+        return path
+    }
+    if t.name.is_empty() {
+        if entity(t.typ) {
+            return "${t.typ}:${format_identity_id(t.value)}"
+        }
+        if t.typ == "string" {
+            return quote_string(t.value)
+        }
+        return if t.typ == "null" { "null" } else { t.value.clone() }
+    }
+    if t.name.starts_with("$") {
+        return t.name.clone()
+    }
+    let qualifier = t.typ
+    if qualifier.is_empty() {
+        return t.name.clone()
+    }
+    "${t.name}:$qualifier"
+}
+
+priv fn render_condition(clauses: Vec<Vec<Atom>>) -> str {
+    let arms: Vec<str> = []
+    for clause in clauses {
+        let attributes: Map<str,str> = Map.new()
+        let atoms: Vec<str> = []
+        for a in clause {
+            // Lowering emits each attribute before its use, including the base of a chain.
+            if !a.neg && a.op.is_empty() && a.name == "has_attribute" && a.args.len() == 3 &&
+                a.args[2].name.starts_with("#") && a.args[1].literal && a.args[1].typ == "string" {
+                let base = vd_term(a.args[0],attributes)
+                attributes.insert(a.args[2].name.clone(),"$base.${a.args[1].value}")
+            } else {
+                atoms.push(vd_atom(a,attributes))
+            }
+        }
+        arms.push(std.text.join(atoms," and "))
+    }
+    std.text.join(arms," or ")
+}
+
+priv fn vd_atom(a: Atom, attributes: Map<str,str>) -> str {
+    if !a.op.is_empty() {
+        let left = vd_term(a.args[0],attributes)
+        let choices: Vec<str> = ["$left ${a.op} ${vd_term(a.args[1],attributes)}"]
+        for t in a.choices {
+            choices.push("$left = ${vd_term(t,attributes)}")
+        }
+        return if choices.len() == 1 { choices[0].clone() } else { "(${std.text.join(choices," or ")})" }
+    }
+    let args: Vec<str> = []
+    for i in 0..a.args.len() {
+        args.push(vd_term(a.args[i],attributes))
+    }
+    let prefix = if a.neg { "not " } else { "" }
+    "$prefix${a.name.split("#")[0]}(${std.text.join(args,", ")})"
+}
+

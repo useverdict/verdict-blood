@@ -22,20 +22,6 @@ priv struct Alternative {
     vars: Map<str,str> = Map.new()
 }
 
-priv fn match_types(policy: verdict.language.Policy, a: verdict.language.Atom, types: Vec<str>, mut vars: Map<str,str>) -> bool {
-    for i in 0..a.args.len() {
-        let t = a.args[i]
-        let typ = verdict.language.logical(policy,t,vars)
-        if !typ.is_empty() && !types[i].is_empty() && typ != types[i] {
-            return false
-        }
-        if verdict.language.variable(t) && !types[i].is_empty() {
-            vars.insert(t.name.clone(),types[i].clone())
-        }
-    }
-    true
-}
-
 priv fn alternatives(policy: verdict.language.Policy, rule: verdict.language.Rule) -> Vec<Alternative> fails { Problem } {
     let initial = Alternative {}
     for t in rule.head.args {
@@ -56,7 +42,7 @@ priv fn alternatives(policy: verdict.language.Policy, rule: verdict.language.Rul
                 atom.name = name.clone()
                 let types = policy.types.get(verdict.language.key(atom)) ?? []
                 let item = branch.clone()
-                if match_types(policy,a,types,mut item.vars) {
+                if verdict.language.match_types(policy,a,types,mut item.vars) {
                     item.body.push(atom)
                     next.push(item)
                 }
@@ -87,7 +73,7 @@ priv fn alternatives(policy: verdict.language.Policy, rule: verdict.language.Rul
                     atom.name = name.clone()
                     let types = policy.types.get(verdict.language.key(atom)) ?? []
                     let vars = branch.vars.clone()
-                    if match_types(policy,a,types,mut vars) {
+                    if verdict.language.match_types(policy,a,types,mut vars) {
                         branch.body.push(atom)
                     }
                 }
@@ -97,17 +83,48 @@ priv fn alternatives(policy: verdict.language.Policy, rule: verdict.language.Rul
     branches
 }
 
+priv fn specialize_atoms(policy: verdict.language.Policy, mut atoms: Vec<verdict.language.Atom>, mut contexts: Vec<str>) fails { Problem } {
+    for a in mut atoms {
+        if !a.op.is_empty() {
+            continue
+        }
+        let k = verdict.language.key(a)
+        let names = policy.variants.get(k) ?? []
+        let types = verdict.language.argument_types(a)
+        for name in names {
+            if (policy.types.get("$name/${types.len()}") ?? []) == types {
+                a.name = name.clone()
+                break
+            }
+        }
+        if verdict.language.key(a) == k {
+            fail .Invalid { message: "missing invariant variant" }
+        }
+        for m in policy.mappings {
+            if m.context && verdict.language.key(m.head) == verdict.language.key(a) && !contexts.contains(k) {
+                contexts.push(k.clone())
+            }
+        }
+    }
+}
+
 priv fn specialize(mut policy: verdict.language.Policy) fails { Problem } {
     let mappings = std.mem.take(mut policy.mappings)
     for m in mappings {
         let item = m.clone()
-        let types: Vec<str> = []
-        for t in m.head.args {
-            types.push(t.typ.clone())
-        }
-        item.head.name = variant(mut policy,m.head,types)
+        item.head.name = variant(mut policy,m.head,verdict.language.argument_types(m.head))
         policy.mappings.push(item)
     }
+    let invariants = std.mem.take(mut policy.invariants)
+    let contexts: Vec<str> = []
+    for original in invariants {
+        let item = original.clone()
+        specialize_atoms(policy,mut item.premise,mut contexts)?
+        specialize_atoms(policy,mut item.conclusion,mut contexts)?
+        policy.invariants.push(item)
+    }
+    contexts.sort()
+    policy.invariant_contexts = contexts
     let rules = std.mem.take(mut policy.rules)
     loop {
         let before = policy.types.len()

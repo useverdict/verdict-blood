@@ -117,3 +117,147 @@ test "string and identity formatting preserve exact bytes" {
     assert rejection("p(\"\\ud800\")",ParseOptions {}) == "invalid string"
     assert rejection("p(\"$value\")",ParseOptions {}) == "control character"
 }
+
+test "invariant syntax keeps verify and assume contextual" {
+    let source = "verify \"case\" { test \"nested\" { } } assume (a = b) if p(a,b); assume not (a(u) and b(u)); verify(1); assume(2); verify: p(1); assume: p(2);"
+    let result = try parse(source,"")
+    assert result.is_ok()
+    let legacy = try parse("invariant \"old\" { }","")
+    assert legacy.is_err()
+}
+
+test "data invariant accepts declared predicates and splits premises" {
+    let source = "declare p(int); declare q(int); const $$limit = 3; @data_invariant(\"limit\") assume x <= $$limit if p(x) or q(x); @data_invariant assume not (p(x) and q(x)); @data_invariant assume not p(x) if q(x); @data_invariant assume q(x) if p(x);"
+    let policy = parse(source,"")?
+    assert policy.invariants.len() == 5
+    assert policy.rules.is_empty()
+    let mapped = parse("@table(\"docs\", id: \"text\") declare doc(Document); @context declare visible(Document); @data_invariant assume d = Document:a if doc(d) and visible(d);","")?
+    assert mapped.invariants.len() == 1
+    let general = parse("declare allow(int); declare p(int); @data_invariant assume allow(x) if p(x);","general")?
+    assert general.invariants.len() == 1
+}
+
+test "data invariant rejects malformed directives and unsafe clauses" {
+    let prefix = "declare p(int); declare q(int); declare u(User); declare $$n: int; "
+    for invalid in [
+        "@data_invariant p(1);", "@data_invariant declare r(int);",
+        "@data_invariant @data_invariant assume p(x) if q(x);",
+        "@data_invariant() assume p(x) if q(x);",
+        "@data_invariant(1) assume p(x) if q(x);",
+        "@data_invariant(\"a\",\"b\") assume p(x) if q(x);",
+        "@data_invariant assume p(1);", "@data_invariant assume p(x) if q(x)",
+        "@data_invariant assume p(x) if missing(x);",
+        "@data_invariant assume missing(x) if p(x);",
+        "r(x) if p(x); @data_invariant assume p(x) if r(x);",
+        "q(x) if p(x); @data_invariant assume q(x) if p(x);",
+        "r(1); @data_invariant assume p(x) if r(x);",
+        "@data_invariant assume x = $$n if p(x);",
+        "@data_invariant assume x = $$missing if p(x);",
+        "@data_invariant assume p(x:string) if q(x:int);",
+        "@data_invariant assume p(x) if u(x);",
+        "@data_invariant assume p(\"bad\") if q(x);",
+        "@data_invariant assume x = \"bad\" if p(x);",
+        "@data_invariant assume x < User:a if u(x);",
+        "@data_invariant assume x == 1 if p(x);",
+        "@data_invariant assume p(y) if q(x);",
+        "@data_invariant assume p(x) if q(x) or q(y);",
+        "@data_invariant assume not p(y) if q(x);",
+        "@data_invariant assume not (p(x) and not q(y));",
+        "r(x) if p(x) and not (q(x) and p(x));"
+    ] {
+        let result = try parse("$prefix$invalid","")
+        assert result.is_err()
+    }
+    for terminal in ["allow","deny","authorize"] {
+        let result = try parse("declare $terminal(int); declare p(int); @data_invariant assume $terminal(x) if p(x);","")
+        assert result.is_err()
+    }
+}
+
+test "bare assumptions preserve predicate errors and directive boundaries" {
+    for source in [
+        "assume(1, 2, 3, 4); p(1);",
+        "assume(a, b, c) and p(a);",
+        "assume(1,); p(1);",
+        "assume x = y @data_invariant assume p(x) if q(x);",
+        "assume x = y @database(\"sqlite\") declare p(int);",
+        "assume x = y"
+    ] {
+        let result = try parse(source,"")
+        assert result.is_err()
+    }
+    let policy = parse("assume (a = b) if p(a,b); assume (p(x) and q(x)); assume(1,2,3); p(1);","")?
+    assert policy.rules.len() == 2
+    assert policy.rules[0].head.name == "assume"
+    assert policy.rules[1].head.name == "p"
+}
+
+test "data invariant normalizes leading negations and rejects nested negation" {
+    let prefix = "declare p(int); declare q(int); @data_invariant assume "
+    let missing = try parse("${prefix}not not p(x);","")
+    assert missing.is_err()
+    let nested = try parse("${prefix}not (p(x) and not q(x));","")
+    assert nested.is_err()
+    let policy = parse("${prefix}not not p(x) if q(x);","")?
+    assert policy.invariants.len() == 1
+    let item = policy.invariants[0]
+    assert !item.negated
+    assert !item.conclusion[0].neg
+    assert item.conclusion[0].name == "p"
+    assert item.premise[0].name == "q"
+}
+
+test "assumption labels share the root namespace and survive disjunction" {
+    let policy = parse("declare p(int); declare q(int); declare r(int); verify: assume p(x) if q(x); @data_invariant assume: assume p(x) if q(x) or r(x);","")?
+    assert policy.invariants.len() == 2
+    for item in policy.invariants {
+        assert item.source.id == "assume"
+        assert item.source.rule == "assume p(x) if q(x) or r(x)"
+    }
+    let more = parse("declare p(int); declare q(int); verify: assume p(1); @data_invariant(\"\") assume not (p(x) and q(x));","")?
+    assert std.json.encode(more.invariants[0].source) == "{\"id\":\"#assume_2\",\"rule\":\"assume not (p(x) and q(x))\"}"
+    assert (try parse("a: p(1); a: assume p(1);","")).is_err()
+    assert (try parse("a: assume p(1); @data_invariant a: assume p(x) if q(x);","")).is_err()
+}
+
+test "tag blocks reject root statements and labels remain global" {
+    for statement in ["verify \"v\" {}", "test \"t\" {}", "a: assume p(1);", "@data_invariant assume not p(1);"] {
+        assert (try parse("declare p(int); @tag(#a) { $statement }","")).is_err()
+    }
+    assert (try parse("@tag(#a) { a: p(1); } a: q(x) if p(x);","")).is_err()
+    assert (try parse("declare p(int); @data_invariant assume not p(1) #tag;","")).is_err()
+}
+
+test "invariant rules render stable dot attributes and round trip" {
+    let declarations = "declare has_attribute(User, string, int); declare p(User);"
+    let rule = "assume x = User:a if p(x) and x.age > 0"
+    let policy = parse("$declarations @data_invariant $rule;","")?
+    assert policy.invariants[0].source.rule == rule
+    assert policy.invariants[0].premise[1].name == "has_attribute"
+    let shifted = parse("$declarations older(x) if p(x) and x.age > 18; @data_invariant $rule;","")?
+    assert shifted.invariants[0].source.rule == rule
+    let canonical = shifted.invariants[0].source.rule
+    let again = parse("$declarations @data_invariant $canonical;","")?
+    assert again.invariants[0].source.rule == rule
+}
+
+test "bare assumptions require a terminator at the formula boundary" {
+    for statement in [
+        "assume not p(1) #tag;",
+        "lbl: assume not p(1) #tag;",
+        "assume not p(1) duplicate: p(2); duplicate: p(3);",
+        "assume x = y p(1);"
+    ] {
+        assert (try parse("declare p(int); $statement","")).is_err()
+    }
+}
+
+test "bare assumptions discard compound formulas and isolate attributes" {
+    let source = "assume not (a(u) and not b(u)); assume not (a(x) or b(x)); assume a(x) or b(x) if c(x); assume (a = b) if p(a, b); assume x = $$runtime_var if p(x); assume gt(x.age, 0) if p(x:User, _); assume q(x.age);"
+    let product = "assume (a(x) or b(x))"
+    for i in 0..13 {
+        product.push(" and (a(x) or b(x))")
+    }
+    let policy = parse("$source $product; p(1);","")?
+    assert policy.rules.len() == 1
+}

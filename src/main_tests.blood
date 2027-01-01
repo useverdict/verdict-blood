@@ -331,3 +331,11 @@ test "shape-only requests retain static misses and scalar wire types" {
     req.operation.kind = "sql.isAuthorized"
     assert (compile(mut session,req)?).contains("\"sql\":\"FALSE\"")
 }
+
+test "invariant variants retain typed signatures and sorted context keys" {
+    let session = load(Request { policyVd: "@context declare z(int); @context declare z(string); @context declare a(int); @data_invariant assume not z(x); @data_invariant assume not a(x);" })?
+    assert session.policy.invariant_contexts == ["a/1","z/1"]
+    assert session.policy.invariants.len() == 3
+    assert session.policy.invariants[0].conclusion[0].name == "z#0"
+    assert session.policy.invariants[1].conclusion[0].name == "z#1"
+}

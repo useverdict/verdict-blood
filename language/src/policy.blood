@@ -39,6 +39,23 @@ pub struct Rule {
     pub body: Vec<Atom>
 }
 
+@derive(std.Json)
+pub struct Assumption {
+    pub id: str = ""
+    @std.Json(omit_empty)
+    pub label: str = ""
+    pub rule: str = ""
+    @std.Json(omit_empty)
+    pub rationale: str = ""
+}
+
+pub struct Invariant {
+    pub source: Assumption
+    pub premise: Vec<Atom>
+    pub conclusion: Vec<Atom>
+    pub negated: bool
+}
+
 pub struct Mapping {
     pub head: Atom
     pub table: str = ""
@@ -58,6 +75,8 @@ pub struct Policy {
     pub dialect: Dialect = .Postgres
     pub globals: Map<str, Term> = Map.new()
     pub rules: Vec<Rule> = []
+    pub invariants: Vec<Invariant> = []
+    pub invariant_contexts: Vec<str> = []
     pub mappings: Vec<Mapping> = []
     pub graph: Map<str, Vec<str>> = Map.new()
     pub types: Map<str, Vec<str>> = Map.new()
@@ -392,7 +411,7 @@ priv fn term(mut p: Parser, declaration: bool) -> Term fails { Problem } {
         }
         p.fresh += 1
         let result = Term { name: "#${p.fresh}" }
-        p.attributes.push(Atom { name: "has_attribute", args: [variable,Term { typ: "string",value: attr },result.clone()] })
+        p.attributes.push(Atom { name: "has_attribute", args: [variable,Term { literal: true,typ: "string",value: attr },result.clone()] })
         return result
     }
     variable
@@ -429,6 +448,45 @@ priv fn comparison(name: str) -> str {
     }
 }
 
+priv fn formula_atom(mut p: Parser, neg: bool) -> Atom fails { Problem } {
+    if (p.tokens.get_cloned(p.pos+1) ?? "") == "(" {
+        let name = next(mut p)?
+        let a = atom(mut p,name,false)?
+        a.op = comparison(name)
+        a.neg = neg
+        return a
+    }
+    let left = term(mut p,false)?
+    let op = next(mut p)?
+    if !one_of(["=","!=","<",">","<=",">="],op) {
+        fail .Invalid { message: "expected comparison" }
+    }
+    Atom { name: "",op: op,args: [left,term(mut p,false)?],neg: neg }
+}
+
+// Check discarded assumptions without distributing conjunctions over alternatives.
+priv fn skip_formula(mut p: Parser, depth: u64) fails { Problem } {
+    if depth > 64 {
+        fail .Invalid { message: "excess nesting" }
+    }
+    loop {
+        while accept(mut p,"not") {}
+        if accept(mut p,"(") {
+            skip_formula(mut p,depth+1)?
+            expect(mut p,")")?
+        } else {
+            let a = formula_atom(mut p,false)?
+            if !a.op.is_empty() && a.args.len() != 2 {
+                fail .Invalid { message: "invalid comparison" }
+            }
+            p.attributes.clear()
+        }
+        if !accept(mut p,"and") && !accept(mut p,"or") {
+            break
+        }
+    }
+}
+
 priv fn condition(mut p: Parser, filter: bool, depth: u64) -> Vec<Vec<Atom>> fails { Problem } {
     if depth > 64 {
         fail .Invalid { message: "excess nesting" }
@@ -461,18 +519,8 @@ priv fn condition(mut p: Parser, filter: bool, depth: u64) -> Vec<Vec<Atom>> fai
                 let right = if accept(mut p,"null") { Term { typ: "null" } } else { term(mut p,false)? }
                 let column = if col.starts_with("\"") { unquote(col)? } else { col.clone() }
                 a = Atom { name: column,op: op,args: [right] }
-            } else if (p.tokens.get_cloned(p.pos+1) ?? "") == "(" {
-                let name = next(mut p)?
-                a = atom(mut p,name,false)?
-                a.op = comparison(name)
-                a.neg = neg
             } else {
-                let left = term(mut p,false)?
-                let op = next(mut p)?
-                if !one_of(["=","!=","<",">","<=",">="],op) {
-                    fail .Invalid { message: "expected comparison" }
-                }
-                a = Atom { name: "",op: op,args: [left,term(mut p,false)?],neg: neg }
+                a = formula_atom(mut p,neg)?
             }
             if !filter && !a.op.is_empty() && (neg || a.args.len() != 2 || a.args[0].name == "_" || a.args[1].name == "_") {
                 fail .Invalid { message: "invalid comparison" }
@@ -564,6 +612,84 @@ priv fn mapping(mut p: Parser, mut policy: Policy, context: bool, table: bool) f
     policy.mappings.push(m)
 }
 
+priv fn statement_label(mut p: Parser, mut labels: Set<str>) -> str fails { Problem } {
+    if (p.tokens.get_cloned(p.pos+1) ?? "") != ":" {
+        return ""
+    }
+    let name = next(mut p)?
+    if !identifier(name) || !labels.insert(name.clone()) {
+        fail .Invalid { message: "invalid or duplicate label" }
+    }
+    expect(mut p,":")?
+    name
+}
+
+priv fn data_invariant(mut p: Parser, mut policy: Policy, mut labels: Set<str>, ordinal: u64) fails { Problem } {
+    let rationale = ""
+    if accept(mut p,"(") {
+        rationale = unquote(next(mut p)?)?
+        expect(mut p,")")?
+    }
+    let label = statement_label(mut p,mut labels)?
+    expect(mut p,"assume")?
+    let negated = false
+    while accept(mut p,"not") {
+        negated = !negated
+    }
+    let conclusions = condition(mut p,false,0)?
+    if conclusions.len() != 1 || (!negated && conclusions[0].len() != 1) {
+        fail .Invalid { message: "invalid invariant conclusion" }
+    }
+    for a in conclusions[0] {
+        if a.neg {
+            fail .Invalid { message: "nested negation in invariant conclusion" }
+        }
+    }
+    let premises: Vec<Vec<Atom>> = [[]]
+    if accept(mut p,"if") {
+        premises = condition(mut p,false,0)?
+    } else if !negated {
+        fail .Invalid { message: "expected invariant premise" }
+    }
+    expect(mut p,";")?
+    let rule = "assume "
+    let conclusion = render_condition(conclusions)
+    if negated {
+        rule.push(if conclusions[0].len() > 1 { "not ($conclusion)" } else { "not $conclusion" })
+    } else {
+        rule.push(conclusion)
+    }
+    if !premises[0].is_empty() {
+        rule.push(" if ${render_condition(premises)}")
+    }
+    let id = if label.is_empty() { "#assume_$ordinal" } else { label.clone() }
+    let source = Assumption { id: id,label: label,rule: rule,rationale: rationale.clone() }
+    for premise in premises {
+        policy.invariants.push(Invariant {
+            source: source.clone(), premise: premise.clone(),
+            conclusion: conclusions[0].clone(), negated: negated
+        })
+    }
+}
+
+// Only formula syntax inside the parentheses distinguishes a grouped
+// assumption from a predicate call. Leave malformed calls to atom().
+priv fn bare_assumption(p: Parser) -> bool {
+    if peek(p) != "(" {
+        return peek(p) != ":"
+    }
+    for i in p.pos+1..p.tokens.len() {
+        let token = p.tokens[i]
+        if one_of([")",",",";","@"],token) {
+            return false
+        }
+        if one_of(["(","not","and","or","=","!=","<",">","<=",">="],token) {
+            return true
+        }
+    }
+    false
+}
+
 /// Select the profile and optional validation rules for a policy.
 pub struct ParseOptions {
     /// Preserve each ground assertion, including repeated facts with different tags.
@@ -593,6 +719,8 @@ pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Pol
     }
     let explicit = false
     let facts: Set<str> = Set.new()
+    let labels: Set<str> = Set.new()
+    let ordinal: u64 = 0
     let scopes: Vec<Vec<Tag>> = []
     while !peek(p).is_empty() {
         let name = next(mut p)?
@@ -603,6 +731,14 @@ pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Pol
             let _scope = scopes.pop() ?? []
         } else if name == "@" {
             let directive = next(mut p)?
+            if directive == "data_invariant" {
+                if !scopes.is_empty() {
+                    fail .Invalid { message: "invariant inside tag block" }
+                }
+                ordinal += 1
+                data_invariant(mut p,mut policy,mut labels,ordinal)?
+                continue
+            }
             if directive == "tag" {
                 expect(mut p,"(")?
                 let tags: Vec<Tag> = []
@@ -664,30 +800,36 @@ pub fn parse_policy(source: str, options: ParseOptions = ParseOptions {}) -> Pol
         } else if name == "declare" && peek(p) != "(" {
             p.pos -= 1
             mapping(mut p,mut policy,false,false)?
-        } else if one_of(["test","invariant","assume"],name) && peek(p) != "(" {
-            let nesting: u64 = 0
-            loop {
+        } else if one_of(["test","verify"],name) && peek(p).starts_with("\"") {
+            if !scopes.is_empty() {
+                fail .Invalid { message: "block inside tag block" }
+            }
+            unquote(next(mut p)?)?
+            expect(mut p,"{")?
+            let nesting: u64 = 1
+            while nesting > 0 {
                 let token = next(mut p)?
                 if token == "{" {
                     nesting += 1
-                } else if token == "}" && nesting == 0 {
-                    fail .Invalid { message: "unexpected }" }
-                } else if token == "}" && nesting > 0 {
+                } else if token == "}" {
                     nesting -= 1
-                    if nesting == 0 {
-                        break
-                    }
-                } else if token == ";" && nesting == 0 && name == "assume" {
-                    break
                 }
             }
         } else {
-            let pred = name.clone()
-            if accept(mut p,":") {
-                if !identifier(name) {
-                    fail .Invalid { message: "invalid label" }
+            p.pos -= 1
+            let _label = statement_label(mut p,mut labels)?
+            let pred = next(mut p)?
+            if pred == "assume" && bare_assumption(p) {
+                if !scopes.is_empty() {
+                    fail .Invalid { message: "assumption inside tag block" }
                 }
-                pred = next(mut p)?
+                ordinal += 1
+                skip_formula(mut p,0)?
+                if accept(mut p,"if") {
+                    skip_formula(mut p,0)?
+                }
+                expect(mut p,";")?
+                continue
             }
             let head = atom(mut p,pred,false)?
             if !p.attributes.is_empty() {
