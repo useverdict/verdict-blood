@@ -49,24 +49,21 @@ SELECT EXISTS (
 -- op: authorize_4 | params: 3
 SELECT EXISTS (
   WITH RECURSIVE rel_has_permission_1 AS (
-    SELECT ?1 COLLATE BINARY AS c0, 'read' COLLATE BINARY AS c1, rel_folder_grant_2."folder" COLLATE BINARY AS c2
-    FROM "folder_grants" AS rel_folder_grant_2
-    WHERE rel_folder_grant_2."folder" IS NOT NULL
-      AND rel_folder_grant_2."actor" COLLATE BINARY = ?1
+    SELECT ?1 COLLATE BINARY AS c0, ?2 COLLATE BINARY AS c1, ?3 COLLATE BINARY AS c2
     UNION
-    SELECT ?1 COLLATE BINARY AS c0, 'read' COLLATE BINARY AS c1, rel_parent_3."child" COLLATE BINARY AS c2
+    SELECT ?1 COLLATE BINARY AS c0, 'read' COLLATE BINARY AS c1, rel_parent_2."parent" COLLATE BINARY AS c2
     FROM rel_has_permission_1
-    CROSS JOIN "folder_parents" AS rel_parent_3 ON rel_parent_3."parent" COLLATE BINARY = rel_has_permission_1.c2
+    CROSS JOIN "folder_parents" AS rel_parent_2 ON rel_parent_2."child" COLLATE BINARY = rel_has_permission_1.c2
     WHERE rel_has_permission_1.c0 COLLATE BINARY = ?1
       AND rel_has_permission_1.c1 COLLATE BINARY = 'read'
-      AND rel_parent_3."child" IS NOT NULL
+      AND rel_parent_2."parent" IS NOT NULL
   )
   SELECT 1
   WHERE EXISTS (
       SELECT 1
-      FROM rel_has_permission_1
-      WHERE rel_has_permission_1.c1 COLLATE BINARY = ?2
-        AND rel_has_permission_1.c2 COLLATE BINARY = ?3
+      FROM "folder_grants" AS rel_folder_grant_3
+      JOIN rel_has_permission_1 ON rel_folder_grant_3."folder" COLLATE BINARY = rel_has_permission_1.c2
+      WHERE rel_folder_grant_3."actor" COLLATE BINARY = ?1
     )
 ) AS allowed
 
@@ -113,24 +110,21 @@ WHERE rel_has_permission_1.c1 COLLATE BINARY = ?2
 -- op: sql_exists_7 | params: 2
 EXISTS (
   WITH RECURSIVE rel_has_permission_1 AS (
-    SELECT ?1 COLLATE BINARY AS c0, 'read' COLLATE BINARY AS c1, rel_folder_grant_2."folder" COLLATE BINARY AS c2
-    FROM "folder_grants" AS rel_folder_grant_2
-    WHERE rel_folder_grant_2."folder" IS NOT NULL
-      AND rel_folder_grant_2."actor" COLLATE BINARY = ?1
+    SELECT ?1 COLLATE BINARY AS c0, ?2 COLLATE BINARY AS c1, c.id COLLATE BINARY AS c2
     UNION
-    SELECT ?1 COLLATE BINARY AS c0, 'read' COLLATE BINARY AS c1, rel_parent_3."child" COLLATE BINARY AS c2
+    SELECT ?1 COLLATE BINARY AS c0, 'read' COLLATE BINARY AS c1, rel_parent_2."parent" COLLATE BINARY AS c2
     FROM rel_has_permission_1
-    CROSS JOIN "folder_parents" AS rel_parent_3 ON rel_parent_3."parent" COLLATE BINARY = rel_has_permission_1.c2
+    CROSS JOIN "folder_parents" AS rel_parent_2 ON rel_parent_2."child" COLLATE BINARY = rel_has_permission_1.c2
     WHERE rel_has_permission_1.c0 COLLATE BINARY = ?1
       AND rel_has_permission_1.c1 COLLATE BINARY = 'read'
-      AND rel_parent_3."child" IS NOT NULL
+      AND rel_parent_2."parent" IS NOT NULL
   )
   SELECT 1
   WHERE EXISTS (
       SELECT 1
-      FROM rel_has_permission_1
-      WHERE rel_has_permission_1.c1 COLLATE BINARY = ?2
-        AND rel_has_permission_1.c2 COLLATE BINARY = c.id
+      FROM "folder_grants" AS rel_folder_grant_3
+      JOIN rel_has_permission_1 ON rel_folder_grant_3."folder" COLLATE BINARY = rel_has_permission_1.c2
+      WHERE rel_folder_grant_3."actor" COLLATE BINARY = ?1
     )
 )
 

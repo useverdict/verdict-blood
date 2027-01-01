@@ -422,3 +422,50 @@ for (const dialect of ["sqlite", "postgres"]) {
     },
   );
 }
+
+test("bound queries return one row per successful goal", () => {
+  const policyVd = `
+    @table("grants", actor: "text", folder: "text") declare grant(string, string);
+    @table("parents", child: "text", parent: "text") declare parent(string, string);
+    direct(u, "read", f) if grant(u, f);
+    fact("alice", "read", "root");
+    access(u, "read", f) if grant(u, f);
+    access(u, "read", f) if parent(f, p) and access(u, "read", p);
+  `;
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE grants(actor TEXT, folder TEXT);
+    INSERT INTO grants VALUES ('alice','root'), ('alice','root'), ('bob','other');
+    CREATE TABLE parents(child TEXT, parent TEXT);
+    INSERT INTO parents VALUES ('leaf','mid'), ('mid','root'), ('mid','leaf'), ('other','other');
+  `);
+  const cases = [
+    ["read", "root", [1]],
+    ["read", "leaf", [1]],
+    ["read", "other", []],
+    ["write", "root", []],
+    ["read", "root", [1], "direct"],
+    ["read", "root", [1], "fact"],
+  ];
+  const [, ...plans] = requests([
+    { op: "load", dialect: "sqlite", policyVd },
+    ...cases.map(([action, folder, , predicate = "access"]) => ({
+      op: "compile",
+      operation: {
+        kind: "query",
+        predicate,
+        args: ["alice", action, folder].map((value) => ({ bound: { kind: "string", value } })),
+      },
+    })),
+  ]);
+  for (const [i, plan] of plans.entries()) {
+    assert.equal(plan.ok, true, JSON.stringify(plan));
+    const rows = db.prepare(plan.sql).all(...plan.params.map((p) => p.value));
+    assert.deepEqual(
+      rows.map((row) => row.v0),
+      cases[i][2],
+      plan.sql,
+    );
+  }
+  db.close();
+});

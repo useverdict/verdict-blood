@@ -178,7 +178,7 @@ priv fn existence(mut plan: Plan, rows: Vec<Branch>, inputs: Vec<Field>) -> Bran
     for i in 0..keys.len() {
         let guard = keys[i]
         let terms: Vec<Node> = []
-        for rest in groups[i] {
+        for rest in merge_probes(mut plan, groups[i]) {
             let condition = Node {}
             if !rest.sources.is_empty() {
                 condition = exists(mut plan, rest,false)
@@ -205,6 +205,101 @@ priv fn existence(mut plan: Plan, rows: Vec<Branch>, inputs: Vec<Field>) -> Bran
     }
     common.checks.push(add(mut plan, Tree.Group(add(mut plan, Tree.Or(alternatives,true)))))
     common
+}
+
+// Compare only direct column references modulo the scan's own alias.
+// Correlated expressions and parameter origins must match exactly.
+priv fn probe_column(plan: Plan, expr: Node, alias: str) -> str {
+    if plan.nodes[expr.id] is .MappedColumn(name,col) && name == alias {
+        return col.clone()
+    }
+    ""
+}
+
+priv fn physical_table(plan: Plan, scan: Scan) -> str {
+    if scan.on.is_empty() && plan.nodes[scan.body.id] is .Named(body,_) && plan.nodes[body.id] is .Table(table) {
+        return table.clone()
+    }
+    ""
+}
+
+priv fn same_probe(plan: Plan, a: Branch, b: Branch) -> bool {
+    if a.sources.len() != 1 || b.sources.len() != 1 || a.checks.len() != b.checks.len() || a.guards != b.guards {
+        return false
+    }
+    let table = physical_table(plan,a.sources[0])
+    !table.is_empty() && table == physical_table(plan,b.sources[0])
+}
+
+// Match a single varying literal. Keep all other comparisons, including
+// their collation and the identity of any correlated column, intact.
+priv fn probe_difference(plan: Plan, a: Branch, b: Branch) -> u64 {
+    let missing = a.checks.len()
+    let difference = missing
+    for i in 0..missing {
+        let left = a.checks[i]
+        let right = b.checks[i]
+        if left == right {
+            continue
+        }
+        if plan.nodes[left.id] is .IsNull(x,flag) && plan.nodes[right.id] is .IsNull(y,other) && flag == other {
+            let col = probe_column(plan,x,a.sources[0].alias)
+            if !col.is_empty() && col == probe_column(plan,y,b.sources[0].alias) {
+                continue
+            }
+        }
+        let .Compare(x,op,value,physical) = plan.nodes[left.id] else { return missing }
+        let .Compare(y,other,alternative,cast) = plan.nodes[right.id] else { return missing }
+        let col = probe_column(plan,x,a.sources[0].alias)
+        if col.is_empty() || col != probe_column(plan,y,b.sources[0].alias) || op != other || physical != cast {
+            return missing
+        }
+        if value != alternative {
+            if difference != missing || op != "=" || !(plan.nodes[value.id] is .Value(_,_,_)) || !(plan.nodes[alternative.id] is .Value(_,_,_)) {
+                return missing
+            }
+            difference = i
+        }
+    }
+    difference
+}
+
+priv fn merge_probes(mut plan: Plan, rows: Vec<Branch>) -> Vec<Branch> {
+    let result: Vec<Branch> = []
+    let used: Set<u64> = Set.new()
+    for i in 0..rows.len() {
+        if used.contains(i) {
+            continue
+        }
+        let row = rows[i].clone()
+        let slot = row.checks.len()
+        let values: Vec<Node> = []
+        for j in i+1..rows.len() {
+            if used.contains(j) || !same_probe(plan,row,rows[j]) {
+                continue
+            }
+            let index = probe_difference(plan,row,rows[j])
+            if index == row.checks.len() || (slot != row.checks.len() && slot != index) {
+                continue
+            }
+            if plan.nodes[rows[j].checks[index].id] is .Compare(_,_,value,_) {
+                slot = index
+                if !values.contains(value) {
+                    values.push(value)
+                }
+                used.insert(j)
+            }
+        }
+        if !values.is_empty() && plan.nodes[row.checks[slot].id] is .Compare(col,_,first,physical) {
+            let items: Vec<Node> = [first]
+            for value in values {
+                items.push(value)
+            }
+            row.checks.replace(slot,add(mut plan, Tree.InList(col,items,physical.clone()))) ?? Node {}
+        }
+        result.push(row)
+    }
+    result
 }
 
 priv fn predicates(row: Branch) -> Vec<Node> {

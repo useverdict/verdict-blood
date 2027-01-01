@@ -49,24 +49,21 @@ SELECT EXISTS (
 -- op: authorize_4 | params: 3
 SELECT EXISTS (
   WITH RECURSIVE rel_has_permission_1 AS (
-    SELECT $1::text COLLATE "C" AS c0, 'read'::text COLLATE "C" AS c1, rel_folder_grant_2."folder" COLLATE "C" AS c2
-    FROM "folder_grants" AS rel_folder_grant_2
-    WHERE rel_folder_grant_2."folder" IS NOT NULL
-      AND rel_folder_grant_2."actor" COLLATE "C" = $1::text
+    SELECT $1::text COLLATE "C" AS c0, $2::text COLLATE "C" AS c1, $3::text COLLATE "C" AS c2
     UNION
-    SELECT $1::text COLLATE "C" AS c0, 'read'::text COLLATE "C" AS c1, rel_parent_3."child" COLLATE "C" AS c2
+    SELECT $1::text COLLATE "C" AS c0, 'read'::text COLLATE "C" AS c1, rel_parent_2."parent" COLLATE "C" AS c2
     FROM rel_has_permission_1
-    JOIN "folder_parents" AS rel_parent_3 ON rel_parent_3."parent" COLLATE "C" = rel_has_permission_1.c2
+    JOIN "folder_parents" AS rel_parent_2 ON rel_parent_2."child" COLLATE "C" = rel_has_permission_1.c2
     WHERE rel_has_permission_1.c0 COLLATE "C" = $1::text
       AND rel_has_permission_1.c1 COLLATE "C" = 'read'
-      AND rel_parent_3."child" IS NOT NULL
+      AND rel_parent_2."parent" IS NOT NULL
   )
   SELECT 1
   WHERE EXISTS (
       SELECT 1
-      FROM rel_has_permission_1
-      WHERE rel_has_permission_1.c1 COLLATE "C" = $2::text
-        AND rel_has_permission_1.c2 COLLATE "C" = $3::text
+      FROM "folder_grants" AS rel_folder_grant_3
+      JOIN rel_has_permission_1 ON rel_folder_grant_3."folder" COLLATE "C" = rel_has_permission_1.c2
+      WHERE rel_folder_grant_3."actor" COLLATE "C" = $1::text
     )
 ) AS allowed
 
@@ -109,24 +106,21 @@ WHERE rel_has_permission_1.c1 COLLATE "C" = $2::text
 -- op: sql_exists_7 | params: 2
 EXISTS (
   WITH RECURSIVE rel_has_permission_1 AS (
-    SELECT $1::text COLLATE "C" AS c0, 'read'::text COLLATE "C" AS c1, rel_folder_grant_2."folder" COLLATE "C" AS c2
-    FROM "folder_grants" AS rel_folder_grant_2
-    WHERE rel_folder_grant_2."folder" IS NOT NULL
-      AND rel_folder_grant_2."actor" COLLATE "C" = $1::text
+    SELECT $1::text COLLATE "C" AS c0, $2::text COLLATE "C" AS c1, c.id COLLATE "C" AS c2
     UNION
-    SELECT $1::text COLLATE "C" AS c0, 'read'::text COLLATE "C" AS c1, rel_parent_3."child" COLLATE "C" AS c2
+    SELECT $1::text COLLATE "C" AS c0, 'read'::text COLLATE "C" AS c1, rel_parent_2."parent" COLLATE "C" AS c2
     FROM rel_has_permission_1
-    JOIN "folder_parents" AS rel_parent_3 ON rel_parent_3."parent" COLLATE "C" = rel_has_permission_1.c2
+    JOIN "folder_parents" AS rel_parent_2 ON rel_parent_2."child" COLLATE "C" = rel_has_permission_1.c2
     WHERE rel_has_permission_1.c0 COLLATE "C" = $1::text
       AND rel_has_permission_1.c1 COLLATE "C" = 'read'
-      AND rel_parent_3."child" IS NOT NULL
+      AND rel_parent_2."parent" IS NOT NULL
   )
   SELECT 1
   WHERE EXISTS (
       SELECT 1
-      FROM rel_has_permission_1
-      WHERE rel_has_permission_1.c1 COLLATE "C" = $2::text
-        AND rel_has_permission_1.c2 COLLATE "C" = c.id
+      FROM "folder_grants" AS rel_folder_grant_3
+      JOIN rel_has_permission_1 ON rel_folder_grant_3."folder" COLLATE "C" = rel_has_permission_1.c2
+      WHERE rel_folder_grant_3."actor" COLLATE "C" = $1::text
     )
 )
 

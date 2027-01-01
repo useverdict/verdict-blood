@@ -60,15 +60,8 @@ SELECT EXISTS (
           SELECT 1
           FROM "module_root_folders" AS rel_module_root_folder_16
           WHERE rel_module_root_folder_16."item_id" = rel_is_within_3."ancestor_id"
-            AND rel_module_root_folder_16."module" COLLATE "C" = 'org_files'
+            AND rel_module_root_folder_16."module" COLLATE "C" IN ('org_files', 'shared_templates')
             AND rel_module_root_folder_16."organization_id" = $2::uuid
-        )
-        OR EXISTS (
-          SELECT 1
-          FROM "module_root_folders" AS rel_module_root_folder_18
-          WHERE rel_module_root_folder_18."item_id" = rel_is_within_3."ancestor_id"
-            AND rel_module_root_folder_18."module" COLLATE "C" = 'shared_templates'
-            AND rel_module_root_folder_18."organization_id" = $2::uuid
         ))))
     )
     OR EXISTS (
@@ -265,15 +258,8 @@ SELECT EXISTS (
           SELECT 1
           FROM "module_root_folders" AS rel_module_root_folder_16
           WHERE rel_module_root_folder_16."item_id" = rel_is_within_3."ancestor_id"
-            AND rel_module_root_folder_16."module" COLLATE "C" = 'org_files'
+            AND rel_module_root_folder_16."module" COLLATE "C" IN ('org_files', 'shared_templates')
             AND rel_module_root_folder_16."organization_id" = $2::uuid
-        )
-        OR EXISTS (
-          SELECT 1
-          FROM "module_root_folders" AS rel_module_root_folder_18
-          WHERE rel_module_root_folder_18."item_id" = rel_is_within_3."ancestor_id"
-            AND rel_module_root_folder_18."module" COLLATE "C" = 'shared_templates'
-            AND rel_module_root_folder_18."organization_id" = $2::uuid
         ))))
     )
     OR EXISTS (
@@ -397,15 +383,8 @@ SELECT EXISTS (
           SELECT 1
           FROM "module_root_folders" AS rel_module_root_folder_16
           WHERE rel_module_root_folder_16."item_id" = rel_is_within_3."ancestor_id"
-            AND rel_module_root_folder_16."module" COLLATE "C" = 'org_files'
+            AND rel_module_root_folder_16."module" COLLATE "C" IN ('org_files', 'shared_templates')
             AND rel_module_root_folder_16."organization_id" = $2::uuid
-        )
-        OR EXISTS (
-          SELECT 1
-          FROM "module_root_folders" AS rel_module_root_folder_18
-          WHERE rel_module_root_folder_18."item_id" = rel_is_within_3."ancestor_id"
-            AND rel_module_root_folder_18."module" COLLATE "C" = 'shared_templates'
-            AND rel_module_root_folder_18."organization_id" = $2::uuid
         ))))
     )
     OR EXISTS (
@@ -529,15 +508,8 @@ SELECT permitted.v0 FROM (
           SELECT 1
           FROM "module_root_folders" AS rel_module_root_folder_16
           WHERE rel_module_root_folder_16."item_id" = rel_is_within_3."ancestor_id"
-            AND rel_module_root_folder_16."module" COLLATE "C" = 'org_files'
+            AND rel_module_root_folder_16."module" COLLATE "C" IN ('org_files', 'shared_templates')
             AND rel_module_root_folder_16."organization_id" = $2::uuid
-        )
-        OR EXISTS (
-          SELECT 1
-          FROM "module_root_folders" AS rel_module_root_folder_18
-          WHERE rel_module_root_folder_18."item_id" = rel_is_within_3."ancestor_id"
-            AND rel_module_root_folder_18."module" COLLATE "C" = 'shared_templates'
-            AND rel_module_root_folder_18."organization_id" = $2::uuid
         ))))
     )
     OR EXISTS (
@@ -662,15 +634,8 @@ SELECT permitted.v0 FROM (
           SELECT 1
           FROM "module_root_folders" AS rel_module_root_folder_16
           WHERE rel_module_root_folder_16."item_id" = rel_is_within_3."ancestor_id"
-            AND rel_module_root_folder_16."module" COLLATE "C" = 'org_files'
+            AND rel_module_root_folder_16."module" COLLATE "C" IN ('org_files', 'shared_templates')
             AND rel_module_root_folder_16."organization_id" = $2::uuid
-        )
-        OR EXISTS (
-          SELECT 1
-          FROM "module_root_folders" AS rel_module_root_folder_18
-          WHERE rel_module_root_folder_18."item_id" = rel_is_within_3."ancestor_id"
-            AND rel_module_root_folder_18."module" COLLATE "C" = 'shared_templates'
-            AND rel_module_root_folder_18."organization_id" = $2::uuid
         ))))
     )
     OR EXISTS (
@@ -795,15 +760,8 @@ EXISTS (
           SELECT 1
           FROM "module_root_folders" AS rel_module_root_folder_16
           WHERE rel_module_root_folder_16."item_id" = rel_is_within_3."ancestor_id"
-            AND rel_module_root_folder_16."module" COLLATE "C" = 'org_files'
+            AND rel_module_root_folder_16."module" COLLATE "C" IN ('org_files', 'shared_templates')
             AND rel_module_root_folder_16."organization_id" = $1::uuid
-        )
-        OR EXISTS (
-          SELECT 1
-          FROM "module_root_folders" AS rel_module_root_folder_18
-          WHERE rel_module_root_folder_18."item_id" = rel_is_within_3."ancestor_id"
-            AND rel_module_root_folder_18."module" COLLATE "C" = 'shared_templates'
-            AND rel_module_root_folder_18."organization_id" = $1::uuid
         ))))
     )
     OR EXISTS (
@@ -928,15 +886,8 @@ SELECT d.v0 FROM (
             SELECT 1
             FROM "module_root_folders" AS rel_module_root_folder_16
             WHERE rel_module_root_folder_16."item_id" = rel_is_within_3."ancestor_id"
-              AND rel_module_root_folder_16."module" COLLATE "C" = 'org_files'
+              AND rel_module_root_folder_16."module" COLLATE "C" IN ('org_files', 'shared_templates')
               AND rel_module_root_folder_16."organization_id" = $2::uuid
-          )
-          OR EXISTS (
-            SELECT 1
-            FROM "module_root_folders" AS rel_module_root_folder_18
-            WHERE rel_module_root_folder_18."item_id" = rel_is_within_3."ancestor_id"
-              AND rel_module_root_folder_18."module" COLLATE "C" = 'shared_templates'
-              AND rel_module_root_folder_18."organization_id" = $2::uuid
           ))))
       )
       OR EXISTS (
@@ -1002,17 +953,23 @@ SELECT d.v0 FROM (
 
 -- op: query_8 | params: 1
 SELECT 1 AS v0
-FROM "items" AS rel_is_folder_1
-CROSS JOIN "items" AS rel_item_record_2
-WHERE rel_is_folder_1."kind" = 'folder'
-  AND rel_is_folder_1."id" = $1::uuid
-  AND rel_item_record_2."id" = $1::uuid
+WHERE EXISTS (
+  SELECT 1
+  FROM "items" AS rel_is_folder_1
+  CROSS JOIN "items" AS rel_item_record_2
+  WHERE rel_is_folder_1."kind" = 'folder'
+    AND rel_is_folder_1."id" = $1::uuid
+    AND rel_item_record_2."id" = $1::uuid
+)
 
 -- op: query_9 | params: 1
 SELECT 1 AS v0
-FROM "item_shares" AS rel_has_viewer_1
-CROSS JOIN "item_shares" AS rel_has_editor_2
-WHERE rel_has_viewer_1."role" = 'viewer'
-  AND rel_has_viewer_1."item_id" = $1::uuid
-  AND rel_has_editor_2."role" = 'editor'
-  AND rel_has_editor_2."item_id" = $1::uuid
+WHERE EXISTS (
+  SELECT 1
+  FROM "item_shares" AS rel_has_viewer_1
+  CROSS JOIN "item_shares" AS rel_has_editor_2
+  WHERE rel_has_viewer_1."role" = 'viewer'
+    AND rel_has_viewer_1."item_id" = $1::uuid
+    AND rel_has_editor_2."role" = 'editor'
+    AND rel_has_editor_2."item_id" = $1::uuid
+)
