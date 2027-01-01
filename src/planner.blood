@@ -955,6 +955,18 @@ priv struct ProjectionKey {
     column: str = ""
 }
 
+// A mapped union exposes its physical columns through a derived alias.
+priv fn projection_filter(plan: Plan, expr: Node, alias: str) -> str {
+    if plan.nodes[expr.id] is .Column(name,col) | .MappedColumn(name,col) && name == alias {
+        return col.clone()
+    }
+    ""
+}
+
+priv fn projection_lookup(plan: Plan, check: Node, alias: str, lookup: Node, filter: str) -> bool {
+    plan.nodes[check.id] is .Compare(left,"=",right,_) && right == lookup && projection_filter(plan,left,alias) == filter
+}
+
 // A shared mapped column can supply the result for several alternatives.
 // Keep the projected scan once and test each remaining join as a semijoin.
 priv fn group_projection(mut plan: Plan, rows: Vec<Branch>, slot: u64) -> Vec<Branch> {
@@ -1021,21 +1033,39 @@ priv fn group_projection(mut plan: Plan, rows: Vec<Branch>, slot: u64) -> Vec<Br
         let name = qualifier(plan,value.expr)
         let row = Branch { fields: members[0].fields.clone(),sources: members[0].sources.filter { scan => scan.alias == name } }
         let tests: Vec<Node> = []
-        if !empty(key.lookup) {
-            for check in members[0].checks {
-                if plan.nodes[check.id] is .Compare(left,"=",right,_) && right == key.lookup && probe_column(plan,left,name) == key.filter {
-                    row.checks.push(check)
+        // Match lookups by column and bind across the members' distinct aliases.
+        let shared: Vec<ProjectionKey> = []
+        for check in members[0].checks {
+            if plan.nodes[check.id] is .Compare(left,"=",right,_) && plan.nodes[right.id] is .Bind(_) {
+                let filter = projection_filter(plan,left,name)
+                if filter.is_empty() {
+                    continue
                 }
+                if !empty(key.source) {
+                    if !(members.all { member =>
+                        let alias = qualifier(plan,member.fields[slot].expr)
+                        member.checks.any { c => projection_lookup(plan,c,alias,right,filter) }
+                    }) {
+                        continue
+                    }
+                } else if right != key.lookup || filter != key.filter {
+                    continue
+                }
+                row.checks.push(check)
+                shared.push(ProjectionKey { lookup: right,filter: filter })
             }
         }
         for member in members {
             let branch = member.clone()
             let alias = qualifier(plan,branch.fields[slot].expr)
-            if !empty(key.lookup) {
-                branch.checks = branch.checks.filter { check => !(plan.nodes[check.id] is .Compare(left,"=",right,_) && right == key.lookup && probe_column(plan,left,alias) == key.filter) }
-            }
+            branch.checks = branch.checks.filter { check => !(shared.any { k => projection_lookup(plan,check,alias,k.lookup,k.filter) }) }
             branch.sources = branch.sources.filter { scan => scan.alias != alias }
             if branch.sources.is_empty() && predicates(branch).is_empty() {
+                // Keep recursive inputs reachable even when a sibling is unconditional.
+                if !empty(key.source) && (members.any { m => m.sources.any { scan => plan.nodes[scan.body.id] is .Relation(_) } }) {
+                    tests.push(add(mut plan, Tree.Truth(true)))
+                    continue
+                }
                 tests.clear()
                 break
             }
