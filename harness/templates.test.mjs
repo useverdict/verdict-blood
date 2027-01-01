@@ -469,3 +469,54 @@ test("bound queries return one row per successful goal", () => {
   }
   db.close();
 });
+
+test("SQLite hoists only shared lookups across a mapped union", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE a(c0 TEXT, c1 TEXT);
+    CREATE TABLE b(c0 TEXT, c1 TEXT);
+    CREATE INDEX a_lookup ON a(c0);
+    CREATE INDEX b_lookup ON b(c0);
+    CREATE TABLE reach(c0 TEXT, c1 TEXT);
+    INSERT INTO a VALUES ('alice','one');
+    INSERT INTO b VALUES ('bob','two');
+    INSERT INTO reach VALUES ('alice','bob');
+  `);
+  const policyVd = `
+    @table("a", c0: "text", c1: "text") declare direct(User, Task);
+    @table("b", c0: "text", c1: "text") declare direct(User, Task);
+    @table("reach", c0: "text", c1: "text") declare reach(User, User);
+    allow(u,"read",d) if (direct(u,d) and "read" = "read") or (reach(u,v) and direct(v,d));
+    allow(u,"list",d) if (direct(u,d) and "read" = "read") or direct(u,d);
+  `;
+  const [, ...plans] = requests([
+    { op: "load", dialect: "sqlite", policyVd },
+    ...["read", "list"].map((action) => ({
+      op: "compile",
+      operation: { ...operation, kind: "enumerate", action },
+    })),
+  ]);
+  for (const plan of plans) {
+    assert.equal(plan.ok, true, JSON.stringify(plan));
+  }
+  const shared = plans[1];
+  const values = shared.params.map((p) => p.value);
+  const details = db.prepare("EXPLAIN QUERY PLAN " + shared.sql).all(...values);
+  for (const index of ["a_lookup", "b_lookup"]) {
+    assert.ok(
+      details.some(({ detail }) => detail.includes(index + " (c0=?)")),
+      shared.sql,
+    );
+  }
+  const result = (plan) =>
+    db
+      .prepare(plan.sql)
+      .all(...plan.params.map((p) => p.value))
+      .map((row) => row.v0)
+      .sort();
+  assert.deepEqual(result(plans[0]), ["one", "two"]);
+  assert.deepEqual(result(plans[1]), ["one"]);
+  assert.match(plans[0].sql, /\bOR\s+EXISTS/);
+  assert.doesNotMatch(plans[1].sql, /\bOR\b/);
+  db.close();
+});
