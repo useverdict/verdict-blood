@@ -382,8 +382,24 @@ priv fn finish_rule(mut plan: Plan, policy: verdict.language.Policy, target: Sou
             head.push(v)
         }
     }
-    if plan.deduction.proof {
-        row.facts.push(ProofFact { key: target.key.clone(),fields: head })
+    if plan.deduction.proof || plan.deduction.citations {
+        for item in r.evidence {
+            if !plan.deduction.proof {
+                row.facts.push(ProofFact { assumption: policy.invariants[item.index].source.clone() })
+                continue
+            }
+            let fields: Vec<Field> = []
+            for t in item.atom.args {
+                fields.push(scalar(mut plan,policy,t,vars,""))
+            }
+            row.facts.push(ProofFact { key: item.atom.name.clone(),fields: fields,assumption: policy.invariants[item.index].source.clone() })
+        }
+        if plan.deduction.proof {
+            row.facts.push(ProofFact { key: target.key.clone(),fields: head })
+        }
+        for index in r.deny_evidence {
+            row.facts.push(ProofFact { assumption: policy.invariants[index].source.clone() })
+        }
     }
     row
 }
@@ -530,7 +546,7 @@ priv fn relation(mut plan: Plan, policy: verdict.language.Policy, id: str, input
         return seeds(mut plan, policy,source,[],inputs)?
     }
     let group = component(plan.deduction.dependencies,id)
-    let reverse = if !plan.deduction.proof && group.len() == 1 { reverse_slot(source,id,inputs) } else { inputs.len() }
+    let reverse = if !plan.deduction.proof && !plan.deduction.citations && group.len() == 1 { reverse_slot(source,id,inputs) } else { inputs.len() }
     if reverse < inputs.len() {
         let seeded = false
         for rule in source.rules {
@@ -568,7 +584,7 @@ priv fn relation(mut plan: Plan, policy: verdict.language.Policy, id: str, input
     }
     let tag = if group.len() > 1 { "0" } else { "" }
     let walk = walk_row(mut plan, source,name,tag)
-    if plan.deduction.proof {
+    if plan.deduction.proof || plan.deduction.citations {
         walk.facts = [ProofFact { walk: name.clone(),reference: proof_reference(mut plan, name,walk.fields,tag) }]
     }
     order_walk(mut walk,plan.features,name)
@@ -608,7 +624,7 @@ priv fn build_walk(mut plan: Plan, policy: verdict.language.Policy, group: Vec<s
         // Keep the invariant constraint visible to the recursive planner.
         // Its selectivity guides the choice of an indexed edge lookup.
         let prior = walk_row(mut plan, node,name,tag)
-        if plan.deduction.proof {
+        if plan.deduction.proof || plan.deduction.citations {
             prior.facts = [ProofFact { walk: name.clone(),reference: proof_reference(mut plan, name,prior.fields,tag) }]
         }
         plan.working.insert(group[i].clone(),prior)
@@ -627,7 +643,7 @@ priv fn build_walk(mut plan: Plan, policy: verdict.language.Policy, group: Vec<s
             start.push(walk_select(mut plan, seed,node,tag,policy.schema))
         } else {
             for row in seeds(mut plan, policy,node,group,demand)? {
-                if plan.deduction.proof {
+                if plan.deduction.proof || plan.deduction.citations {
                     edges.push(ProofEdge { row: row.clone(),node: node.clone(),tag: tag.clone() })
                 }
                 start.push(walk_select(mut plan, row,node,tag,policy.schema))
@@ -642,7 +658,7 @@ priv fn build_walk(mut plan: Plan, policy: verdict.language.Policy, group: Vec<s
                 continue
             }
             let r = rule.clone()
-            if !plan.deduction.proof && group.len() == 1 && reverse == inputs.len() {
+            if !plan.deduction.proof && !plan.deduction.citations && group.len() == 1 && reverse == inputs.len() {
                 contract_step(plan,policy,id,mut r)
             }
             if reverse < inputs.len() {
@@ -674,7 +690,7 @@ priv fn build_walk(mut plan: Plan, policy: verdict.language.Policy, group: Vec<s
     }
     for i in 0..step_rows.len() {
         let row = step_rows[i]
-        if plan.deduction.proof {
+        if plan.deduction.proof || plan.deduction.citations {
             edges.push(ProofEdge { row: row.clone(),node: step_nodes[i].clone(),tag: tags[i].clone() })
         }
         prepare_step(mut row,plan.features,name,step_rows.len())
@@ -682,7 +698,7 @@ priv fn build_walk(mut plan: Plan, policy: verdict.language.Policy, group: Vec<s
     }
     let sql = walk_sql(mut plan, name,start,steps)?
     plan.ctes.push(add(mut plan, Tree.Cte(name.clone(),sql,false)))
-    if plan.deduction.proof && !edges.is_empty() {
+    if (plan.deduction.proof || plan.deduction.citations) && !edges.is_empty() {
         proof_walk(mut plan, name,edges,policy.schema)
     }
 }
@@ -860,6 +876,10 @@ priv fn query(mut plan: Plan, policy: verdict.language.Policy, op: Operation, k:
             }
             let columns: Vec<Node> = if fields.is_empty() { [named(mut plan, number(mut plan,"1"),"v0")] } else { fields.clone() }
             distinct = !fields.is_empty() && !row.sources.is_empty()
+            if distinct && !tagged && rows.len() == 1 && !is_decision(policy,op) {
+                let id = state(mut plan.deduction,policy,Demand { relation: relation_key.clone(),values: values.clone() })
+                distinct = !unique_projection(mut plan,policy,id)
+            }
             branches.push(select_sql(mut plan, row,columns))
         }
         types = signature
@@ -1151,8 +1171,8 @@ priv fn resolve_outer(mut plan: Plan, policy: verdict.language.Policy, resource:
     fail .Invalid { message: "outer table has no matching resource primary key" }
 }
 
-priv fn template(policy: verdict.language.Policy, op: Operation, resource: str, context: SqlContext) -> Template fails { Problem } {
-    let plan = Plan { dialect: policy.dialect,features: features(policy.dialect),context: context.clone() }
+priv fn template(policy: verdict.language.Policy, op: Operation, resource: str, context: SqlContext, deps: Vec<Dependency>) -> Template fails { Problem } {
+    let plan = Plan { dialect: policy.dialect,features: features(policy.dialect),context: context.clone(),dependencies: deps.clone() }
     check_limits(plan.dialect,"",context.startParameter,0)?
     let types: Vec<str> = []
     let result = "tuples"
@@ -1168,6 +1188,11 @@ priv fn template(policy: verdict.language.Policy, op: Operation, resource: str, 
         let k = "$pred/${op.args.len()}"
         if k == "authorize/3" && policy.profile == "authorization" {
             let allow = query(mut plan, policy,op,"allow/3",mut types)?
+            if policy.denies_pruned {
+                let sql = emit(mut plan,with_ctes(mut plan,allow))
+                check_limits(plan.dialect,sql,context.startParameter,plan.params.len())?
+                return Template { sql: sql,params: plan.params,types: types,result: result,optimizations: plan.optimizations }
+            }
             let denied: Vec<str> = []
             let deny = query(mut plan, policy,op,"deny/3",mut denied)?
             let cols: Vec<Node> = []
@@ -1244,13 +1269,17 @@ priv fn template(policy: verdict.language.Policy, op: Operation, resource: str, 
     let query = with_ctes(mut plan, sql)
     let sql = emit(mut plan, query)
     check_limits(plan.dialect,sql,context.startParameter,plan.params.len())?
-    Template { sql: sql,params: plan.params,types: types,result: result }
+    Template { sql: sql,params: plan.params,types: types,result: result,optimizations: plan.optimizations }
 }
 
-priv fn shape(op: Operation, resource: str, context: SqlContext) -> str {
+priv fn shape(policy: verdict.language.Policy, req: Request, op: Operation, resource: str, context: SqlContext) -> str {
     let action = if op.mode == "shared" { "" } else { op.action.clone() }
     let parts: Vec<str> = [op.kind.clone(),op.predicate.clone(),op.relation.clone(),ground(op.actor).typ,
         op.mode.clone(),action,resource.clone(),std.json.encode(context),"${op.pairs.len()}","${op.correlated}"]
+    for k in policy.invariant_contexts {
+        let count = context_count(req,k)
+        parts.push(if count == 0 { "0" } else if count == 1 { "1" } else { "many" })
+    }
     parts.push("${op.candidates.is_empty()}")
     for term in op.terms {
         let t = ground(term)
@@ -1327,6 +1356,7 @@ priv fn paired(mut session: Session, req: Request) -> str fails { Problem } {
     if fragments.is_empty() {
         fragments.push(Fragment { action: req.operation.action.clone() })
     }
+    let optimizations: Vec<OptimizationEvent> = []
     let hit = true
     let expressions: Vec<str> = []
     let params: Vec<std.json.Value> = []
@@ -1338,6 +1368,9 @@ priv fn paired(mut session: Session, req: Request) -> str fails { Problem } {
         let response = compile(mut session,part)?
         let result = std.json.decode<FragmentPlan>(response) ?? { fail .Invalid { message: "invalid fragment" } }
         hit = hit && result.cacheHit
+        for event in result.optimizations {
+            optimizations.push(event.clone())
+        }
         expressions.push(result.sql.clone())
         for param in result.params {
             params.push(param.clone())
@@ -1345,14 +1378,30 @@ priv fn paired(mut session: Session, req: Request) -> str fails { Problem } {
     }
     let sql = emit_fragments(expressions)
     check_limits(session.policy.dialect,sql,req.sqlContext.startParameter,params.len())?
-    "{\"id\":${std.json.encode(req.id)},\"ok\":true,\"cacheHit\":$hit,\"resultKind\":\"predicate\",\"sql\":${std.json.encode(sql)},\"params\":${std.json.encode(params)}}"
+    "{\"id\":${std.json.encode(req.id)},\"ok\":true,\"cacheHit\":$hit${optimization_json(optimizations)},\"resultKind\":\"predicate\",\"sql\":${std.json.encode(sql)},\"params\":${std.json.encode(params)}}"
 }
 
 @derive(std.Json)
 priv struct FragmentPlan {
+    optimizations: Vec<OptimizationEvent> = []
     cacheHit: bool = false
     sql: str = "FALSE"
     params: Vec<std.json.Value> = []
+}
+
+priv fn check_context(policy: verdict.language.Policy, req: Request) fails { Problem } {
+    for fact in req.contextFacts {
+        let k = "${fact.predicate}/${fact.terms.len()}"
+        let types = policy.types.get(k) ?? []
+        if types.len() != fact.terms.len() {
+            fail .Invalid { message: "unknown context predicate $k" }
+        }
+        for i in 0..types.len() {
+            if ground(fact.terms[i]).typ != types[i] {
+                fail .Invalid { message: "invalid context type for $k" }
+            }
+        }
+    }
 }
 
 pub fn compile(mut session: Session, req: Request) -> str fails { Problem } {
@@ -1415,18 +1464,7 @@ pub fn compile(mut session: Session, req: Request) -> str fails { Problem } {
         }
     }
     if !req.templateOnly {
-        for fact in req.contextFacts {
-            let k = "${fact.predicate}/${fact.terms.len()}"
-            let types = session.policy.types.get(k) ?? []
-            if types.len() != fact.terms.len() {
-                fail .Invalid { message: "unknown context predicate $k" }
-            }
-            for i in 0..types.len() {
-                if ground(fact.terms[i]).typ != types[i] {
-                    fail .Invalid { message: "invalid context type for $k" }
-                }
-            }
-        }
+        check_context(session.policy,req)?
     }
     if op.mode == "specialized" {
         op.mode = ""
@@ -1441,25 +1479,33 @@ pub fn compile(mut session: Session, req: Request) -> str fails { Problem } {
         for term in mut symbolic.terms {
             term.value = .Null
         }
-        let symbolic_key = shape(symbolic,resource,req.sqlContext)
+        let symbolic_key = shape(session.policy,req,symbolic,resource,req.sqlContext)
         if req.templateOnly || session.templates.contains(symbolic_key) {
             cache_key = symbolic_key
             op = symbolic
         }
     }
     if cache_key.is_empty() {
-        cache_key = shape(op,resource,req.sqlContext)
+        cache_key = shape(session.policy,req,op,resource,req.sqlContext)
     }
     let hit = session.templates.contains(cache_key)
     if !hit {
-        session.templates.insert(cache_key.clone(),template(session.policy,op,resource,req.sqlContext)?)
+        let policy = session.policy.clone()
+        let decision = is_decision(policy,op)
+        let deps = dependencies(policy,req)
+        let events = optimize(mut policy,deps,decision)
+        let compiled = template(policy,op,resource,req.sqlContext,deps)?
+        for event in events {
+            compiled.optimizations.push(event.clone())
+        }
+        session.templates.insert(cache_key.clone(),compiled)
     }
     let plan = session.templates.get(cache_key) ?? { fail .Invalid { message: "missing template" } }
     if plan.sql.is_empty() {
         if plan.result == "predicate" {
-            return "{\"id\":$id,\"ok\":true,\"sql\":\"FALSE\",\"params\":[],\"resultKind\":\"predicate\",\"resultTypes\":${std.json.encode(plan.types)}}"
+            return "{\"id\":$id,\"ok\":true,\"cacheHit\":$hit${optimization_json(plan.optimizations)},\"sql\":\"FALSE\",\"params\":[],\"resultKind\":\"predicate\",\"resultTypes\":${std.json.encode(plan.types)}}"
         }
-        return "{\"id\":$id,\"ok\":true,\"staticResult\":${empty_result(plan.result)}}"
+        return "{\"id\":$id,\"ok\":true,\"cacheHit\":$hit${optimization_json(plan.optimizations)},\"staticResult\":${empty_result(plan.result)}}"
     }
     let params: Vec<str> = []
     for param in plan.params {
@@ -1488,13 +1534,13 @@ pub fn compile(mut session: Session, req: Request) -> str fails { Problem } {
         } else {
             let t = binding(req,session.policy,origin)?
             if cast == "uuid" && !valid_uuid(t.value) {
-                return "{\"id\":$id,\"ok\":true,\"staticResult\":${empty_result(plan.result)}}"
+                return "{\"id\":$id,\"ok\":true,\"cacheHit\":$hit${optimization_json(plan.optimizations)},\"staticResult\":${empty_result(plan.result)}}"
             }
             value = if cast == "boolean" { t.value.clone() } else { std.json.encode(t.value) }
         }
         params.push("{$descriptor,\"value\":$value}")
     }
-    "{\"id\":$id,\"ok\":true,\"cacheHit\":$hit,\"sql\":${std.json.encode(plan.sql)},\"params\":[${std.text.join(params,",")}],\"resultKind\":${std.json.encode(plan.result)},\"resultTypes\":${std.json.encode(plan.types)}}"
+    "{\"id\":$id,\"ok\":true,\"cacheHit\":$hit${optimization_json(plan.optimizations)},\"sql\":${std.json.encode(plan.sql)},\"params\":[${std.text.join(params,",")}],\"resultKind\":${std.json.encode(plan.result)},\"resultTypes\":${std.json.encode(plan.types)}}"
 }
 
 priv fn empty_result(result: str) -> str {

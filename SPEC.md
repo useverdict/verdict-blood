@@ -32,7 +32,7 @@ Stdout must contain **only** one JSON object per response line; diagnostics or d
 
 ### 2.1 `--compile-stdio` commands
 
-Every request has a string `id` and string `op` (`"load"`, `"describe"`, `"frontend"`, `"compile"`, `"decodeProof"`, or `"unload"`). Every response echoes `id` and sets `ok: true` or `ok: false`.
+Every request has a string `id` and string `op` (`"load"`, `"describe"`, `"frontend"`, `"compile"`, `"inspectOptimized"`, `"decodeProof"`, or `"unload"`). Every response echoes `id` and sets `ok: true` or `ok: false`.
 
 #### `load` — parse, validate, and cache one policy session
 
@@ -79,6 +79,58 @@ Response (error):
 ```json
 { "id": "req_1", "ok": false, "error": { "code": "COMPILE_ERROR", "message": "..." } }
 ```
+
+#### `inspectOptimized` — inspect the logical program before SQL lowering
+
+Request:
+```json
+{ "id": "req_inspect", "op": "inspectOptimized", "sessionId": "s1", "contextFacts": [] }
+```
+
+- `contextFacts` (optional): uses the same format as `compile`. An invariant referencing a `@context` predicate is active only when every referenced `@context` predicate has at least one fact in `contextFacts`. The compiler uses active assumptions to simplify rules and proof witnesses without checking the database; the host or database must enforce them.
+- `templateOnly` (optional boolean, default `false`): skips `contextFacts` type validation when `true`.
+
+Response (success):
+```json
+{
+  "id": "req_inspect",
+  "ok": true,
+  "optimizedVd": "@database(\"postgres\")\n@profile(\"authorization\")\n...",
+  "optimizations": [
+    {
+      "kind": "self_join_elide",
+      "predicate": "visible",
+      "rationale": "Each document has one owner",
+      "invariantIndex": 0,
+      "assumption": {
+        "id": "unique_owner",
+        "label": "unique_owner",
+        "rule": "assume o1 = o2 if doc_org(d, o1) and doc_org(d, o2)",
+        "rationale": "Each document has one owner"
+      }
+    }
+  ],
+  "compileMicros": 18
+}
+```
+
+- `optimizedVd`: self-contained `.vd` policy using public predicate names. In managed and test modes, it includes logical declarations without physical database directives. Under the `"authorization"` profile, `inspectOptimized` preserves the `authorize` decision (a direct query on `deny` compiles without pruning `deny` against `allow`).
+- `optimizations`: array of `OptimizationEvent` records fired during logical simplification (always present on `inspectOptimized`, even when `[]`). Each record has:
+  - `kind`: one of the 8 rewrite kinds:
+    - `"egd_unify"` — equality unification from an equality-generating invariant
+    - `"self_join_elide"` — duplicate base-atom self-join removed after unification
+    - `"branch_cull"` — contradictory rule arm eliminated
+    - `"deny_prune"` — `deny` rule proven disjoint from all `allow` rules
+    - `"tgd_elide"` — redundant base-table atom implied by surviving premises
+    - `"union_subsume"` — non-recursive rule arm subsumed by another arm for the same predicate
+    - `"context_elide"` — unary `@context` atom implied by surviving premises when the context predicate is non-empty
+    - `"distinct_elide"` — `SELECT DISTINCT` omitted during SQL planning on a single-arm `@primary_key`-mapped query whose projected output and bound inputs uniquely determine every scanned primary key via `@primary_key` and equality invariants
+  - `predicate`: public predicate name of the affected rule head.
+  - `rationale`: rationale string from the invariant (`""` when omitted).
+  - `invariantIndex`: 0-based index in specialized invariant order.
+  - `assumption`: `{ "id", "label"?, "rule", "rationale"? }` (`label` and `rationale` omitted when empty), matching the corresponding `describe.dataInvariants` source metadata.
+
+Successful `compile` responses (including `staticResult`, `sql: "FALSE"`, and cache hits) include the same `optimizations` array whenever at least one rewrite fired, and omit `optimizations` when no rewrites fired.
 
 #### `describe` — introspect metadata for a loaded session
 
@@ -238,7 +290,10 @@ Supported `operation.kind` values match `@useverdict/oracle` `BundleOperation`:
 - `"sql.isAuthorized"` (`actor`, `action`, `correlated` (JSON boolean, default `false`), optional `resourceType`, `mode`, `pairs`, `fragments`, `candidateDomain`) -> composable SQL boolean predicate referencing `sqlContext.outerColumn` (and `outerActorColumn` for 2-column `pairs` correlation), starting parameter numbering at `sqlContext.startParameter`. When `correlated` is `true`, emits a correlated `EXISTS (...)` subquery; when `false`, emits a semi-join predicate (`COALESCE(outer IN (...), FALSE)` on PostgreSQL; `EXISTS (SELECT 1 FROM (...) AS permitted WHERE permitted.v0 = outer ...)` on SQLite). Passing a non-boolean for `correlated` fails with `INVALID_JSON`.
   - **Outer-row root elision (`sqlContext.outerTable`):** When `outerTable` is non-empty, `sql.isAuthorized` rejects `pairs` (`COMPILE_ERROR`), forces correlated `EXISTS (...)` lowering, and validates the host assertion before rule pruning (even if the action prunes all rules): `outerTable` must be an unqualified or `schema.table` SQL identifier, `outerColumn` must have the form `alias.column` (with a plain or double-quoted column identifier), and at least one `@table(...)` mapping must match `outerTable`, declare `@primary_key("<column>")` for that column, and match both the logical resource type and `outerPhysicalType`. When `useSearchPath` is `false` (default), unqualified table names match `"public.<table>"`; when `useSearchPath` is `true`, `outerTable` and `@table(...)` must match verbatim. During lowering, matching `@table(...)` scans whose primary-key position is bound directly to the original outer key reference `<alias>.<column>` directly instead of re-scanning the table, while retaining mapped-column `IS NOT NULL` checks, literal-argument equalities, and `@where(...)` filters on the outer alias; other hops (such as foreign-key joins or recursive working-table bindings) continue to scan the table normally.
 - `"sql.authorizedIds"` (`actor`, `action`, `resourceType`, `candidateDomain`, optional `mode`) -> composable SQL query returning one column (`v0` / `resultColumn`) of authorized resource values.
-- `"prove"` (`predicate`, optional `relation`, `terms[]`) -> boolean plus grounded proof witness steps (`{ kind: "proof", value, steps }`).
+- `"prove"` (`predicate`, optional `relation`, `terms[]`) -> boolean plus grounded proof witness (`{ kind: "proof", value, steps, assumptions? }`).
+
+**`@context` cardinality cache isolation:**
+- For every `@context` predicate referenced by a `@data_invariant` assumption, the session template cache key includes its `contextFacts` cardinality bucket (`"0"`, `"1"`, or `"many"`). Templates compiled with an empty, singleton, or multi-fact context never collide in the session cache, ensuring context-gated invariants activate only for requests whose referenced `@context` predicates are non-empty.
 
 **Action compilation mode (`operation.mode`):**
 - Accepted values are `""` (default), `"specialized"`, and `"shared"`; any other value is rejected with `COMPILE_ERROR`.
@@ -281,7 +336,7 @@ Response (success — static zero-query decision, e.g., provably empty or non-UU
   "compileMicros": 12
 }
 ```
-When `staticResult` is present, `sql`, `params`, `resultKind`, `resultTypes`, and `cacheHit` are omitted. Its shape matches the operation's empty result:
+When `staticResult` is present, `sql`, `params`, `resultKind`, and `resultTypes` are omitted (`cacheHit` is included, and `optimizations` is included when at least one rewrite fired). Its shape matches the operation's empty result:
 - `authorize`: `{"kind":"boolean","value":false}`
 - `enumerate`, `filter`, `sql.authorizedIds`: `{"kind":"values","values":[]}`
 - `query`: `{"kind":"tuples","tuples":[]}`
@@ -335,23 +390,82 @@ Every `params[]` entry includes an `origin` object identifying which request inp
 
 For a dynamic `prove`, the compiler returns `resultKind: "proofEdges"` and one SQL statement. A static miss still returns the final proof directly in `staticResult`.
 
-The statement returns at most one matching goal per compiled alternative and all derivations for the planned walks when any goal matches. Each row has two columns. `vertex` is null for a matching goal and an opaque string for a derived fact. `premises` is an ordered JSON array (JSON text on SQLite or a JSON array or string on PostgreSQL). Each item is either a vertex reference or a grounded fact encoded as `[predicate, type, value, ...]` with one type and value pair per argument. Types are entity names or scalar types. Integer values are decimal strings. A vertex key consists of a walk alias, a colon and a JSON array of native values cast to text, with the branch number as the first array element for mutual recursion.
+The statement returns at most one matching goal per compiled alternative and all derivations for the planned walks when any goal matches. Each row has two columns. `vertex` is null for a matching goal and an opaque string for a derived fact. `premises` is an ordered JSON array (JSON text on SQLite or a JSON array or string on PostgreSQL). Each item in `premises` is one of:
 
-A miss or denial returns zero rows. A goal with empty premises represents a successful decision without a positive witness. For each walk, start breadth-first search at derivations without a reference to the same walk. Follow links from premises to heads, choosing the first depth and breaking ties by the lexicographically smallest compact JSON serialization in UTF-16 code unit order of the premises. Expand references in premise order and retain each fact at its first occurrence. Prefer the shortest nonempty goal witness, breaking ties by the serialized sequence of fact tuples. Return `{ kind: "proof", value, steps }` with `value` true if a goal row exists.
+- **Vertex reference:** a non-empty string `<walk_alias>:<json_key>`, where `<json_key>` is a JSON array of native values cast to text (with the branch number as the first array element for mutual recursion).
+- **Grounded fact tuple:** `[predicate, type, value, ...]` with a non-empty predicate name and one type/value pair per argument. Types are entity names or scalar types; integer values are decimal strings.
+- **Assumption premise (reserved empty predicate):** `["", "<assumption-json>"]` (citation-only) or `["", "<assumption-json>", [predicate, type, value, ...]]` (assumed fact). Element `0` is the reserved empty string `""`. Element `1` is a JSON string encoding an assumption metadata object:
+  ```json
+  { "id": "unique_owner", "label": "unique_owner", "rule": "assume x = y if owner(d, x) and owner(d, y)", "rationale": "Each document has one owner" }
+  ```
+  `id` (the statement label, or `#assume_<k>` for the 1-based top-level `assume` ordinal including bare `assume` statements) and `rule` (canonical pre-specialization `assume ...` text) are required and non-empty; `label` is omitted when unlabeled, and `rationale` is omitted when empty. When element `2` is present, it is a grounded fact tuple in the same format as a regular fact premise, and its decoded step carries `"assumedBy": "<assumption.id>"`.
+
+A miss or denial returns zero rows. A goal with empty premises (or only citation-only assumption premises) represents a successful decision without positive fact steps.
+
+**Derivation selection, deduplication, and deterministic tie ordering:**
+
+- **Walk BFS:** For each walk, start breadth-first search at derivations without a reference to the same walk. Follow links from premises to heads, choosing the first depth and breaking ties by the lexicographically smallest premise-order serialization in UTF-16 code unit order.
+- **Premise-order key:** For any premise sequence, serialize each premise's compact JSON key (vertex string, grounded fact tuple, or 2-element citation tuple; for a 3-element assumed fact, the inner grounded fact tuple's compact JSON), followed immediately by the compact JSON of its assumption object when present, joined as a compact JSON array `[...]`. Comparing these strings in UTF-16 code unit order breaks ties deterministically across both facts and assumption citations.
+- **Goal expansion (first fact wins):** Expand vertex references left-to-right in premise order and retain each distinct fact key at its first occurrence. Because a 3-element assumed fact shares its deduplication key with the plain grounded fact tuple, an earlier direct fact suppresses a later assumed copy (and vice versa).
+- **Goal selection:** Prefer the goal with the shortest nonempty `steps` count (citation-only assumptions do not count toward `steps`). Break ties—including among zero-step decision goals—by the lexicographically smallest premise-order serialization of the expanded retained premises in UTF-16 code unit order.
+- **Proof output:** Return `{ "kind": "proof", "value": true|false, "steps": [...], "assumptions"?: [...] }`, where `value` is `true` iff at least one goal row exists, each step is `{ "predicate", "terms", "assumedBy"? }`, and `assumptions` lists unique assumption objects in order of first use within the **winning** derivation only (`assumptions` is omitted when empty). Selected derivations cite assumptions from equality unification (`egd_unify`), self-join elision (`self_join_elide`), TGD/context elision (`tgd_elide`, `context_elide`), and pruned `deny` rules (`deny_prune` or culled `deny` branches on `authorize` proofs, including empty-step decision proofs with `steps: []`).
 
 #### `decodeProof` — assemble a witness without a session
 
-Send every row as an object with both `vertex` and `premises`. A string in `premises` must encode the same array that a driver may return directly. The decoder returns the proof in `result`. Each step has a `predicate` and a `terms` array of grounded values in argument order.
+`decodeProof` (and the stateless C/WebAssembly export `verdict_decode_proof`) requires no session handle. Send every SQL row as an object with both `vertex` and `premises`. A string in `premises` must encode the same array that a driver may return directly. The decoder returns the proof in `result`. Each step has a `predicate`, a `terms` array of grounded values in argument order, and an optional `assumedBy` string referencing an entry in top-level `assumptions` (omitted when empty).
 
 ```json
-{"id":"p1","op":"decodeProof","rows":[{"vertex":null,"premises":[["edge","int","1","int","2"]]}]}
+{
+  "id": "p1",
+  "op": "decodeProof",
+  "rows": [
+    {
+      "vertex": null,
+      "premises": [
+        ["edge", "int", "1", "int", "2"],
+        ["", "{\"id\":\"via_edge\",\"label\":\"via_edge\",\"rule\":\"assume linked(x, y) if edge(x, y)\",\"rationale\":\"edge coverage\"}", ["linked", "int", "1", "int", "2"]],
+        ["", "{\"id\":\"#assume_2\",\"rule\":\"assume not (linked(x, y) and blocked(x))\"}"]
+      ]
+    }
+  ]
+}
 ```
 
 ```json
-{"id":"p1","ok":true,"result":{"kind":"proof","value":true,"steps":[{"predicate":"edge","terms":[{"kind":"int","value":"1"},{"kind":"int","value":"2"}]}]}}
+{
+  "id": "p1",
+  "ok": true,
+  "result": {
+    "kind": "proof",
+    "value": true,
+    "steps": [
+      {
+        "predicate": "edge",
+        "terms": [{ "kind": "int", "value": "1" }, { "kind": "int", "value": "2" }]
+      },
+      {
+        "predicate": "linked",
+        "terms": [{ "kind": "int", "value": "1" }, { "kind": "int", "value": "2" }],
+        "assumedBy": "via_edge"
+      }
+    ],
+    "assumptions": [
+      {
+        "id": "via_edge",
+        "label": "via_edge",
+        "rule": "assume linked(x, y) if edge(x, y)",
+        "rationale": "edge coverage"
+      },
+      {
+        "id": "#assume_2",
+        "rule": "assume not (linked(x, y) and blocked(x))"
+      }
+    ]
+  }
+}
 ```
 
-The C and WebAssembly exports take the same request with optional `id` and `op`. Invalid JSON, malformed rows, and missing derivations during expansion return `INVALID_JSON` with `ok: false`. The exports return status `-2` when the error fits in the output buffer and `1` with the required length otherwise.
+The C and WebAssembly `verdict_decode_proof` exports take the same request with optional `id` and `op` and no session handle. Invalid JSON, malformed rows, malformed assumption premises (wrong tuple length, invalid assumption JSON string, empty `id` or `rule`, or invalid grounded tuple), and missing derivations during expansion return `INVALID_JSON` with `ok: false`. The exports return status `-2` when the error fits in the output buffer and `1` with the required length otherwise.
 
 #### `unload` — release a loaded session
 
@@ -456,7 +570,7 @@ See [`BINDING_GUIDE.md`](BINDING_GUIDE.md) for host-memory conventions, release 
 ### 3.3 Single-query, determinism, and template caching
 - **Single parameterized SQL statement:** Each non-static operation compiles to one SQL statement (no multi-round-trip waterfalls).
 - **Determinism:** Identical policy, schema, dialect, and query shape must produce byte-identical SQL and parameter order across runs (never depend on randomized hash-map iteration).
-- **Value-independent caching:** Reusing a loaded `sessionId` across sequential `requests[]` with different actors, resources, `$globals`, or `@context` facts must never leak stale values or mis-bind parameter slots.
+- **Value-independent caching:** Reusing a loaded `sessionId` across sequential `requests[]` with different actors, resources, `$globals`, or `@context` facts must never leak stale values or mis-bind parameter slots. For any `@context` predicate referenced by a `@data_invariant` assumption, the template cache key isolates requests by cardinality bucket (`"0"`, `"1"`, or `"many"`).
 
 ### 3.4 PostgreSQL lowering invariants
 - **Native physical columns on homogeneous schemas:** Columns mapped as `uuid`, `integer`, `bigint`, `boolean`, `text`/`varchar`, `timestamptz`, `timestamptz:s`, and `timestamptz:ms` must compare and join natively (`$N::uuid`, bare indexed columns, native `WITH RECURSIVE` working columns) with zero `to_jsonb(...)` boxing and zero `::text` casts blocking B-tree indexes.

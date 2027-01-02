@@ -32,7 +32,7 @@ for (let i = 0; i < args.length; i++) {
   else if (a === "--skip-build") skipBuild = true;
   else if (a === "--help") {
     console.log(
-      "Usage: node harness/score.mjs [--suite scenarios|quality|snapshots|fanout|prove-fanout|level1|level2|negative] [--dialect pg|sqlite] [--seeds N] [--update-snapshots] [--skip-build] [--postgres-url URL] [--conformance-cli PATH] [--json]",
+      "Usage: node harness/score.mjs [--suite scenarios|quality|snapshots|invariants|fuzz-invariants|fanout|prove-fanout|level1|level2|negative] [--dialect pg|sqlite] [--seeds N] [--update-snapshots] [--skip-build] [--postgres-url URL] [--conformance-cli PATH] [--json]",
     );
     process.exit(0);
   } else if (
@@ -47,6 +47,8 @@ if (
     "scenarios",
     "quality",
     "snapshots",
+    "invariants",
+    "fuzz-invariants",
     "fanout",
     "prove-fanout",
     "level1",
@@ -57,8 +59,8 @@ if (
   !/^[1-9]\d*$/.test(values.seeds)
 )
   throw Error("Invalid suite, dialect, or seed count");
-if (update && values.suite !== "snapshots")
-  throw Error("--update-snapshots requires --suite snapshots");
+if (update && !["snapshots", "invariants"].includes(values.suite))
+  throw Error("--update-snapshots requires --suite snapshots or invariants");
 if (values.suite === "fanout" && values.dialect !== "pg")
   throw Error("Fanout requires --dialect pg");
 const start = performance.now();
@@ -77,6 +79,20 @@ const compilerPath = resolve(root, "bin/verdict-stdio");
 const postgresUrl = values["postgres-url"] ?? process.env.VERDICT_PG_TEST_URL;
 const quality = values.suite === "quality";
 const fanout = values.suite === "fanout";
+
+if (["invariants", "fuzz-invariants"].includes(values.suite)) {
+  const { runInvariants } = await import("./invariants.mjs");
+  const report = await runInvariants({
+    compilerPath,
+    postgresUrl,
+    dialect: values.dialect,
+    update,
+    fuzz: values.suite === "fuzz-invariants",
+    seeds: args.includes("--seeds") ? Number(values.seeds) : 50,
+  });
+  console.log(JSON.stringify(report, null, json ? 0 : 2));
+  process.exit(0);
+}
 
 if (values.suite === "prove-fanout") {
   const { runProve } = await import("./prove.mjs");
@@ -153,7 +169,8 @@ async function snapshots() {
   }
   if (existsSync(dir)) {
     for (const file of readdirSync(dir)) {
-      if (file.endsWith(".sql") && !files.has(file)) issues.push("Unexpected snapshot " + file);
+      if (file.endsWith(".sql") && file !== "data-invariants.sql" && !files.has(file))
+        issues.push("Unexpected snapshot " + file);
     }
   }
   const result = {

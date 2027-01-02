@@ -311,19 +311,72 @@ When reading `int` columns from SQLite or PostgreSQL, read 64-bit integers nativ
 
 #### Decode a proof
 
-Return `staticResult` directly when present. Otherwise execute the SQL and pass the complete row set to the decoder, including an empty array for a miss. Keep SQL NULL as JSON `null` and leave vertex strings intact. Each `premises` value can be JSON text from SQLite or an array decoded by a PostgreSQL driver. Convert byte strings to UTF-8 text first.
+Return `staticResult` directly when present. Otherwise execute the SQL and pass the complete row set to the decoder, including an empty array for a miss. Keep SQL NULL as JSON `null` and leave vertex strings intact. Each `premises` value can be JSON text from SQLite or an array decoded by a PostgreSQL driver; convert byte strings to UTF-8 text first and forward all premise items—including reserved empty-predicate assumption tuples `["", "<assumption-json>", ...]`—unchanged.
 
-For example, a goal can reference a derived vertex. The decoder expands the reference and returns the grounded fact.
+When the winning derivation relies on active `@data_invariant` assumptions (equality unification, self-join elision, TGD/context elision, or pruned `deny` rules on `authorize`), the decoded proof reports them:
+
+- Grounded steps inferred via an assumption carry `"assumedBy": "<assumption.id>"`.
+- The proof object includes top-level `"assumptions": [{ "id", "label"?, "rule", "rationale"? }, ...]` listing unique cited assumptions in first-use order for the winning derivation only (including empty-step `authorize` decisions with `steps: []`).
+- When the winning derivation uses no assumptions, `"assumptions"` is omitted.
+
+For example, a goal can reference a derived vertex and cite an assumption:
 
 ```json
-{"id":"p1","op":"decodeProof","rows":[{"vertex":null,"premises":["walk:[1]"]},{"vertex":"walk:[1]","premises":"[[\"doc\",\"Document\",\"d1\"]]"}]}
+{
+  "id": "p1",
+  "op": "decodeProof",
+  "rows": [
+    {
+      "vertex": null,
+      "premises": [
+        "walk:[1]",
+        ["", "{\"id\":\"via_edge\",\"label\":\"via_edge\",\"rule\":\"assume linked(x, y) if edge(x, y)\",\"rationale\":\"edge coverage\"}", ["linked", "int", "1", "int", "2"]],
+        ["", "{\"id\":\"#assume_2\",\"rule\":\"assume not (linked(x, y) and blocked(x))\"}"]
+      ]
+    },
+    {
+      "vertex": "walk:[1]",
+      "premises": "[[\"edge\",\"int\",\"1\",\"int\",\"2\"]]"
+    }
+  ]
+}
 ```
 
 ```json
-{"id":"p1","ok":true,"result":{"kind":"proof","value":true,"steps":[{"predicate":"doc","terms":[{"kind":"identity","entityType":"Document","id":"d1"}]}]}}
+{
+  "id": "p1",
+  "ok": true,
+  "result": {
+    "kind": "proof",
+    "value": true,
+    "steps": [
+      {
+        "predicate": "edge",
+        "terms": [{ "kind": "int", "value": "1" }, { "kind": "int", "value": "2" }]
+      },
+      {
+        "predicate": "linked",
+        "terms": [{ "kind": "int", "value": "1" }, { "kind": "int", "value": "2" }],
+        "assumedBy": "via_edge"
+      }
+    ],
+    "assumptions": [
+      {
+        "id": "via_edge",
+        "label": "via_edge",
+        "rule": "assume linked(x, y) if edge(x, y)",
+        "rationale": "edge coverage"
+      },
+      {
+        "id": "#assume_2",
+        "rule": "assume not (linked(x, y) and blocked(x))"
+      }
+    ]
+  }
+}
 ```
 
-Use `op: "decodeProof"` and a request ID for NDJSON. C and WebAssembly accept the same object with just `rows`. The decoder needs no session handle. It returns `value: false` for zero rows and `value: true` for a matching goal, even when `steps` is empty. See the [proof contract](SPEC.md#proof-results) for the selection rules.
+Use `op: "decodeProof"` and a request ID for NDJSON. The C and WebAssembly `verdict_decode_proof` exports are stateless (no session handle required) and accept the same JSON object with just `rows` (`id` and `op` are optional). The decoder returns `value: false` for zero rows and `value: true` for a matching goal, even when `steps` is empty. Deduplication retains the first occurrence of each fact (a direct fact wins over a later assumed copy, and vice versa), and tie-breaking uses UTF-16 code unit order over premise and assumption keys. See the [proof contract](SPEC.md#proof-results) for the full selection and tie-ordering rules.
 
 In C, pass the UTF-8 request and its byte count to `verdict_decode_proof` inside the thread scope from Section 3.3. Use the same retry loop as for compilation.
 
@@ -331,7 +384,7 @@ In C, pass the UTF-8 request and its byte count to `verdict_decode_proof` inside
 int32_t status = verdict_decode_proof(request, request_len, buf, capacity, &out_len);
 ```
 
-Check the runtime trap code after each call. On status `1`, retry with at least `out_len` bytes. On status `-2`, read the `INVALID_JSON` error from the buffer. See [the C smoke test](harness/ffi_smoke.c) for a complete SQLite example.
+Check the runtime trap code after each call. On status `1`, retry with at least `out_len` bytes. On status `-2`, read the `INVALID_JSON` error from the buffer (returned for invalid JSON, malformed rows or assumption tuples, or missing derivations). See [the C smoke test](harness/ffi_smoke.c) for a complete SQLite example.
 
 ### 4.4 Preserve `filter` Input Order and Multiplicity
 
@@ -521,8 +574,36 @@ def main():
         assert call_raw(lib.verdict_session_free, handle.value) == 0
     print("Python FFI smoke test passed")
 
+def invariant_smoke():
+    db = sqlite3.connect(":memory:")
+    db.executescript("CREATE TABLE edges(src INTEGER, dst INTEGER); INSERT INTO edges VALUES (1,2);")
+    policy = (
+        '@table("edges", src: "integer", dst: "integer") declare edge(int,int); '
+        'declare linked(int,int); @data_invariant("edge coverage") via_edge: assume linked(x,y) if edge(x,y); '
+        'connected(x,y) if edge(x,y) and linked(x,y);'
+    )
+    handle = C.c_uint64(0)
+    call_json(lib.verdict_session_load, *json_arg({"dialect": "sqlite", "policyVd": policy}), C.byref(handle))
+    try:
+        meta = call_json(lib.verdict_session_describe, handle.value)
+        terms = [{"kind": "int", "value": str(i)} for i in (1, 2)]
+        op = {"kind": "prove", "predicate": "connected", "terms": terms}
+        plan = call_json(lib.verdict_session_compile, handle.value, *json_arg({"operation": op}))
+        rows = [{"vertex": v, "premises": p} for v, p in db.execute(plan["sql"], bind_params(plan["params"]))]
+    finally:
+        assert call_raw(lib.verdict_session_free, handle.value) == 0
+        db.close()
+    proof = call_json(lib.verdict_decode_proof, *json_arg({"rows": rows}), cap=1)["result"]
+    assert proof["steps"][1]["assumedBy"] == "via_edge"
+    assumption = {"id": "via_edge", "label": "via_edge", "rationale": "edge coverage",
+                  "rule": "assume linked(x, y) if edge(x, y)"}
+    assert proof["assumptions"] == [assumption]
+    assert plan["optimizations"][0]["assumption"] == assumption
+    assert {k: meta["dataInvariants"][0][k] for k in assumption} == assumption
+
 if __name__ == "__main__":
     main()
+    invariant_smoke()
 ```
 
 Run it against a local build (or point `LIB_PATH` / `VERDICT_LIB_PATH` at an extracted release tarball's `lib/libverdict.so` or `lib/libverdict.dylib`):

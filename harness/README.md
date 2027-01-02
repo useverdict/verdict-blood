@@ -32,10 +32,10 @@ node harness/score.mjs [options]
 
 | Option                     | Default                                                    | Description                                                                                                                                                                                                                                                                     |
 | -------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--suite <name>`           | `scenarios`                                                | Conformance or quality suite: `scenarios`, `level1`, `level2`, `negative`, `quality` (`scenarios` + SQL quality gates, plus PG fan-out on `--dialect pg`), `snapshots` (compare compiler SQL), `fanout` (`pg` only), or `prove-fanout` (proof benchmarks and extended fuzzing). |
-| `--update-snapshots`       | off                                                        | Regenerate the selected dialect’s snapshots with `--suite snapshots`.                                                                                                                                                                                                           |
+| `--suite <name>`           | `scenarios`                                                | Conformance or quality suite: `scenarios`, `level1`, `level2`, `negative`, `quality` (`scenarios` + SQL quality gates, plus PG fan-out on `--dialect pg`), `snapshots` (compare compiler SQL), `invariants` (Z3 translation validation, SQL/`EXPLAIN` checks, and `data-invariants.sql` snapshots), `fuzz-invariants` (mined and forward differential invariant fuzzing plus context-session checks), `fanout` (`pg` only), or `prove-fanout` (proof benchmarks and extended fuzzing). |
+| `--update-snapshots`       | off                                                        | Regenerate the selected dialect’s snapshots with `--suite snapshots` or `--suite invariants`.                                                                                                                                                                                                           |
 | `--dialect <name>`         | `pg`                                                       | Target dialect: `pg` or `sqlite` (not passed to the stdio binary for `negative`; `fanout` requires `pg`).                                                                                                                                                                                |
-| `--seeds <N>`              | `25`                                                       | Positive integer seed count passed for `level1`, `level2`, `negative`, and `prove-fanout`.                                                                                                                                                                                      |
+| `--seeds <N>`              | `25` (`50` for `fuzz-invariants`)                          | Positive integer seed count passed for `level1`, `level2`, `negative`, `prove-fanout`, and `fuzz-invariants`.                                                                                                                                                                                      |
 | `--skip-build`             | off                                                        | Reuse existing `bin/verdict-stdio` instead of running `blood build verdict.stdio.main --dev -o bin/verdict-stdio`.                                                                                                                                                                                 |
 | `--postgres-url <URL>`     | unset                                                      | PostgreSQL connection URL forwarded to `worker.mjs`, overriding `VERDICT_PG_TEST_URL`.                                                                                                                                                                                          |
 | `--conformance-cli <PATH>` | `harness/node_modules/@useverdict/conformance/dist/cli.js` | Path to the `@useverdict/conformance` CLI entrypoint (also overridable via `VERDICT_CONFORMANCE_CLI`).                                                                                                                                                                          |
@@ -82,6 +82,20 @@ node harness/score.mjs --suite snapshots --dialect sqlite
 ```
 
 For an intentional SQL change, append `--update-snapshots` to each command and review the resulting Git diff.
+
+### Data invariant verification and fuzzing
+
+```sh
+node harness/score.mjs --suite invariants --dialect pg
+node harness/score.mjs --suite invariants --dialect sqlite
+node harness/score.mjs --suite fuzz-invariants --dialect pg
+node harness/score.mjs --suite fuzz-invariants --dialect sqlite --seeds 50
+```
+
+- **`--suite invariants`:** runs Z3 translation validation via `@useverdict/verify` (`diffPrograms`) on 17 handcrafted fixtures and 25 seeded random policies, verifying semantic equivalence between the input policy and `inspectOptimized` output across all seven logical rewrite kinds (`egd_unify`, `self_join_elide`, `branch_cull`, `deny_prune`, `tgd_elide`, `union_subsume`, `context_elide`), plus 5 negative mutation checks expecting counterexamples. It also verifies assumption-backed proof witnesses, compares baseline and optimized SQL and `EXPLAIN` index usage across the showcase fixtures (including `distinct_elide` on `@primary_key`-mapped tables, requiring PostgreSQL 18 on `--dialect pg`), and checks `harness/sql-snapshots/<dialect>/data-invariants.sql`. Pass `--update-snapshots` to regenerate `data-invariants.sql` for the selected dialect.
+- **`--suite fuzz-invariants`:** runs context-session cardinality stress tests (`[]`, `[one]`, `[one, two]`, `[]` and independent multi-context isolation) alongside mined (`level1` and `level2` conformance bundles) and forward differential fuzzing across PostgreSQL 18 and SQLite for seeds `1` through `--seeds` (default `50`, `3 * N + 5` bundles total). Every operation (`authorize`, `enumerate`, `filter`, `query`, `sql.isAuthorized`, `sql.authorizedIds`, `prove`) must match across baseline, optimized, and `@useverdict/oracle` evaluation, with `prove` witnesses checked by `verifyProofWitness` and assumption-entailment verification.
+
+Both suites print a JSON report (`--json` omits indentation) and exit non-zero on failure.
 
 ### Examples
 

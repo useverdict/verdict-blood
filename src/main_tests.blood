@@ -339,3 +339,72 @@ test "invariant variants retain typed signatures and sorted context keys" {
     assert session.policy.invariants[0].conclusion[0].name == "z#0"
     assert session.policy.invariants[1].conclusion[0].name == "z#1"
 }
+
+test "distinct elision requires every scan key to be determined" {
+    let op = Operation { kind: "query",predicate: "visible",args: [Argument { free: "d" }] }
+    let table = "@table(\"links\", id: \"text\", doc: \"text\")"
+    let key = "@primary_key(\"id\")"
+    let declaration = "declare link(Link,Doc); visible(d) if link(l,d);"
+    let assumption = "@data_invariant(\"unique\") assume a = b if link(a,d) and link(b,d);"
+    for dialect in ["postgres","sqlite"] {
+        for prefix in [table.clone(),"$table $key"] {
+            let session = load(Request { dialect: dialect.clone(),policyVd: "$prefix $declaration" })?
+            assert (compile(mut session,Request { operation: op.clone() })?).contains("SELECT DISTINCT")
+        }
+        let session = load(Request { dialect: dialect.clone(),policyVd: "$table $key $declaration $assumption" })?
+        let result = compile(mut session,Request { operation: op.clone() })?
+        assert !result.contains("SELECT DISTINCT")
+        assert result.contains("distinct_elide")
+        assert result.contains("\"assumption\":")
+        let direct = load(Request { dialect: dialect.clone(),policyVd: "$table $key declare link(Link,Doc); visible(l) if link(l,d);" })?
+        let unique = compile(mut direct,Request { operation: op.clone() })?
+        assert !unique.contains("SELECT DISTINCT")
+        assert !unique.contains("distinct_elide")
+    }
+}
+
+test "distinct elision follows a bound key through an invariant to a second scan" {
+    let source = "@table(\"documents\", id: \"text\", org: \"text\") @primary_key(\"id\") declare doc(Doc,Org); @table(\"links\", org: \"text\", user_id: \"text\", role: \"text\") @primary_key(\"user_id\") declare link(Org,User,string); visible(d,r) if doc(d,o) and link(o,u,r);"
+    let assumption = "@data_invariant(\"one user per org\") unique_link: assume a = b if link(o,a,_) and link(o,b,_);"
+    let op = Operation { kind: "query",predicate: "visible",args: [
+        Argument { bound: Ground { kind: "identity",entityType: "Doc",id: "a" } },
+        Argument { free: "o" }
+    ] }
+    let session = load(Request { policyVd: "$source $assumption" })?
+    let result = compile(mut session,Request { operation: op.clone(),templateOnly: true })?
+    assert !result.contains("SELECT DISTINCT")
+    assert result.contains("distinct_elide")
+    assert result.contains("\"assumption\":{\"id\":\"unique_link\",\"label\":\"unique_link\"")
+    assert result.contains("\"rationale\":\"one user per org\"")
+    let cached = compile(mut session,Request { operation: op })?
+    assert cached.contains("\"cacheHit\":true")
+    assert cached.contains("distinct_elide")
+}
+
+test "recursive decision proofs gate citation edges by fallback candidate" {
+    let policy = "@table(\"p\", c0: \"bigint\") declare p(int); @table(\"edge\", c0: \"bigint\", c1: \"bigint\") declare edge(int,int); @table(\"q\", c0: \"bigint\", c1: \"bigint\") declare q(int,int); @data_invariant implied: assume q(x, y) if edge(x, y); r(x) if p(x) and x != 0; r(y) if r(x) and edge(x,y) and q(x,y);"
+    let op = Operation { kind: "prove",predicate: "r",terms: [Ground { kind: "int",value: .Str("2") }] }
+    for dialect in ["pg","sqlite"] {
+        let session = load(Request { dialect: dialect.clone(),policyVd: policy.clone() })?
+        let result = compile(mut session,Request { operation: op.clone() })?
+        assert result.contains("proof_goals")
+        assert result.contains("implied")
+        assert result.contains("1 AS candidate")
+        assert result.contains("candidate IN (1)")
+    }
+}
+
+test "decision proofs retain competing positive and fallback candidates" {
+    let tables = "@table(\"a\", c0: \"bigint\") declare a(int); @table(\"b\", c0: \"bigint\") declare b(int);"
+    let rules = "h(x) if a(x) and b(x); t(x) if h(x); t(x) if a(x); t(x) if b(x) and x != 0;"
+    let op = Operation { kind: "prove",predicate: "t",terms: [Ground { kind: "int",value: .Str("2") }] }
+    for dialect in ["pg","sqlite"] {
+        for invariant in ["","@data_invariant assume a(x) if a(x) and b(x);"] {
+            let session = load(Request { dialect: dialect.clone(),policyVd: "$tables$invariant$rules" })?
+            let result = compile(mut session,Request { operation: op.clone() })?
+            assert result.contains("AS proof_candidate_1")
+            assert !result.contains("AS proof_candidate_1 LIMIT 1")
+            assert !result.contains("AS proof_candidate_2 LIMIT 1")
+        }
+    }
+}

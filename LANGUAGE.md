@@ -132,6 +132,7 @@ A `@data_invariant` directive declares a validated base-fact assumption at root 
   - Under the `"authorization"` profile, `allow`, `deny`, and `authorize` are rejected.
   - Every variable must be range-restricted (bound by positive predicate atoms or `=` unification) in every `or` premise branch, or in the positive conclusion atoms for a bodyless negated invariant.
   - Variable type qualifiers must agree, every atom must match a declared predicate signature, comparison operands must share a logical type, and ordering comparisons (`<`, `<=`, `>`, `>=`) on entity identities are rejected.
+- **Compiler lowering and enforcement:** The compiler uses active `@data_invariant` assumptions to simplify queries and proof witnesses without checking them against the database; the host or database schema must enforce every active assumption. An invariant referencing a `@context` predicate applies only when every referenced `@context` predicate has at least one fact in `contextFacts`.
 
 ### Statement tags
 

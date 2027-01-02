@@ -72,6 +72,8 @@ try {
   for (const dialect of ["postgres", "sqlite"]) {
     const paths =
       '@table("edges", src: "integer", dst: "integer") declare edge(int,int); ' +
+      "declare linked(int,int); @data_invariant via_edge: assume linked(x,y) if edge(x,y); " +
+      "connected(x,y) if edge(x,y) and linked(x,y); " +
       "path(x,y) if edge(x,y); path(x,z) if path(x,y) and edge(y,z);";
     const loaded = call(e.verdict_session_load, [], { dialect, policyVd: policyVd + " " + paths });
     const handle = read64(handleSlot);
@@ -139,6 +141,23 @@ try {
           db.exec(
             "CREATE TABLE edges(src INTEGER, dst INTEGER); INSERT INTO edges VALUES (1,2),(2,3),(3,1)",
           );
+          const inferred = compile({
+            kind: "prove",
+            predicate: "connected",
+            terms: ["1", "2"].map((value) => ({ kind: "int", value })),
+          });
+          const inferredRows = db
+            .prepare(inferred.sql)
+            .all(...inferred.params.map((p) => BigInt(p.value)));
+          const witness = call(e.verdict_decode_proof, [], { rows: inferredRows }).result;
+          assert.equal(witness.steps[1].assumedBy, "via_edge");
+          assert.deepEqual(witness.assumptions, [
+            {
+              id: "via_edge",
+              label: "via_edge",
+              rule: "assume linked(x, y) if edge(x, y)",
+            },
+          ]);
           const terms = ["1", "3"].map((value) => ({ kind: "int", value }));
           const proof = compile({ kind: "prove", predicate: "path", terms });
           assert.equal(proof.resultKind, "proofEdges");

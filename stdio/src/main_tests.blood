@@ -143,3 +143,15 @@ test "managed frontend ignores database directives only when requested" {
         assert output.contains("\"id\":\"ignore\",\"ok\":true")
     }
 }
+
+test "managed inspection round trips logical declarations" {
+    let sessions: Map<str,verdict.Session> = Map.new()
+    let policy = "@database(\"sqlite\") @profile(\"general\") @table(\"items\", \"id\": \"int\") @primary_key(\"id\") @where(\"id\" > 0) declare item(int);"
+    let loaded = verdict.response("{\"id\":\"load\",\"op\":\"load\",\"sessionId\":\"s\",\"hostMode\":\"managed\",\"ignoreDatabaseDirectives\":true,\"policyVd\":${std.json.encode(policy)}}",false,mut sessions)
+    assert loaded.contains("\"ok\":true")
+    let inspected = verdict.response("{\"id\":\"inspect\",\"op\":\"inspectOptimized\",\"sessionId\":\"s\"}",false,mut sessions)
+    assert inspected.contains("declare item(int);")
+    let vd = std.json.Cursor.new(std.bytes.of_str(inspected)).field("optimizedVd")?.as_str()?
+    let reloaded = verdict.response("{\"id\":\"reload\",\"op\":\"load\",\"sessionId\":\"r\",\"hostMode\":\"managed\",\"policyVd\":${std.json.encode(vd)}}",false,mut sessions)
+    assert reloaded.contains("\"ok\":true")
+}
