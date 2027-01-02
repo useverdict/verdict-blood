@@ -1,6 +1,6 @@
 Package {
     name: "verdict.stdio"
-    version: "0.0.9"
+    version: "0.0.10"
     src: "src"
     caps: [.Stdio, .Env]
     deps: [Dep { name: "verdict" }]
