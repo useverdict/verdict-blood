@@ -9,11 +9,17 @@ importers:
   .:
     dependencies:
       '@useverdict/conformance':
-        specifier: ^0.5.0
-        version: 0.5.0
+        specifier: 0.7.0
+        version: 0.7.0(@useverdict/oracle@0.3.0)
+      '@useverdict/language':
+        specifier: 0.5.0-alpha.2
+        version: 0.5.0-alpha.2
       '@useverdict/oracle':
-        specifier: 0.2.0
-        version: 0.2.0
+        specifier: 0.3.0
+        version: 0.3.0
+      '@useverdict/verify':
+        specifier: 0.5.0-alpha.3
+        version: 0.5.0-alpha.3
       pg:
         specifier: ^8.16.3
         version: 8.23.1
@@ -271,15 +277,40 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@useverdict/conformance@0.5.0':
-    resolution: {integrity: sha512-e8s8v8QAzA3efewBQtBqGlBhzZwLzf8qBcqP4zS7hz9lyh1ZXb5dvyANPivSEuceaQpxStXKEObGYe/qCIAfrA==}
+  '@useverdict/conformance@0.7.0':
+    resolution: {integrity: sha512-jS7xymD/JaM2A7u9peL5sf8pUx1oPFooblC3NGh5C1SGzpJg2xIxaRDEpknETwWz41J1LQD+HcREZdfWOiThmQ==}
+    engines: {node: '>=24'}
+    hasBin: true
+    peerDependencies:
+      '@useverdict/oracle': ^0.3.0
+
+  '@useverdict/engine@0.4.0-alpha.2':
+    resolution: {integrity: sha512-t2EMf1M2lfiMezZLZPAW7a9QhnRbOcgfKImRp7ttKHH5Z+5VXnLuHj9A5jN2JJIhto4t3zf+uT841NLBAYANrQ==}
+    engines: {node: '>=24'}
+
+  '@useverdict/language@0.5.0-alpha.2':
+    resolution: {integrity: sha512-waBDljNFLIH1fBLPoEL8MCuXSZtHCTSv0+Ro0Jo1hRtf90B/FH6jUnFf27VVyF2FHvfMCUxe5nfftSqlp5LO3g==}
+    engines: {node: '>=24'}
+
+  '@useverdict/oracle@0.3.0':
+    resolution: {integrity: sha512-PvNtvxaTPxSeDVzdFyixyrVLRhLZTSY8jU8I7Hb467TvYYKpjWedFzmELkCcwqr2x4xBgNXks4fZgRwrZmfC5g==}
     engines: {node: '>=24'}
     hasBin: true
 
-  '@useverdict/oracle@0.2.0':
-    resolution: {integrity: sha512-FOwL4V0IM2rjUz+gQdGyawrFyAGAJ4T42ft0kVKvIlzBTLwwLcDr+o5tVFxbVgS/EmGDQbe6gTNCk6rsfiuwCw==}
+  '@useverdict/values@0.1.0':
+    resolution: {integrity: sha512-PkIXrZEoAghyQ2vGH21Dlumi/sWpPo1qHBqrBm2iuryVA+GDEda8oIur0WsNJGGn69VL690CnlLjje1pjNo7yQ==}
     engines: {node: '>=24'}
-    hasBin: true
+
+  '@useverdict/verify@0.5.0-alpha.3':
+    resolution: {integrity: sha512-C0FcjjodmHOVIASpksqs30EI66BR0eXNFBAGmgnzFVhPICrTr/delXQC6D2PXLpxwxyoRXAhRZ7Hwqe4Kj5LcA==}
+    engines: {node: '>=24'}
+
+  async-mutex@0.3.2:
+    resolution: {integrity: sha512-HuTK7E7MT7jZEh1P9GtRW9+aTWiDWWi9InbZ5hjxrnRa39KS4BW04+xLBhYNS2aXhHUIKZSw3gj4Pn1pj+qGAA==}
+
+  lru-cache@11.6.8:
+    resolution: {integrity: sha512-i5hM0ZXY5JtjWdztpdosleuUR+K6aeGoSVFH/Z7lDjIqUnnBtE/2HtDUvlunLvWM1o/iGRUmjzV6mN1iDgtCyA==}
+    engines: {node: 20 || >=22}
 
   oxfmt@0.41.0:
     resolution: {integrity: sha512-sKLdJZdQ3bw6x9qKiT7+eID4MNEXlDHf5ZacfIircrq6Qwjk0L6t2/JQlZZrVHTXJawK3KaMuBoJnEJPcqCEdg==}
@@ -354,9 +385,16 @@ packages:
     resolution: {integrity: sha512-Pugqs6M0m7Lv1I7FtxN4aoyToKg1C4tu+/381vH35y8oENM/Ai7f7C4StcoK4/+BSw9ebcS8jRiVrORFKCALLw==}
     engines: {node: ^20.0.0 || >=22.0.0}
 
+  tslib@2.9.1:
+    resolution: {integrity: sha512-a4Ux9VKuIMHsOS7ENbEq6hK2ZGYIT27Rtl0E4eD9KqwxhKiQeMZE/9xb3IdYwWaSOyIBQLExhQgXDTYoiCxnWA==}
+
   xtend@4.0.2:
     resolution: {integrity: sha512-LKYU1iAXJXUgAXn9URjiu+MWhyUXHsvfp7mcuYm9dSUKK0/CjtrUwFAxD82/mCWbtLsGjFIad0wIsod4zrTAEQ==}
     engines: {node: '>=0.4'}
+
+  z3-solver@5.5.0:
+    resolution: {integrity: sha512-veHTRw8nhnR/oTEUofs1w5/VlKSsyMTI0BVC4afAJPQXPJPTerZrru8uAtOmNRW8snSEdKiTKrAm3qWFhgbEFg==}
+    engines: {node: '>=16'}
 
 snapshots:
 
@@ -474,11 +512,34 @@ snapshots:
   '@oxlint/binding-win32-x64-msvc@1.56.0':
     optional: true
 
-  '@useverdict/conformance@0.5.0':
+  '@useverdict/conformance@0.7.0(@useverdict/oracle@0.3.0)':
     dependencies:
-      '@useverdict/oracle': 0.2.0
+      '@useverdict/oracle': 0.3.0
 
-  '@useverdict/oracle@0.2.0': {}
+  '@useverdict/engine@0.4.0-alpha.2':
+    dependencies:
+      '@useverdict/values': 0.1.0
+      lru-cache: 11.6.8
+
+  '@useverdict/language@0.5.0-alpha.2':
+    dependencies:
+      '@useverdict/engine': 0.4.0-alpha.2
+      '@useverdict/values': 0.1.0
+
+  '@useverdict/oracle@0.3.0': {}
+
+  '@useverdict/values@0.1.0': {}
+
+  '@useverdict/verify@0.5.0-alpha.3':
+    dependencies:
+      '@useverdict/language': 0.5.0-alpha.2
+      z3-solver: 5.5.0
+
+  async-mutex@0.3.2:
+    dependencies:
+      tslib: 2.9.1
+
+  lru-cache@11.6.8: {}
 
   oxfmt@0.41.0:
     dependencies:
@@ -575,4 +636,10 @@ snapshots:
 
   tinypool@2.1.0: {}
 
+  tslib@2.9.1: {}
+
   xtend@4.0.2: {}
+
+  z3-solver@5.5.0:
+    dependencies:
+      async-mutex: 0.3.2

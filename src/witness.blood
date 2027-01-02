@@ -4,6 +4,7 @@ priv struct Premise {
     reference: str = ""
     key: str
     step: str = ""
+    assumption: verdict.language.Assumption = verdict.language.Assumption {}
 }
 
 priv struct Derivation {
@@ -80,19 +81,32 @@ pub fn decode_proof(rows: std.json.Value) -> str fails { Problem } {
         }
     }
     let best: Vec<Premise> = []
+    let selected = false
+    let length: u64 = 0
     for goal in goals {
         let facts = expand_goal(goal,chosen,edges)?
-        if !facts.is_empty() && (best.is_empty() || facts.len() < best.len() ||
-            (facts.len() == best.len() && earlier(premise_order(facts),premise_order(best)))) {
+        let count = facts.filter { f => !f.step.is_empty() }.len()
+        if !selected || (count > 0 && length == 0) || (count > 0 && count < length) ||
+            (count == length && earlier(premise_order(facts),premise_order(best))) {
+            selected = true
+            length = count
             best = move facts
         }
     }
     let steps: Vec<str> = []
+    let assumptions: Vec<verdict.language.Assumption> = []
+    let ids: Set<str> = Set.new()
     for fact in best {
-        steps.push(fact.step.clone())
+        if !fact.step.is_empty() {
+            steps.push(fact.step.clone())
+        }
+        if !fact.assumption.id.is_empty() && ids.insert(fact.assumption.id.clone()) {
+            assumptions.push(fact.assumption.clone())
+        }
     }
     let value = !goals.is_empty()
-    "{\"kind\":\"proof\",\"value\":$value,\"steps\":[${std.text.join(steps,",")}]}"
+    let citations = if assumptions.is_empty() { "" } else { ",\"assumptions\":${std.json.encode(assumptions)}" }
+    "{\"kind\":\"proof\",\"value\":$value,\"steps\":[${std.text.join(steps,",")}]$citations}"
 }
 
 // Normalize driver text once. Keep tuple keys separate from the public step objects.
@@ -114,6 +128,8 @@ priv fn proof_premises_from_json(raw: std.json.Value) -> Vec<Premise> fails { Pr
                 fail .Invalid { message: "empty vertex reference" }
             }
             parts.push(Premise { reference: name, key: key })
+        } else if part.is_array() && part.len() > 0 && ((part.at(0) ?? std.json.Value.Null).as_str() ?? "-") == "" {
+            parts.push(assumed_premise(part)?)
         } else {
             parts.push(Premise { key: key, step: proof_step(part)? })
         }
@@ -121,10 +137,34 @@ priv fn proof_premises_from_json(raw: std.json.Value) -> Vec<Premise> fails { Pr
     parts
 }
 
+// A reserved empty predicate tags an assumption, optionally followed by its tuple.
+priv fn assumed_premise(part: std.json.Value) -> Premise fails { Problem } {
+    if part.len() < 2 || part.len() > 3 {
+        fail .Invalid { message: "invalid assumption premise" }
+    }
+    let text = (part.at(1) ?? std.json.Value.Null).as_str() ?? ""
+    let source = std.json.decode<verdict.language.Assumption>(text) catch {
+        e => { fail .Invalid { message: e.format() } }
+    }
+    if source.id.is_empty() || source.rule.is_empty() {
+        fail .Invalid { message: "invalid assumption" }
+    }
+    if part.len() == 2 {
+        return Premise { key: part.encode(),assumption: source }
+    }
+    let tuple = part.at(2) ?? std.json.Value.Null
+    let step = proof_step(tuple)?
+    let marked = "${step[0..step.len()-1]},\"assumedBy\":${std.json.encode(source.id)}}"
+    Premise { key: tuple.encode(),step: marked,assumption: source }
+}
+
 priv fn premise_order(parts: Vec<Premise>) -> str {
     let keys: Vec<str> = []
     for part in parts {
         keys.push(part.key.clone())
+        if !part.assumption.id.is_empty() {
+            keys.push(std.json.encode(part.assumption))
+        }
     }
     "[${std.text.join(keys,",")}]"
 }

@@ -18,6 +18,7 @@ priv fn proof_fact(mut plan: Plan, k: str, fields: Vec<Field>) -> Node {
 }
 
 priv struct ProofFact {
+    assumption: verdict.language.Assumption = verdict.language.Assumption {}
     walk: str = ""
     key: str = ""
     fields: Vec<Field> = []
@@ -43,7 +44,18 @@ priv fn proof_reference(mut plan: Plan, name: str, fields: Vec<Field>, tag: str)
 priv fn proof_premises(mut plan: Plan, facts: Vec<ProofFact>) -> Node {
     let items: Vec<Node> = []
     for fact in facts {
-        items.push(if empty(fact.reference) { proof_fact(mut plan, fact.key,fact.fields) } else { fact.reference })
+        if !fact.assumption.id.is_empty() {
+            let parts: Vec<Node> = [
+                add(mut plan, Tree.Value("string","","")),
+                add(mut plan, Tree.Value("string",std.json.encode(fact.assumption),""))
+            ]
+            if !fact.key.is_empty() {
+                parts.push(proof_fact(mut plan, fact.key,fact.fields))
+            }
+            items.push(add(mut plan, Tree.JsonTuple(parts)))
+        } else {
+            items.push(if empty(fact.reference) { proof_fact(mut plan, fact.key,fact.fields) } else { fact.reference })
+        }
     }
     add(mut plan, Tree.JsonTuple(items))
 }
@@ -123,19 +135,25 @@ priv fn proof_goal(mut plan: Plan, policy: verdict.language.Policy, op: Operatio
         }
         for branch in root(mut plan, policy,k,inputs,values)? {
             let row = branch.clone()
-            if authorize {
-                row.facts.push(ProofFact { key: "authorize",fields: inputs.clone() })
+            if authorize && !denied {
+                if plan.deduction.proof {
+                    row.facts.push(ProofFact { key: "authorize",fields: inputs.clone() })
+                }
+                for index in policy.deny_evidence {
+                    row.facts.push(ProofFact { assumption: policy.invariants[index].source.clone() })
+                }
             }
             if denied {
                 branches.push(select_sql(mut plan, row,[number(mut plan,"1")]))
             } else {
+                let index = plan.proof_candidates.len()
                 let columns: Vec<Node> = [
                     named(mut plan, add(mut plan, Tree.Null("")),"vertex"),
                     named(mut plan, proof_premises(mut plan, row.facts),"premises"),
-                    named(mut plan, number(mut plan,"${branches.len()}"),"candidate")
+                    named(mut plan, number(mut plan,"$index"),"candidate")
                 ]
                 let candidate = select_sql(mut plan, row,columns)
-                let name = "proof_candidate_${branches.len()}"
+                let name = "proof_candidate_$index"
                 let limited = add(mut plan, Tree.LimitOne(candidate))
                 let dependencies: Vec<str> = []
                 for fact in row.facts {
@@ -182,7 +200,7 @@ priv fn proof_template(policy: verdict.language.Policy, op: Operation, context: 
     if keys.is_empty() {
         return Template { sql: "",params: [],types: [],result: "proofEdges" }
     }
-    let denies: Vec<str> = if authorization { proof_variants(policy,op,"deny",mut casts) } else { [] }
+    let denies: Vec<str> = if authorization && !policy.denies_pruned { proof_variants(policy,op,"deny",mut casts) } else { [] }
     let goal = proof_goal(mut plan, policy,op,keys,casts,authorization,false)?
     plan.deduction.proof = false
     plan.walks = []
@@ -191,15 +209,29 @@ priv fn proof_template(policy: verdict.language.Policy, op: Operation, context: 
     // The oracle accepts an empty positive witness only when every
     // derivation requires a comparison or a negated premise.
     if plan.deduction.needs_decision {
-        let decision = proof_goal(mut plan, policy,op,keys,casts,false,true)?
-        let fallback = Branch { checks: [add(mut plan, Tree.Exists(decision,false))] }
-        let fields = proof_columns(mut plan, add(mut plan, Tree.Value("string","[]","json")))
-        if plan.nodes[goal.id] is .LimitOne(_) {
-            let scan = derived(mut plan, goal,"proof_candidate_0")
-            let columns: Vec<Node> = [column(mut plan,"","vertex"),column(mut plan,"","premises"),column(mut plan,"","candidate")]
-            goal = add(mut plan, Tree.Inline(select_sql(mut plan, Branch { sources: [scan] },columns)))
+        let fallback = Node {}
+        if policy.invariants.is_empty() {
+            let decision = proof_goal(mut plan, policy,op,keys,casts,false,true)?
+            let row = Branch { checks: [add(mut plan, Tree.Exists(decision,false))] }
+            let fields = proof_columns(mut plan, add(mut plan, Tree.Value("string","[]","json")))
+            fallback = add(mut plan, Tree.Inline(select_sql(mut plan, row,fields)))
+        } else {
+            // Keep the winning decision's citations even when comparisons
+            // or negations prevent a positive certificate.
+            plan.deduction.citations = true
+            fallback = proof_goal(mut plan,policy,op,keys,casts,authorization,false)?
+            plan.deduction.citations = false
         }
-        goal = add(mut plan, Tree.Compound([goal,add(mut plan, Tree.Inline(select_sql(mut plan, fallback,fields)))],true))
+        // Limit each branch locally so the decoder can compare all witnesses.
+        let alternatives: Vec<Node> = [goal,fallback]
+        let columns: Vec<Node> = [column(mut plan,"","vertex"),column(mut plan,"","premises"),column(mut plan,"","candidate")]
+        for i in 0..alternatives.len() {
+            if plan.nodes[alternatives[i].id] is .LimitOne(_) {
+                let scan = derived(mut plan, alternatives[i],"proof_candidate_$i")
+                alternatives.replace(i,add(mut plan, Tree.Inline(select_sql(mut plan, Branch { sources: [scan] },columns)))) ?? Node {}
+            }
+        }
+        goal = add(mut plan, Tree.Compound(alternatives,true))
     }
     let goals = Branch { sources: [derived(mut plan, goal,"candidates")] }
     if !denies.is_empty() {

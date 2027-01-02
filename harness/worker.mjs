@@ -13,6 +13,7 @@ const opt = (name, fallback) => {
 const negative = args.includes("--negative-stdio");
 const dialect = opt("--dialect", "pg");
 const compiler = opt("--compiler");
+const invariants = args.includes("--invariants");
 const benchmark = args.includes("--benchmark-proofs");
 const snapshots = args.includes("--snapshots");
 const qualityLog = opt("--quality-log");
@@ -25,13 +26,21 @@ const child = spawn(compiler, [negative ? "--negative-stdio" : "--compile-stdio"
 });
 const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
 let serial = 0;
-async function call(request) {
+async function frontend(request) {
+  const { id, ok, compileMicros: _compileMicros, error, ...describe } = await call(request, true);
+  if (ok) return { id, ok: true, accepted: true, describe };
+  if (error.code === "COMPILE_ERROR")
+    return { id, ok: true, accepted: false, errorMessage: error.message };
+  return { id, ok, error };
+}
+
+async function call(request, allowError = false) {
   child.stdin.write(JSON.stringify(request) + "\n");
   const line = await lines.next();
   if (line.done) throw Error("compiler exited unexpectedly");
   const result = JSON.parse(line.value);
   if (result.id !== request.id) throw Error("compiler response ID mismatch");
-  if (!result.ok) throw Error(`${result.error?.code}: ${result.error?.message}`);
+  if (!result.ok && !allowError) throw Error(`${result.error?.code}: ${result.error?.message}`);
   return result;
 }
 const quote = (s) => '"' + String(s).replaceAll('"', '""') + '"';
@@ -97,9 +106,6 @@ async function database(bundle) {
       connectionString: opt("--postgres-url", process.env.VERDICT_PG_TEST_URL),
     });
     await client.connect();
-    schema = `fuzz_blood_${process.pid}_${Math.random().toString(36).slice(2, 10)}`;
-    await client.query(`CREATE SCHEMA ${quote(schema)}`);
-    await client.query(`SET search_path TO ${quote(schema)}`);
   }
   const exec = async (sql, params = []) => {
     if (client) return (await client.query(sql, params)).rows;
@@ -107,11 +113,25 @@ async function database(bundle) {
     stmt.setReadBigInts(true);
     return stmt.all(...params);
   };
-  const tables = bundle.physicalTables?.length ? bundle.physicalTables : canonicalTables(bundle);
+  const close = async () => {
+    if (!client) return db.close();
+    try {
+      if (schema) await client.query(`DROP SCHEMA ${quote(schema)} CASCADE`);
+    } finally {
+      await client.end();
+    }
+  };
   try {
+    if (client) {
+      const name = `fuzz_blood_${process.pid}_${Math.random().toString(36).slice(2, 10)}`;
+      await client.query(`CREATE SCHEMA ${quote(name)}`);
+      schema = name;
+      await client.query(`SET search_path TO ${quote(name)}`);
+    }
+    const tables = bundle.physicalTables?.length ? bundle.physicalTables : canonicalTables(bundle);
     if (
       client &&
-      benchmark &&
+      (benchmark || invariants) &&
       Math.floor(Number((await exec("SHOW server_version_num"))[0].server_version_num) / 10000) !==
         18
     )
@@ -137,27 +157,9 @@ async function database(bundle) {
         );
       }
     }
-    return {
-      exec,
-      tables,
-      close: async () => {
-        if (client) {
-          try {
-            await client.query(`DROP SCHEMA ${quote(schema)} CASCADE`);
-          } finally {
-            await client.end();
-          }
-        } else db.close();
-      },
-    };
+    return { exec, tables, close };
   } catch (e) {
-    if (client) {
-      try {
-        await client.query(`DROP SCHEMA ${quote(schema)} CASCADE`);
-      } finally {
-        await client.end();
-      }
-    } else db.close();
+    await close();
     throw e;
   }
 }
@@ -335,6 +337,7 @@ async function execute(db, plan, operation, repeats) {
   return {
     result,
     telemetry: {
+      ...(invariants && { rowCount: rows.length }),
       ...(benchmark
         ? {
             executionMs,
@@ -404,6 +407,9 @@ async function evaluate(bundle) {
           contextFacts: request.contextFacts,
           operation: {
             ...operation,
+            // Conformance mode describes SQL correlation, which the compiler
+            // receives through correlated. Its mode selects template sharing.
+            mode: ["correlated", "semi-join"].includes(operation.mode) ? undefined : operation.mode,
             kind:
               { "sql.exists": "sql.isAuthorized", "sql.enumerate": "sql.authorizedIds" }[
                 operation.kind
@@ -437,6 +443,11 @@ async function evaluate(bundle) {
           };
           appendFileSync(qualityLog, JSON.stringify(sample) + "\n");
         }
+        if (invariants) {
+          output.telemetry.compiledSql = plan.sql ?? null;
+          output.telemetry.optimizations = plan.optimizations ?? [];
+          output.telemetry.cacheHit = plan.cacheHit;
+        }
         operations.push({ id: operation.id, ...output });
       }
       requests.push({ id: request.id, operations });
@@ -456,9 +467,12 @@ try {
     let request;
     try {
       request = JSON.parse(line);
-      const response = negative
-        ? await call(request)
-        : { id: request.id, ok: true, requests: await evaluate(request.bundle) };
+      const response =
+        request.op === "frontend"
+          ? await frontend(request)
+          : negative
+            ? await call(request)
+            : { id: request.id, ok: true, requests: await evaluate(request.bundle) };
       process.stdout.write(JSON.stringify(response) + "\n");
     } catch (e) {
       process.stdout.write(

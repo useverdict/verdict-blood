@@ -68,6 +68,13 @@ jobs:
           pnpm --dir harness format:check
           pnpm --dir harness lint
           pnpm --dir harness test
+      - name: Frontend conformance (native and WebAssembly)
+        run: |
+          for dialect in sqlite pg; do
+            node harness/node_modules/@useverdict/conformance/dist/cli.js frontend \
+              --blood-wasm bin/verdict.wasm --seeds 200 --json --dialect "$dialect" \
+              --worker "node harness/worker.mjs --stdio --dialect $dialect --compiler bin/verdict-stdio"
+          done
       - name: Scenario SQL snapshots (PG & SQLite)
         run: |
           node harness/score.mjs --suite snapshots --dialect pg --skip-build
@@ -93,3 +100,14 @@ jobs:
           name: conformance-report
           path: ${{ runner.temp }}/conformance-report/*.json
           if-no-files-found: error
+      - name: Data invariant verification (PG 18 & SQLite)
+        env:
+          PGOPTIONS: "-c jit=off"
+          VERDICT_PG_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/verdict_test
+        run: |
+          node harness/score.mjs --suite invariants --dialect pg --skip-build
+          node harness/score.mjs --suite invariants --dialect sqlite --skip-build
+          node harness/score.mjs --suite fuzz-invariants --dialect pg --seeds 50 --skip-build
+          node harness/score.mjs --suite fuzz-invariants --dialect sqlite --seeds 50 --skip-build
+      - name: Negative fuzzing
+        run: node harness/score.mjs --suite negative --seeds 200 --skip-build

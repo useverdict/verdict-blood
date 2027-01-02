@@ -1,6 +1,34 @@
 namespace verdict.language
 
-priv fn vd_term(t: Term, attributes: Map<str,str>) -> str {
+pub fn same_term(x: Term, y: Term) -> bool {
+    if variable(x) || variable(y) {
+        return variable(x) && x.name == y.name
+    }
+    x.name == y.name && x.typ == y.typ && x.value == y.value && x.literal == y.literal
+}
+
+pub fn replace_term(mut atom: Atom, from: Term, to: Term) {
+    for t in mut atom.args {
+        if same_term(t,from) {
+            t = to.clone()
+        }
+    }
+}
+
+pub fn substitute(mut rule: Rule, from: Term, to: Term) {
+    replace_term(mut rule.head,from,to)
+    for item in mut rule.evidence {
+        replace_term(mut item.atom,from,to)
+        for premise in mut item.premises {
+            replace_term(mut premise,from,to)
+        }
+    }
+    for atom in mut rule.body {
+        replace_term(mut atom,from,to)
+    }
+}
+
+pub fn vd_term(t: Term, attributes: Map<str,str>) -> str {
     if attributes.lookup(t.name) is .Some(path) {
         return path
     }
@@ -43,7 +71,7 @@ priv fn render_condition(clauses: Vec<Vec<Atom>>) -> str {
     std.text.join(arms," or ")
 }
 
-priv fn vd_atom(a: Atom, attributes: Map<str,str>) -> str {
+pub fn vd_atom(a: Atom, attributes: Map<str,str>) -> str {
     if !a.op.is_empty() {
         let left = vd_term(a.args[0],attributes)
         let choices: Vec<str> = ["$left ${a.op} ${vd_term(a.args[1],attributes)}"]
@@ -60,3 +88,32 @@ priv fn vd_atom(a: Atom, attributes: Map<str,str>) -> str {
     "$prefix${a.name.split("#")[0]}(${std.text.join(args,", ")})"
 }
 
+
+// Attribute expansion and anonymous witnesses use private names. Allocate
+// public variables outside the rule's existing namespace before printing.
+pub fn public_variables(mut rule: Rule) {
+    let used: Set<str> = Set.new()
+    let generated: Vec<Term> = []
+    let atoms = rule.body.clone()
+    atoms.push(rule.head.clone())
+    for a in atoms {
+        for t in a.args {
+            if variable(t) && used.insert(t.name.clone()) && t.name.starts_with("#") {
+                generated.push(t.clone())
+            }
+        }
+    }
+    let serial: u64 = 0
+    for t in generated {
+        loop {
+            serial += 1
+            let name = "vd_internal_$serial"
+            if used.insert(name.clone()) {
+                let replacement = t.clone()
+                replacement.name = name
+                substitute(mut rule,t,replacement)
+                break
+            }
+        }
+    }
+}

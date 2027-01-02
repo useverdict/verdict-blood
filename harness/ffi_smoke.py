@@ -139,5 +139,33 @@ def main():
         assert call_raw(lib.verdict_session_free, handle.value) == 0
     print("Python FFI smoke test passed")
 
+def invariant_smoke():
+    db = sqlite3.connect(":memory:")
+    db.executescript("CREATE TABLE edges(src INTEGER, dst INTEGER); INSERT INTO edges VALUES (1,2);")
+    policy = (
+        '@table("edges", src: "integer", dst: "integer") declare edge(int,int); '
+        'declare linked(int,int); @data_invariant("edge coverage") via_edge: assume linked(x,y) if edge(x,y); '
+        'connected(x,y) if edge(x,y) and linked(x,y);'
+    )
+    handle = C.c_uint64(0)
+    call_json(lib.verdict_session_load, *json_arg({"dialect": "sqlite", "policyVd": policy}), C.byref(handle))
+    try:
+        meta = call_json(lib.verdict_session_describe, handle.value)
+        terms = [{"kind": "int", "value": str(i)} for i in (1, 2)]
+        op = {"kind": "prove", "predicate": "connected", "terms": terms}
+        plan = call_json(lib.verdict_session_compile, handle.value, *json_arg({"operation": op}))
+        rows = [{"vertex": v, "premises": p} for v, p in db.execute(plan["sql"], bind_params(plan["params"]))]
+    finally:
+        assert call_raw(lib.verdict_session_free, handle.value) == 0
+        db.close()
+    proof = call_json(lib.verdict_decode_proof, *json_arg({"rows": rows}), cap=1)["result"]
+    assert proof["steps"][1]["assumedBy"] == "via_edge"
+    assumption = {"id": "via_edge", "label": "via_edge", "rationale": "edge coverage",
+                  "rule": "assume linked(x, y) if edge(x, y)"}
+    assert proof["assumptions"] == [assumption]
+    assert plan["optimizations"][0]["assumption"] == assumption
+    assert {k: meta["dataInvariants"][0][k] for k in assumption} == assumption
+
 if __name__ == "__main__":
     main()
+    invariant_smoke()

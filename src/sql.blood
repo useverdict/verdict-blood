@@ -41,6 +41,8 @@ priv struct Field {
 }
 
 priv struct Plan {
+    optimizations: Vec<OptimizationEvent> = []
+    dependencies: Vec<Dependency> = []
     nodes: Vec<Tree> = [Tree.Empty]
     interned: Map<Tree,Node> = Map.new()
     dialect: verdict.language.Dialect

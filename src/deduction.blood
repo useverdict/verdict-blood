@@ -10,6 +10,7 @@ priv struct Source {
 // Specialization and cycle detection use only logical rules and slot types.
 priv struct Deduction {
     proof: bool = false
+    citations: bool = false
     needs_decision: bool = false
     sources: Map<str,Source> = Map.new()
     dependencies: Map<str,Vec<str>> = Map.new()
@@ -100,7 +101,7 @@ priv fn state(mut graph: Deduction, policy: verdict.language.Policy, demand: Dem
                 a.name = child
                 r.body.replace(j,a) ?? { continue }
             }
-            if !(source.rules.any { prior => prior.head == r.head && prior.body == r.body }) {
+            if !(source.rules.any { prior => prior.head == r.head && prior.body == r.body && prior.deny_evidence == r.deny_evidence }) {
                 source.rules.push(r)
             }
         }

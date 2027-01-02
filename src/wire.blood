@@ -112,12 +112,14 @@ priv fn ground(g: Ground) -> verdict.language.Term {
 }
 
 pub struct Session {
+    declarations: str
     description: str
     policy: verdict.language.Policy
     templates: Map<str,Template> = Map.new()
 }
 
 priv struct Template {
+    optimizations: Vec<OptimizationEvent> = []
     sql: str
     params: Vec<Parameter>
     types: Vec<str>
@@ -149,15 +151,18 @@ pub fn load(req: Request) -> Session fails { Problem } {
     if req.dialect == "sqlite" {
         policy.dialect = .Sqlite
     }
-    for m in mut policy.mappings {
-        let contextual = req.contextPredicates.contains(m.head.name)
-        if logical_only {
+    if logical_only {
+        for m in mut policy.mappings {
             m.table = ""
             m.columns.clear()
             m.physical.clear()
             m.primary_key = ""
             m.filters.clear()
         }
+    }
+    let declarations = render_declarations(policy,req,logical_only)
+    for m in mut policy.mappings {
+        let contextual = req.contextPredicates.contains(m.head.name)
         if m.table.is_empty() && !m.context {
             m.table = m.head.name.clone()
             for i in 0..m.head.args.len() {
@@ -170,7 +175,7 @@ pub fn load(req: Request) -> Session fails { Problem } {
     let description = metadata(mut policy,logical_only)?
     if logical_only {
         infer_storage(mut policy)
-        return Session { policy: policy, description: description }
+        return Session { policy: policy, description: description, declarations: declarations }
     }
     match policy.dialect {
         .Postgres => ()
@@ -184,7 +189,7 @@ pub fn load(req: Request) -> Session fails { Problem } {
         }
     }
     infer_storage(mut policy)
-    Session { policy: policy, description: description }
+    Session { policy: policy, description: description, declarations: declarations }
 }
 
 priv fn invalid_json_response(detail: str, id: str = "null") -> str {
@@ -208,12 +213,17 @@ priv fn answer(req: Request, negative: bool, mut sessions: Map<str,Session>) -> 
         sessions.insert(req.sessionId.clone(),load(req)?)
         return "{\"id\":$id,\"ok\":true}"
     }
-    if req.op != "compile" && req.op != "unload" && req.op != "describe" {
+    if req.op != "inspectOptimized" && req.op != "compile" && req.op != "unload" && req.op != "describe" {
         return "{\"id\":$id,\"ok\":false,\"error\":{\"code\":\"UNKNOWN_OP\",\"message\":\"unknown operation\"}}"
     }
     if req.op == "describe" {
         if sessions.get_view(req.sessionId) is .Some(loaded) {
             return describe(loaded,req.id)
+        }
+    }
+    if req.op == "inspectOptimized" {
+        if sessions.get_view(req.sessionId) is .Some(loaded) {
+            return inspect_optimized(loaded,req)?
         }
     }
     let session = sessions.remove(req.sessionId)

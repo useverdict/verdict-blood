@@ -33,7 +33,15 @@ pub struct Tag {
     pub value: str = ""
 }
 
+pub struct Evidence {
+    pub index: u64
+    pub premises: Vec<Atom> = []
+    pub atom: Atom = Atom { name: "",args: [] }
+}
+
 pub struct Rule {
+    pub evidence: Vec<Evidence> = []
+    pub deny_evidence: Vec<u64> = []
     pub tags: Vec<Tag> = []
     pub head: Atom
     pub body: Vec<Atom>
@@ -72,6 +80,8 @@ pub struct Mapping {
 pub struct Policy {
     pub has_database: bool = false
     pub has_physical_mappings: bool = false
+    pub denies_pruned: bool = false
+    pub deny_evidence: Vec<u64> = []
     pub schema: bool = false
     pub profile: str = "authorization"
     pub dialect: Dialect = .Postgres

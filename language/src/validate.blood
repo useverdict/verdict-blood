@@ -19,7 +19,7 @@ pub fn variable(t: Term) -> bool {
     !t.name.is_empty() && !t.name.starts_with("$") && t.name != "_"
 }
 
-priv fn bound(t: Term, names: Set<str>) -> bool {
+pub fn bound(t: Term, names: Set<str>) -> bool {
     !variable(t) || names.contains(t.name)
 }
 
@@ -37,7 +37,7 @@ priv fn check_terms(policy: Policy, a: Atom, mut qualifiers: Map<str,str>) fails
     }
 }
 
-priv fn bound_names(body: Vec<Atom>) -> Set<str> {
+pub fn bound_names(body: Vec<Atom>) -> Set<str> {
     let names: Set<str> = Set.new()
     for a in body {
         if a.op.is_empty() && !a.neg {

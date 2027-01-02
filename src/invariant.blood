@@ -1,0 +1,1087 @@
+namespace verdict
+
+@derive(std.Json)
+priv struct OptimizationEvent {
+    kind: str
+    predicate: str
+    rationale: str
+    invariantIndex: u64
+    assumption: verdict.language.Assumption
+}
+
+priv struct Dependency {
+    index: u64
+    source: verdict.language.Assumption = verdict.language.Assumption {}
+    body: Vec<verdict.language.Atom>
+    head: verdict.language.Atom
+    denial: bool
+    contexts: Vec<str>
+}
+
+priv fn context_count(req: Request, k: str) -> u64 {
+    let count: u64 = 0
+    for fact in req.contextFacts {
+        if "${fact.predicate}/${fact.terms.len()}" == k {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn dependencies(policy: verdict.language.Policy, req: Request) -> Vec<Dependency> {
+    let result: Vec<Dependency> = []
+    for i in 0..policy.invariants.len() {
+        let item = policy.invariants[i]
+        let body = item.premise.clone()
+        let head = item.conclusion[0].clone()
+        if item.negated {
+            for atom in item.conclusion {
+                body.push(atom.clone())
+            }
+        } else if !head.op.is_empty() && head.op != "=" {
+            continue
+        }
+        if (body.any { a => a.neg || !verdict.language.one_of(["","=","!="],a.op) }) {
+            continue
+        }
+        let names: Set<str> = Set.new()
+        for a in body {
+            if a.op.is_empty() {
+                for t in a.args {
+                    if verdict.language.variable(t) {
+                        names.insert(t.name.clone())
+                    }
+                }
+            }
+        }
+        // Equality can bind an alias without introducing an existential.
+        // Resolve only aliases absent from the positive relational atoms.
+        let normalized = verdict.language.Rule { head: head.clone(),body: body.clone() }
+        loop {
+            let updated = for a in normalized.body.clone() {
+                if a.op != "=" {
+                    continue
+                }
+                let replaced = for slot in 0..2 {
+                    let x = a.args[slot]
+                    let y = a.args[1-slot]
+                    if !verdict.language.bound(x,names) && verdict.language.bound(y,names) {
+                        verdict.language.substitute(mut normalized,x,y)
+                        break true
+                    }
+                } else { false }
+                if replaced {
+                    break true
+                }
+            } else { false }
+            if !updated {
+                break
+            }
+        }
+        body = normalized.body.clone()
+        head = normalized.head.clone()
+        if (body.any { a => a.args.any { t => !verdict.language.bound(t,names) } }) {
+            continue
+        }
+        if (!item.negated && head.args.any { t => t.name == "_" || !verdict.language.bound(t,names) }) {
+            continue
+        }
+        let contexts: Vec<str> = []
+        for m in policy.mappings {
+            if m.context && (verdict.language.key(m.head) == verdict.language.key(head) || body.any { a => verdict.language.key(a) == verdict.language.key(m.head) }) {
+                let k = "${m.head.name.split("#")[0]}/${m.head.args.len()}"
+                if !contexts.contains(k) {
+                    contexts.push(k)
+                }
+            }
+        }
+        if (contexts.any { k => context_count(req,k) == 0 }) {
+            continue
+        }
+        result.push(Dependency { index: i,source: item.source.clone(),body: body,head: head,denial: item.negated,contexts: contexts })
+    }
+    result
+}
+
+priv fn event(dep: Dependency, head: verdict.language.Atom, kind: str) -> OptimizationEvent {
+    OptimizationEvent { kind: kind.clone(),predicate: head.name.split("#")[0].clone(),rationale: dep.source.rationale.clone(),invariantIndex: dep.index,assumption: dep.source.clone() }
+}
+
+priv fn event_for(policy: verdict.language.Policy, index: u64, head: verdict.language.Atom, kind: str) -> OptimizationEvent {
+    OptimizationEvent { kind: kind.clone(),predicate: head.name.split("#")[0].clone(),rationale: policy.invariants[index].source.rationale.clone(),invariantIndex: index,assumption: policy.invariants[index].source.clone() }
+}
+
+priv fn same_atom(a: verdict.language.Atom, b: verdict.language.Atom) -> bool {
+    if a.name != b.name || a.args.len() != b.args.len() || a.neg != b.neg || a.op != b.op || a.choices != b.choices {
+        return false
+    }
+    for i in 0..a.args.len() {
+        if !verdict.language.same_term(a.args[i],b.args[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_atom(body: Vec<verdict.language.Atom>, atom: verdict.language.Atom) -> bool {
+    body.any { a => same_atom(a,atom) }
+}
+
+priv fn instantiate(atom: verdict.language.Atom, bindings: Map<str,verdict.language.Term>) -> verdict.language.Atom {
+    let result = atom.clone()
+    for t in mut result.args {
+        if verdict.language.variable(t) {
+            t = bindings.get(t.name) ?? t.clone()
+        }
+    }
+    result
+}
+
+priv fn match_atom(pattern: verdict.language.Atom, target: verdict.language.Atom, mut bindings: Map<str,verdict.language.Term>) -> bool {
+    if pattern.name != target.name || pattern.neg != target.neg || pattern.args.len() != target.args.len() {
+        return false
+    }
+    for i in 0..pattern.args.len() {
+        let x = pattern.args[i]
+        let y = target.args[i]
+        if x.name == "_" {
+            if pattern.neg && y.name != "_" {
+                return false
+            }
+            continue
+        }
+        if verdict.language.variable(x) {
+            if y.name == "_" {
+                return false
+            }
+            if !x.typ.is_empty() && !y.typ.is_empty() && x.typ != y.typ {
+                return false
+            }
+            if !bindings.contains(x.name) {
+                bindings.insert(x.name.clone(),y.clone())
+            }
+            if !verdict.language.same_term(bindings.get(x.name) ?? x,y) {
+                return false
+            }
+        } else if !verdict.language.same_term(x,y) {
+            return false
+        }
+    }
+    true
+}
+
+// A head wildcard projects an unspecified value. Only positive body
+// wildcards can match arbitrary witnesses.
+priv fn match_head(pattern: verdict.language.Atom, target: verdict.language.Atom, mut bindings: Map<str,verdict.language.Term>) -> bool {
+    for i in 0..pattern.args.len() {
+        let x = pattern.args[i]
+        let y = target.args[i]
+        if x.name == "_" && (y.name != "_" || (!x.typ.is_empty() && !y.typ.is_empty() && x.typ != y.typ)) {
+            return false
+        }
+    }
+    match_atom(pattern,target,mut bindings)
+}
+
+priv fn implied(atom: verdict.language.Atom, body: Vec<verdict.language.Atom>) -> bool {
+    let x = atom.args[0]
+    let y = atom.args[1]
+    if atom.op == "=" {
+        return verdict.language.same_term(x,y)
+    }
+    if atom.op == "!=" {
+        if x.literal && y.literal && !verdict.language.same_term(x,y) {
+            return true
+        }
+        for a in body {
+            if a.op == "!=" && verdict.language.same_term(a.args[0],y) && verdict.language.same_term(a.args[1],x) {
+                return true
+            }
+        }
+    }
+    body.any { a => a.choices.is_empty() && same_atom(a,atom) }
+}
+
+// A wildcard matches a concrete atom without adding a variable binding.
+// Keep the selected atoms alongside the bindings when tracing a chase.
+priv struct BodyMatch {
+    bindings: Map<str,verdict.language.Term>
+    premises: Vec<verdict.language.Atom> = []
+}
+
+// Exhaustion can only lose proofs. Never infer a contradiction from a
+// partial search or use failure to match as evidence for a rewrite.
+priv fn matches_body(pattern: Vec<verdict.language.Atom>, body: Vec<verdict.language.Atom>, seed: Map<str,verdict.language.Term>, mut fuel: u64, trace: bool = false) -> Vec<BodyMatch> {
+    let states: Vec<BodyMatch> = [BodyMatch { bindings: seed.clone() }]
+    for a in pattern {
+        if !a.op.is_empty() {
+            continue
+        }
+        let next: Vec<BodyMatch> = []
+        for state in states {
+            for target in body {
+                if fuel == 0 {
+                    return []
+                }
+                fuel -= 1
+                if target.op.is_empty() && a.name == target.name {
+                    let candidate = state.clone()
+                    if match_atom(a,target,mut candidate.bindings) {
+                        if trace {
+                            candidate.premises.push(target.clone())
+                        }
+                        next.push(candidate)
+                    }
+                }
+            }
+        }
+        states = next
+    }
+    let valid: Vec<BodyMatch> = []
+    for state in states {
+        if (pattern.all { a => a.op.is_empty() || implied(instantiate(a,state.bindings),body) }) {
+            let matched = state.clone()
+            if trace {
+                for a in pattern {
+                    if !a.op.is_empty() {
+                        matched.premises.push(instantiate(a,state.bindings))
+                    }
+                }
+            }
+            valid.push(matched)
+        }
+    }
+    valid
+}
+
+priv fn unify(mut rule: verdict.language.Rule, x: verdict.language.Term, y: verdict.language.Term) -> bool {
+    if y.name == "#context" && verdict.language.variable(x) {
+        verdict.language.substitute(mut rule,y,x)
+    } else if verdict.language.variable(x) && (verdict.language.variable(y) || y.literal) {
+        verdict.language.substitute(mut rule,x,y)
+    } else if verdict.language.variable(y) && x.literal {
+        verdict.language.substitute(mut rule,y,x)
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn inconsistent(a: verdict.language.Atom) -> bool {
+    if a.op.is_empty() {
+        return false
+    }
+    let x = a.args[0]
+    let y = a.args[1]
+    if verdict.language.same_term(x,y) {
+        return verdict.language.one_of(["!=","<",">"],a.op)
+    }
+    if a.op == "=" && x.literal && y.literal {
+        return !a.choices.any { t => verdict.language.same_term(x,t) }
+    }
+    false
+}
+
+priv struct Inference {
+    evidence: verdict.language.Evidence
+    equality: bool = false
+    implicit: bool = false
+}
+
+priv struct Chase {
+    trace: Vec<Inference> = []
+    rule: verdict.language.Rule
+    conflict: bool = false
+    conflict_premises: Vec<verdict.language.Atom> = []
+    denial: Option<u64> = .None
+    events: Vec<OptimizationEvent> = []
+}
+
+// Restart after each substitution so every match uses current representatives.
+priv fn chase(rule: verdict.language.Rule, deps: Vec<Dependency>, full: bool, mut fuel: u64, trace: bool = false, prior: Vec<Inference> = []) -> Chase {
+    let result = Chase { rule: rule.clone(),trace: prior.clone() }
+    while fuel > 0 {
+        fuel -= 1
+        let normalized = for a in result.rule.body.clone() {
+            if inconsistent(a) {
+                result.conflict = true
+                result.conflict_premises = [a.clone()]
+                return result
+            }
+            if a.op == "=" && a.choices.is_empty() && !verdict.language.same_term(a.args[0],a.args[1]) {
+                let before = if trace { result.rule.body.clone() } else { [] }
+                if unify(mut result.rule,a.args[0],a.args[1]) {
+                    if trace {
+                        trace_substitution(mut result,before,[a.clone()],.None)
+                    }
+                    break true
+                }
+            }
+        } else { false }
+        if normalized {
+            continue
+        }
+        let changed = false
+        for dep in deps {
+            if !full && !dep.denial && dep.head.op.is_empty() {
+                continue
+            }
+            for matched in matches_body(dep.body,result.rule.body,Map.new(),mut fuel,trace) {
+                let head = instantiate(dep.head,matched.bindings)
+                if dep.denial || inconsistent(head) {
+                    result.conflict = true
+                    if trace {
+                        result.conflict_premises = matched.premises.clone()
+                        result.denial = .Some(dep.index)
+                    }
+                    if !dep.source.id.is_empty() {
+                        result.events.push(event(dep,rule.head,"branch_cull"))
+                    }
+                    return result
+                }
+                if head.op == "=" {
+                    let before = if trace { result.rule.body.clone() } else { [] }
+                    if !verdict.language.same_term(head.args[0],head.args[1]) && unify(mut result.rule,head.args[0],head.args[1]) {
+                        if trace {
+                            trace_substitution(mut result,before,matched.premises,.Some(dep.index))
+                        }
+                        if !dep.source.id.is_empty() {
+                            result.events.push(event(dep,rule.head,"egd_unify"))
+                        }
+                        changed = true
+                        break
+                    }
+                } else if !contains_atom(result.rule.body,head) {
+                    if trace {
+                        result.trace.push(Inference { evidence: verdict.language.Evidence { index: dep.index,atom: head.clone(),premises: matched.premises.clone() } })
+                    }
+                    result.rule.body.push(head)
+                    result.events.push(event(dep,rule.head,"tgd_elide"))
+                    changed = true
+                    break
+                }
+            }
+            if changed {
+                break
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    result
+}
+
+// Ordinary equality transports provenance through a substitution without
+// introducing an assumption of its own.
+priv fn trace_substitution(mut result: Chase, before: Vec<verdict.language.Atom>, support: Vec<verdict.language.Atom>, index: Option<u64>) {
+    for i in 0..before.len() {
+        let after = result.rule.body[i]
+        if !same_atom(before[i],after) {
+            let premises = support.clone()
+            premises.push(before[i].clone())
+            let item = verdict.language.Evidence { index: index ?? 0,atom: after.clone(),premises: premises }
+            result.trace.push(Inference { evidence: item,equality: true,implicit: index.is_none() })
+        }
+    }
+}
+
+// Give each anonymous occurrence a distinct witness so repeated wildcards
+// cannot accidentally impose an equality during a homomorphism search.
+priv fn witnesses(policy: verdict.language.Policy, mut rule: verdict.language.Rule) {
+    let serial: u64 = 0
+    for a in mut rule.body {
+        if a.op.is_empty() && !a.neg {
+            let types = policy.types.get(verdict.language.key(a)) ?? []
+            for i in 0..a.args.len() {
+                let t = a.args[i].clone()
+                if t.name == "_" {
+                    serial += 1
+                    t.name = "#w$serial"
+                    t.typ = types.get_cloned(i) ?? ""
+                    a.args.replace(i,t) ?? { continue }
+                }
+            }
+        }
+    }
+}
+
+priv fn safe_body(rule: verdict.language.Rule) -> bool {
+    let names = verdict.language.bound_names(rule.body)
+    for a in rule.body {
+        if (a.args.any { t => !verdict.language.bound(t,names) }) {
+            return false
+        }
+    }
+    if (rule.evidence.any { e => e.atom.args.any { t => !verdict.language.bound(t,names) } }) {
+        return false
+    }
+    rule.head.args.all { t => verdict.language.bound(t,names) }
+}
+
+priv fn without(rule: verdict.language.Rule, index: u64) -> verdict.language.Rule {
+    let body: Vec<verdict.language.Atom> = []
+    for i in 0..rule.body.len() {
+        if i != index {
+            body.push(rule.body[i].clone())
+        }
+    }
+    verdict.language.Rule { head: rule.head.clone(),body: body,evidence: rule.evidence.clone(),deny_evidence: rule.deny_evidence.clone() }
+}
+
+// Walk backwards from the required atoms, retaining only their producers.
+priv fn support(trial: Chase, roots: Vec<verdict.language.Atom>, context: bool) -> Vec<verdict.language.Evidence> {
+    let needed = roots.clone()
+    let selected: Vec<verdict.language.Evidence> = []
+    for i in 0..trial.trace.len() {
+        let step = trial.trace[trial.trace.len()-1-i]
+        if contains_atom(needed,step.evidence.atom) {
+            let item = step.evidence.clone()
+            if step.equality && !(context && contains_atom(roots,item.atom)) {
+                item.atom = verdict.language.Atom { name: "",args: [] }
+            }
+            if !step.implicit {
+                selected.push(item)
+            }
+            for a in step.evidence.premises {
+                needed.push(a.clone())
+            }
+        }
+    }
+    selected
+}
+
+priv fn contradiction(proof: Chase) -> Vec<u64> {
+    let selected = support(proof,proof.conflict_premises,false)
+    let indices: Vec<u64> = []
+    for i in 0..selected.len() {
+        indices.push(selected[selected.len()-1-i].index)
+    }
+    if proof.denial is .Some(index) {
+        indices.push(index)
+    }
+    indices
+}
+
+// A later removal can turn a surviving premise of an earlier inference
+// into an inferred tuple. Emit each producer before its consumers.
+priv fn order_evidence(mut rule: verdict.language.Rule) -> bool {
+    let pending = std.mem.take(mut rule.evidence)
+    let emitted: Set<u64> = Set.new()
+    let known = rule.body.clone()
+    let inferred: Vec<verdict.language.Atom> = []
+    for item in pending {
+        if !item.atom.name.is_empty() {
+            inferred.push(item.atom.clone())
+        }
+    }
+    while emitted.len() < pending.len() {
+        let start = emitted.len()
+        for i in 0..pending.len() {
+            let item = pending[i]
+            if emitted.contains(i) || (item.premises.any { a => !contains_atom(known,a) && contains_atom(inferred,a) }) {
+                continue
+            }
+            emitted.insert(i)
+            rule.evidence.push(item.clone())
+            known.push(item.atom.clone())
+        }
+        if emitted.len() == start {
+            return false
+        }
+    }
+    true
+}
+
+priv fn simplify(policy: verdict.language.Policy, original: verdict.language.Rule, deps: Vec<Dependency>, mut events: Vec<OptimizationEvent>, mut citations: Vec<u64>) -> Option<verdict.language.Rule> {
+    let rule = original.clone()
+    witnesses(policy,mut rule)
+    let fuel: u64 = 100000
+    let trace = terminal_head(rule.head,"deny")
+    let proof = chase(rule,deps,false,mut fuel,trace)
+    // Full dependencies are proof-only. A contradiction in the closure
+    // eliminates the arm without materializing inferred atoms as scans.
+    if !proof.conflict && (deps.any { d => !d.denial && d.head.op.is_empty() }) {
+        let closure_proof = chase(proof.rule,deps,true,mut fuel,trace,proof.trace)
+        if closure_proof.conflict && !closure_proof.events.is_empty() {
+            proof = closure_proof
+        }
+    }
+    if proof.conflict {
+        if proof.events.is_empty() {
+            return .Some(original.clone())
+        }
+        let reason = proof.events[proof.events.len()-1].clone()
+        reason.kind = "branch_cull"
+        events.push(reason.clone())
+        if trace {
+            let reported: Set<u64> = Set.new()
+            reported.insert(reason.invariantIndex)
+            for index in contradiction(proof) {
+                citations.push(index)
+                if reported.insert(index) {
+                    events.push(event_for(policy,index,rule.head,"branch_cull"))
+                }
+            }
+        }
+        return .None
+    }
+    rule = proof.rule.clone()
+    if !safe_body(rule) {
+        return .Some(original.clone())
+    }
+    for e in proof.events {
+        rule.evidence.push(verdict.language.Evidence { index: e.invariantIndex })
+        events.push(e.clone())
+    }
+    let body: Vec<verdict.language.Atom> = []
+    for a in rule.body {
+        if a.op == "=" && a.choices.is_empty() && verdict.language.same_term(a.args[0],a.args[1]) {
+            continue
+        }
+        if a.op.is_empty() && !a.neg && !proof.events.is_empty() && contains_atom(body,a) {
+            let reason = proof.events[proof.events.len()-1].clone()
+            reason.kind = "self_join_elide"
+            events.push(reason)
+            continue
+        }
+        body.push(a.clone())
+    }
+    rule.body = body
+    let changed = !proof.events.is_empty()
+    let i: u64 = 0
+    while i < rule.body.len() && fuel > 0 {
+        let atom = rule.body[i].clone()
+        let mapping = policy.mappings.filter { m => verdict.language.key(m.head) == verdict.language.key(atom) }
+        if atom.neg || !atom.op.is_empty() || mapping.is_empty() {
+            i += 1
+            continue
+        }
+        let rest = without(rule,i)
+        if !safe_body(rest) {
+            i += 1
+            continue
+        }
+        let context = mapping.any { m => m.context }
+        if context {
+            // A fresh arbitrary member witnesses nonemptiness. Only an EGD
+            // that forces this member to the requested value can remove it.
+            if (atom.args.len() != 1 || !deps.any { d => d.contexts.contains("${atom.name.split("#")[0]}/1") }) {
+                i += 1
+                continue
+            }
+            let witness = atom.clone()
+            witness.args = [verdict.language.Term { name: "#context",typ: mapping[0].head.args[0].typ.clone() }]
+            rest.body.push(witness)
+        }
+        let trial = chase(rest,deps,true,mut fuel,true)
+        if !trial.conflict && contains_atom(trial.rule.body,atom) && !trial.events.is_empty() {
+            let selected = support(trial,[atom.clone()],context)
+            if selected.is_empty() {
+                i += 1
+                continue
+            }
+            let candidate = without(rule,i)
+            for j in 0..selected.len() {
+                candidate.evidence.push(selected[selected.len()-1-j].clone())
+            }
+            // Keep the scan if the proposed certificates depend on each other.
+            if !order_evidence(mut candidate) {
+                i += 1
+                continue
+            }
+            let reported: Set<u64> = Set.new()
+            for item in selected {
+                if reported.insert(item.index) {
+                    events.push(event_for(policy,item.index,rule.head,if context { "context_elide" } else { "tgd_elide" }))
+                }
+            }
+            changed = true
+            rule = candidate
+        } else {
+            i += 1
+        }
+    }
+    .Some(if changed { rule } else { original.clone() })
+}
+
+priv fn terminal_head(head: verdict.language.Atom, name: str) -> bool {
+    head.args.len() == 3 && (head.name == name || head.name.starts_with("$name#"))
+}
+
+priv fn optimize(mut policy: verdict.language.Policy, deps: Vec<Dependency>, decision: bool) -> Vec<OptimizationEvent> {
+    let events: Vec<OptimizationEvent> = []
+    if deps.is_empty() {
+        return events
+    }
+    let had_denies = decision && policy.rules.any { r => terminal_head(r.head,"deny") }
+    let rules: Vec<verdict.language.Rule> = []
+    let reasons: Map<u64,OptimizationEvent> = Map.new()
+    let citations: Vec<u64> = []
+    for r in policy.rules {
+        let before = events.len()
+        if r.body.is_empty() {
+            rules.push(r.clone())
+        } else if simplify(policy,r,deps,mut events,mut citations) is .Some(item) {
+            if events.len() > before {
+                reasons.insert(rules.len(),events[events.len()-1].clone())
+            }
+            rules.push(item)
+        }
+    }
+    policy.rules = rules
+    subsume(mut policy,deps,reasons,mut events)
+    if had_denies {
+        prune_denies(mut policy,deps,mut events)
+        policy.denies_pruned = !policy.rules.any { r => terminal_head(r.head,"deny") } &&
+            !policy.mappings.any { m => terminal_head(m.head,"deny") }
+    }
+    if decision {
+        policy.deny_evidence = citations
+    }
+    events
+}
+
+priv fn is_decision(policy: verdict.language.Policy, op: Operation) -> bool {
+    if policy.profile != "authorization" {
+        return false
+    }
+    let name = if op.predicate.is_empty() { op.relation.clone() } else { op.predicate.clone() }
+    if op.kind == "query" {
+        return name == "authorize" && op.args.len() == 3
+    }
+    if op.kind == "prove" {
+        return name == "authorize" && op.terms.len() == 3
+    }
+    true
+}
+
+priv fn optimization_json(events: Vec<OptimizationEvent>) -> str {
+    if events.is_empty() {
+        return ""
+    }
+    ",\"optimizations\":${std.json.encode(events)}"
+}
+
+// Keep the surviving arm in the working set, including when containment
+// holds in both directions. Recursive predicates retain their walk shape.
+priv fn subsume(mut policy: verdict.language.Policy, deps: Vec<Dependency>, reasons: Map<u64,OptimizationEvent>, mut events: Vec<OptimizationEvent>) {
+    let rules = std.mem.take(mut policy.rules)
+    let fuel: u64 = 100000
+    let removed: Set<u64> = Set.new()
+    for i in 0..rules.len() {
+        let r = rules[i]
+        let name = r.head.name.split("#")[0]
+        let k = "$name/${r.head.args.len()}"
+        if r.body.is_empty() || verdict.language.closure(policy.graph,k).contains(k) || fuel == 0 {
+            continue
+        }
+        let proof = chase(r,deps,true,mut fuel)
+        if (proof.events.is_empty() && !reasons.contains(i)) || proof.conflict {
+            continue
+        }
+        for j in 0..rules.len() {
+            if fuel == 0 {
+                break
+            }
+            fuel -= 1
+            if i == j || removed.contains(j) || verdict.language.key(rules[j].head) != verdict.language.key(r.head) {
+                continue
+            }
+            let other = rules[j]
+            if (other.body.any { a => !a.choices.is_empty() }) {
+                continue
+            }
+            if policy.profile == "authorization" && verdict.language.one_of(["allow","deny"],name) {
+                let compatible = for slot in 0..r.head.args.len() {
+                    let x = r.head.args[slot]
+                    let y = other.head.args[slot]
+                    if verdict.language.variable(x) != verdict.language.variable(y) || (!verdict.language.variable(x) && !verdict.language.same_term(x,y)) {
+                        break false
+                    }
+                } else { true }
+                if !compatible {
+                    continue
+                }
+            }
+            let bindings: Map<str,verdict.language.Term> = Map.new()
+            if !match_head(other.head,proof.rule.head,mut bindings) {
+                continue
+            }
+            if !matches_body(other.body,proof.rule.body,bindings,mut fuel).is_empty() {
+                let reason = if proof.events.is_empty() { reasons.get(i) ?? { continue } } else { proof.events[proof.events.len()-1].clone() }
+                reason.kind = "union_subsume"
+                events.push(reason)
+                removed.insert(i)
+                break
+            }
+        }
+    }
+    for i in 0..rules.len() {
+        if !removed.contains(i) {
+            policy.rules.push(rules[i].clone())
+        }
+    }
+}
+
+priv fn rename(mut atom: verdict.language.Atom, prefix: str) {
+    for t in mut atom.args {
+        if verdict.language.variable(t) {
+            t.name = "$prefix${t.name}"
+        }
+    }
+}
+
+priv fn fresh_rule(rule: verdict.language.Rule, prefix: str) -> verdict.language.Rule {
+    let copy = rule.clone()
+    rename(mut copy.head,prefix)
+    for a in mut copy.body {
+        rename(mut a,prefix)
+    }
+    copy
+}
+
+priv fn join_heads(mut body: Vec<verdict.language.Atom>, left: verdict.language.Atom, right: verdict.language.Atom) {
+    for i in 0..left.args.len() {
+        let x = left.args[i]
+        let y = right.args[i]
+        if x.name != "_" && y.name != "_" {
+            body.push(verdict.language.Atom { name: "",op: "=",args: [x.clone(),y.clone()] })
+        }
+    }
+}
+
+// Expand only positive calls. A failed expansion leaves the entire deny
+// candidate intact. Fresh names isolate variables across repeated calls.
+priv fn unfold(policy: verdict.language.Policy, rule: verdict.language.Rule) -> Option<Vec<verdict.language.Rule>> {
+    let pending: Vec<verdict.language.Rule> = [rule.clone()]
+    let arms: Vec<verdict.language.Rule> = []
+    let steps: u64 = 0
+    while !pending.is_empty() {
+        let current = pending.pop() ?? { return .None }
+        let expanded = for i in 0..current.body.len() {
+            let call = current.body[i]
+            if call.neg || !call.op.is_empty() || (policy.mappings.any { m => verdict.language.key(m.head) == verdict.language.key(call) }) {
+                continue
+            }
+            let name = call.name.split("#")[0]
+            let k = "$name/${call.args.len()}"
+            if verdict.language.closure(policy.graph,k).contains(k) {
+                return .None
+            }
+            steps += 1
+            if steps > 64 {
+                return .None
+            }
+            for helper in policy.rules {
+                if verdict.language.key(helper.head) != verdict.language.key(call) {
+                    continue
+                }
+                let child = fresh_rule(helper,"#h$steps:")
+                let next = without(current,i)
+                join_heads(mut next.body,call,child.head)
+                for a in child.body {
+                    next.body.push(a.clone())
+                }
+                pending.push(next)
+                if pending.len()+arms.len() > 64 {
+                    return .None
+                }
+            }
+            break true
+        } else { false }
+        if !expanded {
+            arms.push(current)
+        }
+    }
+    .Some(arms)
+}
+
+priv struct Grant {
+    index: u64
+    rule: verdict.language.Rule
+}
+
+priv fn deny_reason(policy: verdict.language.Policy, deny: verdict.language.Rule, allows: Vec<Grant>, deps: Vec<Dependency>, mut fuel: u64, mut citations: Map<u64,Vec<u64>>) -> Option<OptimizationEvent> {
+    let denied = unfold(policy,deny) ?? { return .None }
+    let reason: Option<OptimizationEvent> = .None
+    for d in denied {
+        for allow in allows {
+            if fuel == 0 {
+                return .None
+            }
+            let combined = fresh_rule(allow.rule,"#a:")
+            join_heads(mut combined.body,combined.head,d.head)
+            for a in d.body {
+                combined.body.push(a.clone())
+            }
+            let proof = chase(combined,deps,true,mut fuel,true)
+            if !proof.conflict {
+                return .None
+            }
+            let required = contradiction(proof)
+            if !required.is_empty() {
+                let slot = citations.ensure(allow.index,[])
+                for item in deny.evidence {
+                    citations.push_at(slot,item.index)
+                }
+                for index in required {
+                    citations.push_at(slot,index)
+                }
+                reason = .Some(event_for(policy,required[required.len()-1],deny.head,"deny_prune"))
+            }
+        }
+    }
+    reason
+}
+
+priv fn prune_denies(mut policy: verdict.language.Policy, deps: Vec<Dependency>, mut events: Vec<OptimizationEvent>) {
+    // A mapped grant can overlap any deny independently of derived grants.
+    if (policy.mappings.any { m => terminal_head(m.head,"allow") }) {
+        return
+    }
+    let allows: Vec<Grant> = []
+    for i in 0..policy.rules.len() {
+        let r = policy.rules[i]
+        if terminal_head(r.head,"allow") {
+            let arms = unfold(policy,r) ?? { return }
+            for arm in arms {
+                allows.push(Grant { index: i,rule: arm.clone() })
+            }
+            if allows.len() > 64 {
+                return
+            }
+        }
+    }
+    let fuel: u64 = 100000
+    let kept: Vec<verdict.language.Rule> = []
+    let evidence: Map<u64,Vec<u64>> = Map.new()
+    let removed: Set<u64> = Set.new()
+    for i in 0..policy.rules.len() {
+        let r = policy.rules[i]
+        if terminal_head(r.head,"deny") {
+            let citations: Map<u64,Vec<u64>> = Map.new()
+            if deny_reason(policy,r,allows,deps,mut fuel,mut citations) is .Some(reason) {
+                events.push(reason.clone())
+                removed.insert(i)
+                let reported: Set<u64> = Set.new()
+                reported.insert(reason.invariantIndex)
+                for i in citations.keys_view() {
+                    let slot = evidence.ensure(i,[])
+                    for index in citations.get(i) ?? [] {
+                        evidence.push_at(slot,index)
+                        if reported.insert(index) {
+                            events.push(event_for(policy,index,r.head,"deny_prune"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Attach the contradiction to the grant that established it. A different
+    // grant can exclude the same deny using a different invariant.
+    for i in 0..policy.rules.len() {
+        let r = policy.rules[i].clone()
+        if removed.contains(i) {
+            continue
+        }
+        r.deny_evidence = evidence.get(i) ?? []
+        kept.push(r)
+    }
+    policy.rules = kept
+}
+
+priv fn render_declarations(policy: verdict.language.Policy, req: Request, logical_only: bool) -> str {
+    let dialect = if policy.dialect is .Sqlite { "sqlite" } else { "postgres" }
+    let output = ""
+    if !logical_only {
+        output.push("@database(\"$dialect\")\n")
+    }
+    output.push("@profile(\"${policy.profile}\")\n")
+    for name in policy.globals.keys_view() {
+        let t = policy.globals.get(name) ?? verdict.language.Term {}
+        if t.literal {
+            output.push("const $name = ${verdict.language.vd_term(t,Map.new())};\n")
+        } else {
+            output.push("declare $name: ${t.typ};\n")
+        }
+    }
+    for m in policy.mappings {
+        if m.context || (m.table.is_empty() && req.contextPredicates.contains(m.head.name)) {
+            output.push("@context ")
+        } else if !m.table.is_empty() {
+            output.push("@table(${std.json.encode(m.table)}")
+            for i in 0..m.columns.len() {
+                output.push(", ${std.json.encode(m.columns[i])}: ${std.json.encode(m.physical[i])}")
+            }
+            output.push(") ")
+            if !m.primary_key.is_empty() {
+                output.push("@primary_key(${std.json.encode(m.primary_key)}) ")
+            }
+            if !m.filters.is_empty() {
+                let clauses: Vec<str> = []
+                for clause in m.filters {
+                    let tests: Vec<str> = []
+                    for a in clause {
+                        tests.push("${std.json.encode(a.name)} ${a.op} ${verdict.language.vd_term(a.args[0],Map.new())}")
+                    }
+                    clauses.push(std.text.join(tests," and "))
+                }
+                output.push("@where(${std.text.join(clauses," or ")}) ")
+            }
+        }
+        let args: Vec<str> = []
+        for t in m.head.args {
+            args.push(if t.literal { verdict.language.vd_term(t,Map.new()) } else { t.typ.clone() })
+        }
+        output.push("declare ${m.head.name}(${std.text.join(args,", ")});\n")
+    }
+    output
+}
+
+priv fn inspect_optimized(session: Session, req: Request) -> str fails { Problem } {
+    if !req.templateOnly {
+        check_context(session.policy,req)?
+    }
+    let policy = session.policy.clone()
+    let decision = policy.profile == "authorization"
+    let deps = dependencies(policy,req)
+    let events = optimize(mut policy,deps,decision)
+    let output = session.declarations.clone()
+    // A removed definition can still be referenced by a surviving rule.
+    // Keep its signature with a contradiction, never a new external input.
+    let defined: Set<str> = Set.new()
+    for m in policy.mappings {
+        defined.insert(verdict.language.key(m.head))
+    }
+    for r in policy.rules {
+        defined.insert(verdict.language.key(r.head))
+    }
+    for r in session.policy.rules {
+        if defined.contains(verdict.language.key(r.head)) || (decision && r.head.name.starts_with("deny#")) {
+            continue
+        }
+        let empty_rule = r.clone()
+        empty_rule.body.push(verdict.language.Atom { name: "",op: "=",args: [verdict.language.Term { literal: true,typ: "int",value: "1" },verdict.language.Term { literal: true,typ: "int",value: "2" }] })
+        policy.rules.push(empty_rule)
+        defined.insert(verdict.language.key(r.head))
+    }
+    for item in policy.rules {
+        let r = item.clone()
+        verdict.language.public_variables(mut r)
+        output.push(verdict.language.vd_atom(r.head,Map.new()))
+        if !r.body.is_empty() {
+            let body: Vec<str> = []
+            for a in r.body {
+                body.push(verdict.language.vd_atom(a,Map.new()))
+            }
+            output.push(" if ${std.text.join(body," and ")}")
+        }
+        output.push(";\n")
+    }
+    "{\"id\":${std.json.encode(req.id)},\"ok\":true,\"optimizedVd\":${std.json.encode(output)},\"optimizations\":${std.json.encode(events)}}"
+}
+
+// Two rows with equal output and equal bound inputs must select the same
+// physical row at every scan. Anonymous occurrences need independent names.
+priv fn unique_projection(mut plan: Plan, policy: verdict.language.Policy, id: str) -> bool {
+    let source = plan.deduction.sources.get(id) ?? { return false }
+    if source.rules.len() != 1 || (policy.mappings.any { m => verdict.language.key(m.head) == source.key }) {
+        return false
+    }
+    let rule = source.rules[0].clone()
+    let slots: Vec<u64> = []
+    let keys: Vec<Dependency> = []
+    let seen: Set<str> = Set.new()
+    for a in mut rule.body {
+        if !a.choices.is_empty() {
+            return false
+        }
+        if a.neg || !a.op.is_empty() {
+            slots.push(std.u64.MAX)
+            continue
+        }
+        let scan = plan.deduction.sources.get(a.name) ?? { return false }
+        if !scan.rules.is_empty() || (policy.rules.any { r => verdict.language.key(r.head) == scan.key }) {
+            return false
+        }
+        let mappings = policy.mappings.filter { m => verdict.language.key(m.head) == scan.key }
+        if mappings.len() != 1 {
+            return false
+        }
+        let m = mappings[0]
+        if m.table.is_empty() || m.context || m.primary_key.is_empty() {
+            return false
+        }
+        let slot = for i in 0..m.columns.len() {
+            if m.columns[i] == m.primary_key {
+                break i
+            }
+        } else { return false }
+        slots.push(slot)
+        a.name = m.head.name.clone()
+        if seen.insert(scan.key.clone()) {
+            let left = m.head.clone()
+            let right = m.head.clone()
+            for i in 0..left.args.len() {
+                left.args[i] = verdict.language.Term { name: "#pkL:$i" }
+                right.args[i] = verdict.language.Term { name: if i == slot { "#pkL:$i" } else { "#pkR:$i" } }
+            }
+            for i in 0..left.args.len() {
+                if i != slot {
+                    let equality = verdict.language.Atom { name: "",op: "=",args: [left.args[i].clone(),right.args[i].clone()] }
+                    keys.push(Dependency { index: 0,body: [left.clone(),right.clone()],head: equality,denial: false,contexts: [] })
+                }
+            }
+        }
+    }
+    if seen.len() == 0 {
+        return false
+    }
+    witnesses(policy,mut rule)
+    let pair = fresh_rule(rule,"#L:")
+    let right = fresh_rule(rule,"#R:")
+    for atom in right.body {
+        pair.body.push(atom.clone())
+    }
+    // Every head position is either fixed by the request or projected.
+    let left_head = pair.head.clone()
+    join_heads(mut pair.body,left_head,right.head)
+    let fuel: u64 = 100000
+    if equal_keys(chase(pair,keys,false,mut fuel),slots) {
+        return true
+    }
+    let pk_count = keys.len()
+    for dep in plan.dependencies {
+        if !dep.denial && dep.head.op == "=" {
+            keys.push(dep.clone())
+        }
+    }
+    if keys.len() == pk_count {
+        return false
+    }
+    let proof = chase(pair,keys,false,mut fuel,true)
+    if !equal_keys(proof,slots) || proof.events.is_empty() {
+        return false
+    }
+    let cited: Set<u64> = Set.new()
+    for reason in proof.events {
+        if cited.insert(reason.invariantIndex) {
+            plan.optimizations.push(event_for(policy,reason.invariantIndex,rule.head,"distinct_elide"))
+        }
+    }
+    true
+}
+
+priv fn equal_keys(proof: Chase, slots: Vec<u64>) -> bool {
+    if proof.conflict {
+        return true
+    }
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        if slot != std.u64.MAX && !verdict.language.same_term(proof.rule.body[i].args[slot],proof.rule.body[i+slots.len()].args[slot]) {
+            return false
+        }
+    }
+    true
+}
