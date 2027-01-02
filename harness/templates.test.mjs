@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import pg from "pg";
+import { analyzeSql } from "./quality.mjs";
 
 const compiler = new URL("../bin/verdict-stdio", import.meta.url);
 function requests(lines, flag = "--compile-stdio") {
@@ -545,3 +546,271 @@ test("describe groups invariant branches and distinguishes context overloads", (
     { id: "#assume_3", rule: "assume not p(x)", predicates: ["p"], contextPredicates: ["p"] },
   ]);
 });
+
+for (const dialect of ["postgres", "sqlite"]) {
+  const postgres = dialect === "postgres";
+  test(
+    dialect + " preconfigured contexts isolate RLS, admin and hybrid templates",
+    {
+      skip: postgres && !process.env.VERDICT_PG_TEST_URL,
+    },
+    async () => {
+      const policyVd = `
+      @table("docs",d:"text",o:"text") declare doc_org(Document,Organization);
+      @context declare rls_tenant(Organization);
+      @table("tenants",o:"text") declare shared(Organization);
+      @context declare shared(Organization);
+      @data_invariant pinned: assume o = t if doc_org(d,o) and rls_tenant(t);
+      visible(d) if doc_org(d,o) and rls_tenant(t) and o = t;
+      fallback(d) if visible(d) or doc_org(d,Organization:two);`;
+      const fact = {
+        predicate: "rls_tenant",
+        terms: [{ kind: "identity", entityType: "Organization", id: "one" }],
+      };
+      const compile = (predicate, mode, templateOnly, contextFacts = []) => ({
+        op: "compile",
+        operation: { kind: "query", predicate, args: [{ free: "x" }] },
+        templateOnly,
+        contextModes: { rls_tenant: mode, shared: mode },
+        contextFacts,
+      });
+      const present = compile("visible", "present", true);
+      delete present.contextModes.shared;
+      const runtime = { ...present, templateOnly: false, contextFacts: [fact] };
+      const absent = compile("visible", "absent", true);
+      const dynamic = compile("visible", "dynamic", true);
+      const [
+        loaded,
+        warm,
+        live,
+        many,
+        missing,
+        dead,
+        admin,
+        unexpected,
+        fallback,
+        hybrid,
+        normal,
+        empty,
+        bound,
+        direct,
+        inspect,
+      ] = requests([
+        { op: "load", dialect, policyVd },
+        present,
+        runtime,
+        { ...runtime, contextFacts: [fact, fact] },
+        { ...runtime, contextFacts: [] },
+        absent,
+        { ...absent, templateOnly: false },
+        { ...absent, templateOnly: false, contextFacts: [fact] },
+        compile("fallback", "absent", false),
+        compile("shared", "absent", false),
+        dynamic,
+        { ...dynamic, templateOnly: false },
+        { ...dynamic, templateOnly: false, contextFacts: [fact] },
+        { ...runtime, operation: { ...runtime.operation, predicate: "rls_tenant" } },
+        { op: "inspectOptimized", contextModes: absent.contextModes, contextFacts: [fact] },
+      ]);
+      assert.ok(loaded.ok, JSON.stringify(loaded));
+      for (const plan of [
+        warm,
+        live,
+        many,
+        dead,
+        admin,
+        fallback,
+        hybrid,
+        normal,
+        empty,
+        bound,
+        direct,
+      ])
+        assert.ok(plan.ok, JSON.stringify(plan));
+      for (const plan of [warm, dead, normal, bound]) assert.equal(plan.cacheHit, false);
+      for (const plan of [live, many, admin, empty]) assert.equal(plan.cacheHit, true);
+      for (const plan of [live, many]) assert.equal(plan.sql, warm.sql);
+      assert.match(missing.error.message, /missing required context predicate rls_tenant/);
+      for (const error of [unexpected, inspect])
+        assert.match(
+          error.error.message,
+          /unexpected facts for absent context predicate rls_tenant/,
+        );
+      const scan = postgres ? /unnest/ : /json_each/;
+      for (const plan of [dead, admin])
+        assert.deepEqual(plan.staticResult, { kind: "tuples", tuples: [] });
+      for (const plan of [warm, live, many, fallback, hybrid, bound]) {
+        assert.doesNotMatch(plan.sql, scan);
+        assert.deepEqual(plan.params, []);
+      }
+      for (const plan of [normal, empty, direct]) {
+        assert.match(plan.sql, scan);
+        assert.equal(plan.params[0].origin.source, "context");
+      }
+      assert.equal(warm.optimizations[0].kind, "context_elide");
+      assert.equal(dead.optimizations, undefined);
+      assert.match(hybrid.sql, /"tenants"/);
+      const db = postgres
+        ? new pg.Client({ connectionString: process.env.VERDICT_PG_TEST_URL })
+        : new DatabaseSync(":memory:");
+      if (postgres) await db.connect();
+      try {
+        const setup =
+          "CREATE TEMP TABLE docs(d text, o text); CREATE TEMP TABLE tenants(o text); INSERT INTO docs VALUES ('a','one'); INSERT INTO tenants VALUES ('two')";
+        if (postgres) await db.query(setup);
+        else db.exec(setup);
+        const execute = async (plan) => {
+          if (plan.staticResult) return plan.staticResult.tuples;
+          const params = plan.params.map((p) => p.value);
+          const rows = postgres
+            ? (await db.query(plan.sql, params)).rows
+            : db.prepare(plan.sql).all(...params);
+          return rows.map((r) => r.v0);
+        };
+        for (const plan of [live, many, bound]) assert.deepEqual(await execute(plan), ["a"]);
+        for (const plan of [admin, empty, fallback]) assert.deepEqual(await execute(plan), []);
+        assert.deepEqual(await execute(direct), ["one"]);
+        assert.deepEqual(await execute(hybrid), ["two"]);
+        const insert = "INSERT INTO docs VALUES ('b','two')";
+        if (postgres) await db.query(insert);
+        else db.exec(insert);
+        assert.deepEqual(await execute(fallback), ["b"]);
+        assert.deepEqual(await execute(admin), []);
+      } finally {
+        if (postgres) await db.end();
+        else db.close();
+      }
+    },
+  );
+}
+
+test(
+  "postgres audits mixed UUID and text equality in both orders",
+  { skip: !process.env.VERDICT_PG_TEST_URL },
+  async () => {
+    const policyVd = `@table("p",x:"uuid") declare p(User);
+    @table("q",x:"text") declare q(User);
+    @data_invariant a: assume x = y if p(x) and q(y);
+    @data_invariant b: assume y = x if p(x) and q(y);`;
+    const [loaded, ...plans] = requests([
+      { op: "load", dialect: "postgres", policyVd },
+      ...["a", "b"].map((invariantId) => ({
+        op: "compile",
+        operation: { kind: "auditInvariant", invariantId },
+      })),
+    ]);
+    assert.ok(loaded.ok, JSON.stringify(loaded));
+    const db = new pg.Client({ connectionString: process.env.VERDICT_PG_TEST_URL });
+    await db.connect();
+    try {
+      const uuid = "abcdef01-2345-6789-abcd-ef0123456789";
+      await db.query("CREATE TEMP TABLE p(x uuid); CREATE TEMP TABLE q(x text)");
+      await db.query("INSERT INTO p VALUES ($1), (NULL)", [uuid]);
+      for (const [value, count] of [
+        ["alice", 1],
+        [uuid.toUpperCase(), 1],
+        [uuid, 0],
+      ]) {
+        await db.query("DELETE FROM q");
+        await db.query("INSERT INTO q VALUES ($1), (NULL)", [value]);
+        for (const plan of plans) {
+          assert.ok(plan.ok, JSON.stringify(plan));
+          assert.match(plan.sql, /LIMIT 1/);
+          assert.equal((await db.query(plan.sql)).rowCount, count, plan.sql);
+          assert.doesNotMatch(plan.sql, /IS NOT NULL/i);
+          assert.equal(
+            analyzeSql(plan.sql, { dialect: "pg", kind: "auditInvariant" }).redundantPredicates,
+            0,
+          );
+        }
+      }
+    } finally {
+      await db.end();
+    }
+  },
+);
+
+for (const dialect of ["postgres", "sqlite"]) {
+  const postgres = dialect === "postgres";
+  test(
+    dialect + " isolates overloaded context bindings and invariant activation",
+    { skip: postgres && !process.env.VERDICT_PG_TEST_URL },
+    async () => {
+      const policyVd = `@context declare p(int); @context declare p(string);
+      @table("blocked",x:"bigint") declare blocked(int);
+      @data_invariant deny: assume not p(x) if blocked(x);
+      visible(x) if blocked(x) and p(x);`;
+      const number = { predicate: "p", terms: [{ kind: "int", value: "1" }] };
+      const text = { predicate: "p", terms: [{ kind: "string", value: "a" }] };
+      const query = (predicate, contextFacts, mode = "dynamic") => ({
+        op: "compile",
+        operation: { kind: "query", predicate, args: [{ free: "x" }] },
+        contextFacts,
+        contextModes: { "p/1": mode },
+      });
+      const audit = (contextFacts) => ({
+        op: "compile",
+        operation: { kind: "auditInvariant", invariantId: "deny" },
+        contextFacts,
+      });
+      const [
+        loaded,
+        onlyText,
+        mixed,
+        missing,
+        unexpected,
+        absent,
+        plain,
+        optimized,
+        wrongAudit,
+        violation,
+        clean,
+      ] = requests([
+        { op: "load", dialect, policyVd },
+        query("p", [text]),
+        query("p", [text, number], "present"),
+        query("p", [text], "present"),
+        query("p", [text], "absent"),
+        query("p", [], "absent"),
+        query("visible", [text]),
+        query("visible", [number]),
+        audit([text]),
+        audit([text, number]),
+        audit([{ predicate: "p", terms: [{ kind: "int", value: "2" }] }]),
+      ]);
+      for (const plan of [loaded, onlyText, mixed, absent, plain, optimized, violation, clean])
+        assert.ok(plan.ok, JSON.stringify(plan));
+      for (const plan of [missing, unexpected, wrongAudit])
+        assert.ok(plan.error, JSON.stringify(plan));
+      assert.deepEqual(absent.staticResult.tuples, []);
+      assert.equal(optimized.cacheHit, false);
+      assert.equal(plain.optimizations, undefined);
+      assert.ok(optimized.optimizations?.length);
+      for (const param of mixed.params)
+        assert.deepEqual(param.origin, { source: "context", predicate: "p", arity: 1, column: 0 });
+      const db = postgres
+        ? new pg.Client({ connectionString: process.env.VERDICT_PG_TEST_URL })
+        : new DatabaseSync(":memory:");
+      if (postgres) await db.connect();
+      try {
+        const setup = "CREATE TEMP TABLE blocked(x bigint); INSERT INTO blocked VALUES (1)";
+        if (postgres) await db.query(setup);
+        else db.exec(setup);
+        const rows = async (plan) => {
+          const params = plan.params.map((p) => p.value);
+          return postgres
+            ? (await db.query(plan.sql, params)).rows
+            : db.prepare(plan.sql).all(...params);
+        };
+        assert.equal((await rows(onlyText)).length, 1);
+        assert.equal((await rows(mixed)).length, 2);
+        assert.equal((await rows(plain)).length, 0);
+        assert.equal((await rows(violation)).length, 1);
+        assert.equal((await rows(clean)).length, 0);
+      } finally {
+        if (postgres) await db.end();
+        else db.close();
+      }
+    },
+  );
+}

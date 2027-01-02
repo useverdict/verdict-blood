@@ -36,7 +36,10 @@ priv fn postgres_predicate(mut plan: Plan, left: Field, op: str, right: Field) -
         return indexed_comparison(mut plan, right.epoch,reverse,add(mut plan, Tree.Bound(left.expr,right.scale.clone())),"")
     }
     if left.physical == "uuid" && right.physical == "text" {
-        return add(mut plan, Tree.Compare(left.expr,op.clone(),add(mut plan, Tree.SafeUuid(right.expr)),""))
+        if op == "=" {
+            return add(mut plan, Tree.Compare(left.expr,op.clone(),add(mut plan, Tree.SafeUuid(right.expr)),""))
+        }
+        return add(mut plan, Tree.Compare(add(mut plan, Tree.Text(left.expr)),op.clone(),right.expr,"text"))
     }
     if left.physical == "text" && right.physical == "uuid" {
         return add(mut plan, Tree.Compare(left.expr,op.clone(),add(mut plan, Tree.Text(right.expr)),"text"))

@@ -23,7 +23,7 @@ priv fn match_field(mut plan: Plan, mut row: Branch, col: Field, value: Field) {
         condition = add(mut plan, Tree.Truth(false))
     }
     if !row.checks.contains(condition) {
-        comparison_check(mut row,condition,col,value)
+        row.checks.push(condition)
     }
 }
 
@@ -191,9 +191,6 @@ priv fn extend(mut plan: Plan, mut binding: Binding, a: verdict.language.Atom, c
     for name in child.ordered.items_view() {
         let _added = binding.row.ordered.insert(name.clone())
     }
-    for key in child.cast_keys {
-        binding.row.cast_keys.push(key)
-    }
     for source in child.sources {
         binding.row.sources.push(source.clone())
     }
@@ -352,7 +349,7 @@ priv fn finish_rule(mut plan: Plan, policy: verdict.language.Policy, target: Sou
                 fail .Invalid { message: "identity ordering" }
             }
             if a.choices.is_empty() {
-                comparison_check(mut row,predicate(mut plan, left,a.op,right),left,right)
+                row.checks.push(predicate(mut plan, left,a.op,right))
             } else {
                 let choices: Vec<Node> = [predicate(mut plan, left,a.op,right)]
                 for t in a.choices {
@@ -1171,7 +1168,62 @@ priv fn resolve_outer(mut plan: Plan, policy: verdict.language.Policy, resource:
     fail .Invalid { message: "outer table has no matching resource primary key" }
 }
 
-priv fn template(policy: verdict.language.Policy, op: Operation, resource: str, context: SqlContext, deps: Vec<Dependency>) -> Template fails { Problem } {
+// Each specialized branch contributes a zero-column witness for a violation.
+// Use the ordinary rule lowerer without installing the assumptions as dependencies.
+priv fn audit_query(mut plan: Plan, policy: verdict.language.Policy, id: str) -> Node fails { Problem } {
+    plan.decision = true
+    let branches: Vec<Node> = []
+    let target = Source { types: [],physical: [] }
+    for item in policy.invariants {
+        if item.source.id != id {
+            continue
+        }
+        let rule = verdict.language.Rule { head: verdict.language.Atom { name: "",args: [] },body: item.premise.clone() }
+        for atom in item.conclusion {
+            let check = atom.clone()
+            if !item.negated {
+                if check.op.is_empty() {
+                    check.neg = true
+                } else {
+                    check.op = match check.op {
+                        "=" => "!="
+                        "!=" => "="
+                        "<" => ">="
+                        "<=" => ">"
+                        ">" => "<="
+                        ">=" => "<"
+                        _ => { fail .Invalid { message: "invalid invariant comparison" } }
+                    }
+                }
+            }
+            rule.body.push(check)
+        }
+        if (rule.body.any { atom => inconsistent(atom) }) {
+            continue
+        }
+        for atom in mut rule.body {
+            if atom.op.is_empty() {
+                let values: Vec<str> = []
+                for t in atom.args.clone() {
+                    values.push(if t.literal && t.typ == "string" { t.value.clone() } else { "" })
+                }
+                atom.name = state(mut plan.deduction,policy,Demand { relation: verdict.language.key(atom),values: values })
+            }
+        }
+        for row in lower(mut plan,policy,target,rule,[])? {
+            if !has_false(plan,row.checks) {
+                branches.push(select_sql(mut plan,row,[named(mut plan,number(mut plan,"1"),"v0")]))
+            }
+        }
+    }
+    if branches.is_empty() {
+        return Node {}
+    }
+    check_compound(plan.dialect,branches.len())?
+    add(mut plan,Tree.LimitOne(compound(mut plan,branches,true)))
+}
+
+priv fn template(policy: verdict.language.Policy, op: Operation, resource: str, context: SqlContext, deps: Vec<Dependency>, pruned: bool) -> Template fails { Problem } {
     let plan = Plan { dialect: policy.dialect,features: features(policy.dialect),context: context.clone(),dependencies: deps.clone() }
     check_limits(plan.dialect,"",context.startParameter,0)?
     let types: Vec<str> = []
@@ -1183,7 +1235,12 @@ priv fn template(policy: verdict.language.Policy, op: Operation, resource: str, 
     if op.kind == "prove" {
         return proof_template(policy,op,context)?
     }
-    if op.kind == "query" {
+    if op.kind == "auditInvariant" {
+        sql = audit_query(mut plan,policy,op.invariantId)?
+        if empty(sql) {
+            return Template { sql: "",params: [],types: [],result: result }
+        }
+    } else if op.kind == "query" {
         let pred = if op.predicate.is_empty() { op.relation.clone() } else { op.predicate.clone() }
         let k = "$pred/${op.args.len()}"
         if k == "authorize/3" && policy.profile == "authorization" {
@@ -1266,19 +1323,34 @@ priv fn template(policy: verdict.language.Policy, op: Operation, resource: str, 
             return Template { sql: "",params: [],types: types,result: result }
         }
     }
+    if pruned && op.kind == "query" && plan.nodes[sql.id] is .Select(_,_,checks,_) {
+        if has_false(plan,checks) {
+            return Template { sql: "",params: [],types: types,result: result,optimizations: plan.optimizations }
+        }
+    }
     let query = with_ctes(mut plan, sql)
     let sql = emit(mut plan, query)
     check_limits(plan.dialect,sql,context.startParameter,plan.params.len())?
     Template { sql: sql,params: plan.params,types: types,result: result,optimizations: plan.optimizations }
 }
 
-priv fn shape(policy: verdict.language.Policy, req: Request, op: Operation, resource: str, context: SqlContext) -> str {
+priv fn shape(policy: verdict.language.Policy, req: Request, modes: Map<str,str>, op: Operation, resource: str, context: SqlContext) -> str {
     let action = if op.mode == "shared" { "" } else { op.action.clone() }
     let parts: Vec<str> = [op.kind.clone(),op.predicate.clone(),op.relation.clone(),ground(op.actor).typ,
         op.mode.clone(),action,resource.clone(),std.json.encode(context),"${op.pairs.len()}","${op.correlated}"]
+    parts.push(op.invariantId.clone())
+    let keys: Vec<str> = []
+    for k in modes.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    parts.push("${keys.len()}")
+    for k in keys {
+        parts.push(k.clone())
+        parts.push(modes.get(k) ?? "")
+    }
     for k in policy.invariant_contexts {
-        let count = context_count(req,k)
-        parts.push(if count == 0 { "0" } else if count == 1 { "1" } else { "many" })
+        parts.push(context_bucket(policy,req,modes,k))
     }
     parts.push("${op.candidates.is_empty()}")
     for term in op.terms {
@@ -1340,9 +1412,9 @@ priv fn array_binding(req: Request, origin: Origin, resource: str, cast: str, di
                 values.push(array_value(dialect,t,false))
             }
         }
-    } else if origin is .Context(predicate,arity,index) {
+    } else if origin is .Context(predicate,types,index) {
         for fact in req.contextFacts {
-            if fact.predicate == predicate && fact.terms.len() == arity {
+            if fact.predicate == predicate && context_matches(fact,types) {
                 let t = ground(fact.terms[index])
                 values.push(array_value(dialect,t,true))
             }
@@ -1389,17 +1461,35 @@ priv struct FragmentPlan {
     params: Vec<std.json.Value> = []
 }
 
+priv fn context_matches(fact: ContextFact, types: Vec<str>) -> bool {
+    if fact.terms.len() != types.len() {
+        return false
+    }
+    for i in 0..types.len() {
+        if ground(fact.terms[i]).typ != types[i] {
+            return false
+        }
+    }
+    true
+}
+
 priv fn check_context(policy: verdict.language.Policy, req: Request) fails { Problem } {
     for fact in req.contextFacts {
         let k = "${fact.predicate}/${fact.terms.len()}"
-        let types = policy.types.get(k) ?? []
-        if types.len() != fact.terms.len() {
+        let found = false
+        let matched = for m in policy.mappings {
+            if m.context && context_key(m.head) == k {
+                found = true
+                if context_matches(fact,verdict.language.argument_types(m.head)) {
+                    break true
+                }
+            }
+        } else { false }
+        if !found {
             fail .Invalid { message: "unknown context predicate $k" }
         }
-        for i in 0..types.len() {
-            if ground(fact.terms[i]).typ != types[i] {
-                fail .Invalid { message: "invalid context type for $k" }
-            }
+        if !matched {
+            fail .Invalid { message: "invalid context type for $k" }
         }
     }
 }
@@ -1424,7 +1514,7 @@ pub fn compile(mut session: Session, req: Request) -> str fails { Problem } {
             fail .Invalid { message: "invalid proof goal" }
         }
     }
-    if !verdict.language.one_of(["prove","query","authorize","filter","enumerate","sql.isAuthorized","sql.authorizedIds"],op.kind) {
+    if !verdict.language.one_of(["auditInvariant","prove","query","authorize","filter","enumerate","sql.isAuthorized","sql.authorizedIds"],op.kind) {
         fail .Invalid { message: "unknown operation" }
     }
     if !req.templateOnly {
@@ -1463,9 +1553,7 @@ pub fn compile(mut session: Session, req: Request) -> str fails { Problem } {
             resource = ground(op.resource).typ
         }
     }
-    if !req.templateOnly {
-        check_context(session.policy,req)?
-    }
+    let modes = context_modes(session.policy,req,!req.templateOnly)?
     if op.mode == "specialized" {
         op.mode = ""
     }
@@ -1479,22 +1567,29 @@ pub fn compile(mut session: Session, req: Request) -> str fails { Problem } {
         for term in mut symbolic.terms {
             term.value = .Null
         }
-        let symbolic_key = shape(session.policy,req,symbolic,resource,req.sqlContext)
+        let symbolic_key = shape(session.policy,req,modes,symbolic,resource,req.sqlContext)
         if req.templateOnly || session.templates.contains(symbolic_key) {
             cache_key = symbolic_key
             op = symbolic
         }
     }
     if cache_key.is_empty() {
-        cache_key = shape(session.policy,req,op,resource,req.sqlContext)
+        cache_key = shape(session.policy,req,modes,op,resource,req.sqlContext)
     }
     let hit = session.templates.contains(cache_key)
     if !hit {
         let policy = session.policy.clone()
-        let decision = is_decision(policy,op)
-        let deps = dependencies(policy,req)
-        let events = optimize(mut policy,deps,decision)
-        let compiled = template(policy,op,resource,req.sqlContext,deps)?
+        let deps: Vec<Dependency> = []
+        let events: Vec<OptimizationEvent> = []
+        if op.kind == "auditInvariant" {
+            prune_context(mut policy,modes)
+        } else {
+            deps = dependencies(policy,req,modes)
+            prune_context(mut policy,modes)
+            events = optimize(mut policy,deps,is_decision(policy,op))
+        }
+        let pruned = modes.keys_view().any { k => (modes.get(k) ?? "") == "absent" }
+        let compiled = template(policy,op,resource,req.sqlContext,deps,pruned)?
         for event in events {
             compiled.optimizations.push(event.clone())
         }

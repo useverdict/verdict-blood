@@ -271,7 +271,7 @@ Across C, WebAssembly, and NDJSON stdio, passing `"templateOnly": true` (default
 
 - Accepts type-only descriptors in operation inputs, including `{ "kind": "identity", "entityType": "..." }` without `id` and scalar descriptors without `value`.
 - Makes `operation.action` optional in `"shared"` mode (`operation.mode == "shared"`).
-- Does not require `runtimeBindings` or `contextFacts` values, and still returns `staticResult` for statically unsatisfiable operations.
+- Does not require `runtimeBindings` or `contextFacts` values, and still returns `staticResult` for statically unsatisfiable operations. Pass `contextModes` (`"present"` or `"absent"` per `@context` predicate or `<predicate>/<arity>`) to warm templates with `@context`-conditioned `@data_invariant`s active (`"present"`) or with `@context` arms pruned (`"absent"`).
 - Returns `params[]` entries with `kind` and `origin` (omitting `value`) so AOT generators and hosts can bind values later from `origin`:
 
 | `origin` | Bound input |
@@ -291,7 +291,7 @@ Before touching the database, inspect the compile response:
 - If `staticResult` is present, return or apply it immediately without executing SQL (`sql`, `params`, `resultKind`, `resultTypes`, and `cacheHit` are omitted). `staticResult` is a normal zero-query decision—not an error—whenever the policy statically evaluates to empty/false (for example, an ungranted action, an absent predicate, or a non-UUID input bound against a strictly `uuid`-typed column). Its shape depends on the operation:
   - `authorize`: `{"kind":"boolean","value":false}`
   - `enumerate`, `filter`, `sql.authorizedIds`: `{"kind":"values","values":[]}`
-  - `query`: `{"kind":"tuples","tuples":[]}`
+  - `query`, `auditInvariant`: `{"kind":"tuples","tuples":[]}`
   - `prove`: `{"kind":"proof","value":false,"steps":[]}`
   - **`sql.isAuthorized` nuance:** An unsatisfiable `sql.isAuthorized` policy template returns `{"sql":"FALSE","params":[],"resultKind":"predicate",...}` so it can be embedded directly in SQL. However, if a scalar parameter (such as `actor`) fails `uuid` validation against a strictly `uuid`-typed column, `compile` short-circuits with `staticResult: {"kind":"values","values":[]}` instead of `sql`. Always check `staticResult` before reading `plan.sql`—for `sql.isAuthorized`, treat `staticResult` as `FALSE` (either skip the host query or substitute `FALSE`).
 - **Policy caveat:** Short-circuiting depends on the policy's column types and rules. Do not assume every invalid UUID produces `staticResult`: context facts or untyped rules may still match. Always inspect the response first.
@@ -303,7 +303,7 @@ Before touching the database, inspect the compile response:
 | --- | --- | --- |
 | `"boolean"` | `authorize` | `authorize` emits `SELECT EXISTS (...) AS allowed` (1 row, 1 column). Return `false` when 0 rows are returned or the first column is null/falsy (`false`, `0`, `"f"`, `"false"`, `"0"`). Return `true` only when a row is returned and its first column is truthy (`true`, non-zero integer `1`, `"t"`, `"true"`, `"1"`). Never treat row presence alone as `true`. |
 | `"values"` | `enumerate`, `filter`, `sql.authorizedIds` | One value per row (primitives or entity identities). Read `t0_value`, `resultColumn` (if present), `"v0"`, or column 0; determine type from `t0_tag` (when polymorphic/tagged) or `resultTypes[0]` (policy type name: entity type like `"Document"`, or primitive `"int"`, `"boolean"`, `"string"`, `"timestamptz"`). Identities are decoded from `"values"` via their entity type—the current compiler never emits `"identities"` as `resultKind`. |
-| `"tuples"` | `query` | One column per free variable in left-to-right order (`t{i}_value`, `v{i}`, or column `i`), decoded using `t{i}_tag` or `resultTypes[i]`. |
+| `"tuples"` | `query`, `auditInvariant` | For `query`, one column per free variable in left-to-right order (`t{i}_value`, `v{i}`, or column `i`), decoded using `t{i}_tag` or `resultTypes[i]`. For `auditInvariant`, `SELECT 1 AS v0 ... LIMIT 1` with `resultTypes: []`: `0` rows means no violations and `1` row (`[{"v0": 1}]`) means at least one violating database state. |
 | `"proofEdges"` | `prove` | Collect all rows as objects with `vertex` and `premises`. Pass them to the proof decoder and return its `result`. |
 | `"predicate"` | `sql.isAuthorized` | `sql` is a composable SQL boolean expression referencing `sqlContext.outerColumn` (and `outerActorColumn` when paired), not a standalone query. Embed it in your host `WHERE` clause (or `SELECT` list) with parameters numbered from `sqlContext.startParameter`. |
 

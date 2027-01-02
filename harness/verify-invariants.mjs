@@ -61,6 +61,8 @@ const cases = [
   ["wildcard", implication + " r(_:int) if p(x); r(1) if q(x);"],
   ["present", tenant, "context_elide"],
   ["absent", tenant],
+  ["mode present", tenant, "context_elide"],
+  ["mode absent", tenant],
   [
     "chase",
     `declare p(int,int); declare q(int); declare blocked(int);
@@ -136,9 +138,16 @@ export async function verifyInvariants({ compilerPath, dialect }) {
               },
             ]
           : [];
+      const mode = name.startsWith("mode ") ? name.slice(5) : undefined;
       const requests = [
         { id: "load", op: "load", sessionId: "s", policyVd: source },
-        { id: "inspect", op: "inspectOptimized", sessionId: "s", contextFacts },
+        {
+          id: "inspect",
+          op: "inspectOptimized",
+          sessionId: "s",
+          contextFacts,
+          contextModes: mode && { rls_tenant: mode },
+        },
         { id: "describe", op: "describe", sessionId: "s" },
       ];
       const child = spawnSync(compilerPath, ["--compile-stdio"], {
@@ -179,10 +188,14 @@ export async function verifyInvariants({ compilerPath, dialect }) {
         assert.equal(optimizedVd.match(/rls_tenant\(/g).length, name === "present" ? 1 : 2);
         if (name === "absent") assert.deepEqual(kinds, []);
       }
+      if (mode) {
+        assert.equal(optimizedVd.includes("@context declare rls_tenant"), mode === "present");
+        if (mode === "absent") assert.deepEqual(kinds, []);
+      }
       const assumption =
-        name === "present"
+        (mode ?? name) === "present"
           ? "assume rls_tenant(Organization:ctx_witness);"
-          : name === "absent"
+          : (mode ?? name) === "absent"
             ? "assume not rls_tenant(t: Organization);"
             : "";
 

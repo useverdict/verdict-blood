@@ -75,7 +75,7 @@ priv enum Origin {
     Resource
     Argument(u64)
     Global(str)
-    Context(str,u64,u64)
+    Context(str,Vec<str>,u64)
     Domain
 }
 
@@ -87,7 +87,7 @@ priv fn origin_json(origin: Origin) -> str {
         .Domain => "{\"source\":\"candidates\"}"
         .Argument(index) => "{\"source\":\"arg\",\"index\":$index}"
         .Global(name) => "{\"source\":\"global\",\"name\":${std.json.encode(name[1..name.len()])}}"
-        .Context(predicate,arity,column) => "{\"source\":\"context\",\"predicate\":${std.json.encode(predicate)},\"arity\":$arity,\"column\":$column}"
+        .Context(predicate,types,column) => "{\"source\":\"context\",\"predicate\":${std.json.encode(predicate)},\"arity\":${types.len()},\"column\":$column}"
     }
 }
 
@@ -127,7 +127,6 @@ priv struct Branch {
     fields: Vec<Field> = []
     sources: Vec<Scan> = []
     checks: Vec<Node> = []
-    cast_keys: Vec<Node> = []
     ordered: Set<str> = Set.new()
     guards: Vec<Node> = []
     facts: Vec<ProofFact> = []
@@ -155,12 +154,9 @@ priv fn existence(mut plan: Plan, rows: Vec<Branch>, inputs: Vec<Field>) -> Bran
     let keys: Vec<Node> = []
     let groups: Vec<Vec<Branch>> = []
     for row in rows {
-        let rest = Branch { ordered: row.ordered.clone(),cast_keys: row.cast_keys.clone() }
+        let rest = Branch { ordered: row.ordered.clone() }
         for name in row.ordered.items_view() {
             let _added = common.ordered.insert(name.clone())
-        }
-        for key in row.cast_keys {
-            common.cast_keys.push(key)
         }
         rest.sources = row.sources.filter { source => !common.sources.contains(source) }
         rest.checks = row.checks.filter { check => !common.checks.contains(check) }
@@ -312,13 +308,6 @@ priv fn predicates(row: Branch) -> Vec<Node> {
     checks
 }
 
-priv fn comparison_check(mut row: Branch, check: Node, left: Field, right: Field) {
-    row.checks.push(check)
-    if left.typ == right.typ && left.physical == "text" && right.physical == "uuid" {
-        row.cast_keys.push(right.expr)
-    }
-}
-
 // Only a binding to the original host key can reuse the host row.
 // A foreign key or a recursive working column is a different binding.
 priv fn outer_mapping(plan: Plan, m: verdict.language.Mapping, inputs: Vec<Field>) -> bool {
@@ -394,11 +383,11 @@ priv fn context_row(mut plan: Plan, m: verdict.language.Mapping) -> Branch {
     let row = Branch {}
     let params: Vec<Node> = []
     let name = alias(mut plan, m.head.name)
-    for i in 0..m.head.args.len() {
-        let typ = m.head.args[i].typ
-        let cast = native(typ)
-        let pred = m.head.name.split("#")[0]
-        let param = parameter(mut plan, Origin.Context(pred.clone(),m.head.args.len(),i),"${cast}[]")
+    let pred = m.head.name.split("#")[0]
+    let types = verdict.language.argument_types(m.head)
+    for i in 0..types.len() {
+        let cast = native(types[i])
+        let param = parameter(mut plan, Origin.Context(pred.clone(),types.clone(),i),"${cast}[]")
         params.push(param)
     }
     if plan.features.array_inputs {
