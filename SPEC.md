@@ -84,11 +84,18 @@ Response (error):
 
 Request:
 ```json
-{ "id": "req_inspect", "op": "inspectOptimized", "sessionId": "s1", "contextFacts": [] }
+{
+  "id": "req_inspect",
+  "op": "inspectOptimized",
+  "sessionId": "s1",
+  "contextFacts": [],
+  "contextModes": {}
+}
 ```
 
-- `contextFacts` (optional): uses the same format as `compile`. An invariant referencing a `@context` predicate is active only when every referenced `@context` predicate has at least one fact in `contextFacts`. The compiler uses active assumptions to simplify rules and proof witnesses without checking the database; the host or database must enforce them.
-- `templateOnly` (optional boolean, default `false`): skips `contextFacts` type validation when `true`.
+- `contextFacts` (optional): uses the same format as `compile`. Under the default `"dynamic"` mode, an invariant referencing a `@context` predicate is active only when every referenced `@context` predicate has at least one fact in `contextFacts`. The compiler uses active assumptions to simplify rules and proof witnesses without checking the database; the host or database must enforce them.
+- `contextModes` (optional): object mapping `"<predicate>"` or `"<predicate>/<arity>"` to `"dynamic"` (default), `"present"`, or `"absent"`. Unknown or non-`@context` keys, conflicting bare vs. arity-qualified modes, and unknown mode values fail with `COMPILE_ERROR`. Marking a predicate `"present"` activates `@context`-conditioned `@data_invariant`s without requiring `contextFacts` (when `contextFacts` is non-empty, `"present"` predicates must also have `>= 1` matching fact). Marking a predicate `"absent"` fails with `COMPILE_ERROR` if `contextFacts` contains `>= 1` matching fact, disables `@context`-conditioned invariants referencing that predicate, omits `@context` mapping arms (retaining `@table` arms on hybrid predicates), and emits a contradictory ground rule (`if 1 = 2;`) for pure-`@context` predicates to preserve their signatures in `optimizedVd`.
+- `templateOnly` (optional boolean, default `false`): skips `contextFacts` type validation when `contextFacts` is empty (`contextFacts` is validated whenever non-empty).
 
 Response (success):
 ```json
@@ -291,9 +298,15 @@ Supported `operation.kind` values match `@useverdict/oracle` `BundleOperation`:
   - **Outer-row root elision (`sqlContext.outerTable`):** When `outerTable` is non-empty, `sql.isAuthorized` rejects `pairs` (`COMPILE_ERROR`), forces correlated `EXISTS (...)` lowering, and validates the host assertion before rule pruning (even if the action prunes all rules): `outerTable` must be an unqualified or `schema.table` SQL identifier, `outerColumn` must have the form `alias.column` (with a plain or double-quoted column identifier), and at least one `@table(...)` mapping must match `outerTable`, declare `@primary_key("<column>")` for that column, and match both the logical resource type and `outerPhysicalType`. When `useSearchPath` is `false` (default), unqualified table names match `"public.<table>"`; when `useSearchPath` is `true`, `outerTable` and `@table(...)` must match verbatim. During lowering, matching `@table(...)` scans whose primary-key position is bound directly to the original outer key reference `<alias>.<column>` directly instead of re-scanning the table, while retaining mapped-column `IS NOT NULL` checks, literal-argument equalities, and `@where(...)` filters on the outer alias; other hops (such as foreign-key joins or recursive working-table bindings) continue to scan the table normally.
 - `"sql.authorizedIds"` (`actor`, `action`, `resourceType`, `candidateDomain`, optional `mode`) -> composable SQL query returning one column (`v0` / `resultColumn`) of authorized resource values.
 - `"prove"` (`predicate`, optional `relation`, `terms[]`) -> boolean plus grounded proof witness (`{ kind: "proof", value, steps, assumptions? }`).
+- `"auditInvariant"` (`invariantId`) -> violation-check query for the declared `@data_invariant` matching `invariantId` (`Assumption.id` from `describe.dataInvariants`). Compiles the logical negation (`∃ vars. ¬B_1 ∨ ... ∨ ¬B_K`) directly against unoptimized base mappings (`@table` + `@where` + mapped-column `IS NOT NULL`, plus `@context` when referenced) without installing `@data_invariant` assumptions as optimization dependencies, into a single runnable `SELECT 1 AS v0 ... LIMIT 1` statement (combining multiple specialized or disjunctive branches with `UNION ALL`). Returns `resultKind: "tuples"` and `resultTypes: []` (or `staticResult: { "kind": "tuples", "tuples": [] }` when statically unsatisfiable) with no `optimizations` metadata. Fails with `COMPILE_ERROR` if `invariantId` is empty or unknown; pure-table invariants require empty `contextFacts` and empty `contextModes` (emitting zero context parameters), while `@context`-dependent invariants require every referenced `@context` predicate to have `>= 1` matching fact in `contextFacts` at runtime (or `templateOnly: true` with `contextModes` set to `"present"`), failing with `COMPILE_ERROR` when omitted or marked `"absent"`.
 
-**`@context` cardinality cache isolation:**
-- For every `@context` predicate referenced by a `@data_invariant` assumption, the session template cache key includes its `contextFacts` cardinality bucket (`"0"`, `"1"`, or `"many"`). Templates compiled with an empty, singleton, or multi-fact context never collide in the session cache, ensuring context-gated invariants activate only for requests whose referenced `@context` predicates are non-empty.
+**`@context` modes and cardinality cache isolation (`contextModes`):**
+- Optional top-level object on `compile` and `inspectOptimized` mapping `"<predicate>"` (all `@context` arities of that public predicate) or `"<predicate>/<arity>"` to `"dynamic"` (default), `"present"`, or `"absent"`.
+- **Validation:** Unknown or non-`@context` keys, conflicting bare vs. arity-qualified modes, or unknown mode values fail with `COMPILE_ERROR`. Runtime `compile` (`templateOnly: false`) fails closed with `COMPILE_ERROR` when a `"present"` predicate has `0` matching `contextFacts` or an `"absent"` predicate has `>= 1` matching `contextFacts`. `inspectOptimized` (and `templateOnly: true` when `contextFacts` is non-empty) also rejects `"absent"` with `>= 1` matching `contextFacts`.
+- **Lowering and caching:**
+  - `"dynamic"` (default): includes each `@data_invariant`-referenced `@context` predicate's `contextFacts` cardinality bucket (`"0"`, `"1"`, or `"many"`, or `"0"` during `templateOnly: true`) in the session template cache key so empty, singleton, and multi-fact requests never collide and context-gated invariants activate only when all referenced `@context` predicates are non-empty.
+  - `"present"`: activates `@context`-conditioned `@data_invariant`s during `templateOnly: true` and `inspectOptimized`, and uses `"present"` in the cache key so a warmed `templateOnly: true` template is shared with runtime requests supplying `>= 1` matching `contextFacts` under the same `contextModes`.
+  - `"absent"`: disables `@context`-conditioned invariants referencing that predicate, prunes `@context` mapping arms and their array bind parameters (`unnest` / `json_each`) while retaining `@table` arms on hybrid predicates, short-circuits pure-`@context` queries to `staticResult`, and isolates cache entries by including non-`"dynamic"` `contextModes` entries in the session template cache key.
 
 **Action compilation mode (`operation.mode`):**
 - Accepted values are `""` (default), `"specialized"`, and `"shared"`; any other value is rejected with `COMPILE_ERROR`.
@@ -339,7 +352,7 @@ Response (success — static zero-query decision, e.g., provably empty or non-UU
 When `staticResult` is present, `sql`, `params`, `resultKind`, and `resultTypes` are omitted (`cacheHit` is included, and `optimizations` is included when at least one rewrite fired). Its shape matches the operation's empty result:
 - `authorize`: `{"kind":"boolean","value":false}`
 - `enumerate`, `filter`, `sql.authorizedIds`: `{"kind":"values","values":[]}`
-- `query`: `{"kind":"tuples","tuples":[]}`
+- `query`, `auditInvariant`: `{"kind":"tuples","tuples":[]}`
 - `prove`: `{"kind":"proof","value":false,"steps":[]}`
 - `sql.isAuthorized`: an unsatisfiable policy template returns `{"sql":"FALSE","params":[],"resultKind":"predicate","resultTypes":[...]}` so it remains directly embeddable in SQL; however, if a scalar parameter (such as `actor`) fails `uuid` validation against a strictly `uuid`-typed column, `compile` short-circuits with `staticResult: {"kind":"values","values":[]}` instead of `sql` (hosts should check `staticResult` before reading `sql` and treat it as `FALSE` / zero matches).
 
@@ -382,7 +395,7 @@ Every `params[]` entry includes an `origin` object identifying which request inp
 **Result decoding contract (`resultKind`):**
 - `"boolean"` (`authorize`): `authorize` emits `SELECT EXISTS (...) AS allowed`, which returns 1 row whose first column (`allowed`) is a boolean (`true`/`false` in PostgreSQL; `1`/`0` in SQLite). Decode as `false` when 0 rows are returned or the first column is null/falsy (`false`, `0`, `"f"`, `"false"`, `"0"`), and `true` only when a row is returned and its first column is truthy (`true`, non-zero integer `1`, `"t"`, `"true"`, `"1"`). Do not treat row presence alone (`>= 1` row) as `true` without inspecting the column value.
 - `"values"` (`enumerate`, `filter`, `sql.authorizedIds`): query returns rows with the projected value column (`t0_value`, `resultColumn` if present, `"v0"`, or column 0), decoded according to `resultTypes[0]` (or `t0_tag` if mixed/tagged). Identities are values carrying an entity type in `resultTypes` (or `t0_tag`); the current compiler never emits `"identities"` as `resultKind`. For `filter`, the host preserves candidate order and multiplicity matching the returned allowed set (or returned `candidate_index` column).
-- `"tuples"` (`query`): query returns one column per free variable in left-to-right order (decoded using `resultTypes` or `(tN_tag, tN_value)` pairs for polymorphic variables).
+- `"tuples"` (`query`, `auditInvariant`): for `query`, returns one column per free variable in left-to-right order (decoded using `resultTypes` or `(tN_tag, tN_value)` pairs for polymorphic variables). For `auditInvariant`, emits `SELECT 1 AS v0 ... LIMIT 1` with `resultTypes: []`: `0` rows (`tuples: []`) indicates zero violations, and `1` row (`[{"v0": 1}]`) indicates at least one violating database state.
 - `"proofEdges"` (`prove`): pass the complete row set to `decodeProof` or `verdict_decode_proof`.
 - `"predicate"` (`sql.isAuthorized`): `sql` is a SQL boolean expression embedded by the host inside `SELECT c.id FROM (VALUES ...) AS c(id) WHERE <sql>` (or paired `(actor, resource)` `VALUES` when `pairs` is present).
 
@@ -570,7 +583,7 @@ See [`BINDING_GUIDE.md`](BINDING_GUIDE.md) for host-memory conventions, release 
 ### 3.3 Single-query, determinism, and template caching
 - **Single parameterized SQL statement:** Each non-static operation compiles to one SQL statement (no multi-round-trip waterfalls).
 - **Determinism:** Identical policy, schema, dialect, and query shape must produce byte-identical SQL and parameter order across runs (never depend on randomized hash-map iteration).
-- **Value-independent caching:** Reusing a loaded `sessionId` across sequential `requests[]` with different actors, resources, `$globals`, or `@context` facts must never leak stale values or mis-bind parameter slots. For any `@context` predicate referenced by a `@data_invariant` assumption, the template cache key isolates requests by cardinality bucket (`"0"`, `"1"`, or `"many"`).
+- **Value-independent caching:** Reusing a loaded `sessionId` across sequential `requests[]` with different actors, resources, `$globals`, or `@context` facts must never leak stale values or mis-bind parameter slots. The template cache key includes non-`"dynamic"` `contextModes` entries and, for every `@context` predicate referenced by a `@data_invariant` assumption, its mode or observed cardinality bucket (`"0"`, `"1"`, `"many"`, `"present"`, or `"absent"`).
 
 ### 3.4 PostgreSQL lowering invariants
 - **Native physical columns on homogeneous schemas:** Columns mapped as `uuid`, `integer`, `bigint`, `boolean`, `text`/`varchar`, `timestamptz`, `timestamptz:s`, and `timestamptz:ms` must compare and join natively (`$N::uuid`, bare indexed columns, native `WITH RECURSIVE` working columns) with zero `to_jsonb(...)` boxing and zero `::text` casts blocking B-tree indexes.

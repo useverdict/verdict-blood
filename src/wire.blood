@@ -35,6 +35,7 @@ pub struct SqlContext {
 
 @derive(std.Json)
 pub struct Operation {
+    pub invariantId: str = ""
     pub kind: str = ""
     pub actor: Ground = Ground {}
     pub action: str = ""
@@ -95,6 +96,7 @@ pub struct Request {
     pub operation: Operation = Operation {}
     pub runtimeBindings: Map<str,Ground> = Map.new()
     pub contextPredicates: Vec<str> = []
+    pub contextModes: Map<str,str> = Map.new()
     pub contextFacts: Vec<ContextFact> = []
 }
 
@@ -112,7 +114,8 @@ priv fn ground(g: Ground) -> verdict.language.Term {
 }
 
 pub struct Session {
-    declarations: str
+    mappings: Vec<verdict.language.Mapping>
+    logical_only: bool
     description: str
     policy: verdict.language.Policy
     templates: Map<str,Template> = Map.new()
@@ -160,7 +163,12 @@ pub fn load(req: Request) -> Session fails { Problem } {
             m.filters.clear()
         }
     }
-    let declarations = render_declarations(policy,req,logical_only)
+    let mappings = policy.mappings.clone()
+    for m in mut mappings {
+        if m.table.is_empty() && req.contextPredicates.contains(m.head.name) {
+            m.context = true
+        }
+    }
     for m in mut policy.mappings {
         let contextual = req.contextPredicates.contains(m.head.name)
         if m.table.is_empty() && !m.context {
@@ -175,7 +183,7 @@ pub fn load(req: Request) -> Session fails { Problem } {
     let description = metadata(mut policy,logical_only)?
     if logical_only {
         infer_storage(mut policy)
-        return Session { policy: policy, description: description, declarations: declarations }
+        return Session { policy: policy, description: description, mappings: mappings, logical_only: logical_only }
     }
     match policy.dialect {
         .Postgres => ()
@@ -189,7 +197,7 @@ pub fn load(req: Request) -> Session fails { Problem } {
         }
     }
     infer_storage(mut policy)
-    Session { policy: policy, description: description, declarations: declarations }
+    Session { policy: policy, description: description, mappings: mappings, logical_only: logical_only }
 }
 
 priv fn invalid_json_response(detail: str, id: str = "null") -> str {

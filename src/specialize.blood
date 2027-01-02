@@ -101,8 +101,8 @@ priv fn specialize_atoms(policy: verdict.language.Policy, mut atoms: Vec<verdict
             fail .Invalid { message: "missing invariant variant" }
         }
         for m in policy.mappings {
-            if m.context && verdict.language.key(m.head) == verdict.language.key(a) && !contexts.contains(k) {
-                contexts.push(k.clone())
+            if m.context && verdict.language.key(m.head) == verdict.language.key(a) && !contexts.contains(verdict.language.key(a)) {
+                contexts.push(verdict.language.key(a))
             }
         }
     }

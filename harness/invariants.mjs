@@ -1069,6 +1069,109 @@ async function recursiveDecisionProofs(worker, dialect) {
   }
 }
 
+async function auditCases(worker, dialect) {
+  const integer = (value) => ({ kind: "int", value: String(value) });
+  const cases = {
+    equality: "x = y if pair(x,y)",
+    ordered: "x <= y if pair(x,y)",
+    disjoint: "not (p(x) and blocked(x))",
+    conditional: "not blocked(x) if p(x)",
+    required: "q(x) if p(x)",
+    wildcard: "pair(x,_) if p(x)",
+    either: "q(x) if p(x) or extra(x)",
+    overloaded: "not forbidden(x)",
+    scoped: "o = t if doc_org(d,o) and rls_tenant(t)",
+  };
+  const operations = Object.keys(cases).map((id) => ({
+    id,
+    kind: "auditInvariant",
+    invariantId: id,
+  }));
+  const results = [];
+  for (const violating of [false, true]) {
+    const data = fixture(
+      "audits",
+      dialect,
+      {
+        p: [
+          [integer(1), integer(1)],
+          [integer(3), integer(0)],
+        ],
+        more: [[integer(2)]],
+        extra: [[integer(4)]],
+        q: [[integer(1)], [integer(2)], [integer(4)]],
+        pair: [
+          [integer(1), integer(1)],
+          [integer(2), integer(2)],
+        ],
+        blocked: [[integer(3)]],
+        names: [[{ kind: "string", value: "bad" }]],
+        doc_org: docRows,
+        rls_tenant: null,
+      },
+      [],
+      [
+        request(
+          "tables",
+          [],
+          operations.filter((op) => op.id !== "scoped"),
+        ),
+        request(
+          "tenant",
+          [tenant("one")],
+          operations.filter((op) => op.id === "scoped"),
+        ),
+      ],
+    );
+    const table = (name) => data.physicalTables.find((t) => t.tableName === name);
+    table("p").columns[0].nullable = true;
+    table("p").rows.push({ c0: null, c1: integer(1) });
+    table("pair").columns[1].nullable = true;
+    table("pair").rows.push({ c0: integer(2), c1: null });
+    table("names").columns[0].nullable = true;
+    table("names").rows = [{ c0: violating ? { kind: "string", value: "bad" } : null }];
+    if (violating) {
+      table("q").rows = [];
+      table("pair").rows = [
+        { c0: integer(1), c1: integer(0) },
+        { c0: integer(2), c1: null },
+      ];
+      table("blocked").rows.push({ c0: integer(1) }, { c0: integer(2) });
+      table("doc_org").rows.push(
+        { c0: doc("c"), c1: org("two") },
+        { c0: doc("d"), c1: org("two") },
+      );
+    }
+    data.renderedPolicyVd = `
+      @table("p",c0:"bigint") @where(c1 == 1) declare p(int);
+      @table("more",c0:"bigint") declare p(int);
+      @table("extra",c0:"bigint") declare extra(int);
+      @table("q",c0:"bigint") declare q(int);
+      @table("pair",c0:"bigint",c1:"bigint") declare pair(int,int);
+      @table("blocked",c0:"bigint") declare blocked(int);
+      @table("names",c0:"text") declare forbidden(string);
+      @table("blocked",c0:"bigint") @where(c0 == 99) declare forbidden(int);
+      @table("doc_org",c0:"text",c1:"text") declare doc_org(Document,Organization);
+      @context declare rls_tenant(Organization);
+      ${Object.entries(cases)
+        .map(([id, body]) => `@data_invariant ${id}: assume ${body};`)
+        .join("\n")}`;
+    const responses = await worker.evaluate(data);
+    for (const { id, result, telemetry } of responses.flatMap((r) => r.operations)) {
+      assert.deepEqual(result, { kind: "tuples", tuples: violating ? [[]] : [] }, id);
+      assert.equal(telemetry.rowCount, Number(violating), id);
+      assert.match(telemetry.compiledSql, /LIMIT 1$/);
+      assert.deepEqual(telemetry.optimizations, []);
+      if (id === "scoped") assert.equal(telemetry.paramCount, 1);
+      if (id === "wildcard" && !violating) {
+        assert.match(JSON.stringify(telemetry.explain), /pair_key/);
+      }
+      results.push(telemetry.rowCount);
+    }
+  }
+  return { checks: results.length, violations: results.reduce((sum, count) => sum + count, 0) };
+}
+
 export async function runInvariants(options) {
   const { compilerPath, dialect, postgresUrl, fuzz, seeds } = options;
   const worker = new BundleWorker(process.execPath, [
@@ -1097,6 +1200,7 @@ export async function runInvariants(options) {
     await mixedDenyCase(worker, dialect);
     await chaseCase(worker, dialect);
     return {
+      audits: await auditCases(worker, dialect),
       z3: await verifyInvariants(options),
       sql: await sqlSuite(worker, options),
       scenarios: await scenarioSuite(worker, dialect),

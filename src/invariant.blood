@@ -18,17 +18,19 @@ priv struct Dependency {
     contexts: Vec<str>
 }
 
-priv fn context_count(req: Request, k: str) -> u64 {
+priv fn context_count(policy: verdict.language.Policy, req: Request, k: str) -> u64 {
+    let predicate = k.split("#")[0]
+    let types = policy.types.get(k) ?? []
     let count: u64 = 0
     for fact in req.contextFacts {
-        if "${fact.predicate}/${fact.terms.len()}" == k {
+        if fact.predicate == predicate && context_matches(fact,types) {
             count += 1
         }
     }
     count
 }
 
-priv fn dependencies(policy: verdict.language.Policy, req: Request) -> Vec<Dependency> {
+priv fn dependencies(policy: verdict.language.Policy, req: Request, modes: Map<str,str>) -> Vec<Dependency> {
     let result: Vec<Dependency> = []
     for i in 0..policy.invariants.len() {
         let item = policy.invariants[i]
@@ -89,13 +91,13 @@ priv fn dependencies(policy: verdict.language.Policy, req: Request) -> Vec<Depen
         let contexts: Vec<str> = []
         for m in policy.mappings {
             if m.context && (verdict.language.key(m.head) == verdict.language.key(head) || body.any { a => verdict.language.key(a) == verdict.language.key(m.head) }) {
-                let k = "${m.head.name.split("#")[0]}/${m.head.args.len()}"
+                let k = verdict.language.key(m.head)
                 if !contexts.contains(k) {
                     contexts.push(k)
                 }
             }
         }
-        if (contexts.any { k => context_count(req,k) == 0 }) {
+        if (contexts.any { k => verdict.language.one_of(["0","absent"],context_bucket(policy,req,modes,k)) }) {
             continue
         }
         result.push(Dependency { index: i,source: item.source.clone(),body: body,head: head,denial: item.negated,contexts: contexts })
@@ -566,7 +568,7 @@ priv fn simplify(policy: verdict.language.Policy, original: verdict.language.Rul
         if context {
             // A fresh arbitrary member witnesses nonemptiness. Only an EGD
             // that forces this member to the requested value can remove it.
-            if (atom.args.len() != 1 || !deps.any { d => d.contexts.contains("${atom.name.split("#")[0]}/1") }) {
+            if (atom.args.len() != 1 || !deps.any { d => d.contexts.contains(verdict.language.key(atom)) }) {
                 i += 1
                 continue
             }
@@ -891,7 +893,7 @@ priv fn prune_denies(mut policy: verdict.language.Policy, deps: Vec<Dependency>,
     policy.rules = kept
 }
 
-priv fn render_declarations(policy: verdict.language.Policy, req: Request, logical_only: bool) -> str {
+priv fn render_declarations(policy: verdict.language.Policy, mappings: Vec<verdict.language.Mapping>, modes: Map<str,str>, logical_only: bool) -> str {
     let dialect = if policy.dialect is .Sqlite { "sqlite" } else { "postgres" }
     let output = ""
     if !logical_only {
@@ -906,8 +908,28 @@ priv fn render_declarations(policy: verdict.language.Policy, req: Request, logic
             output.push("declare $name: ${t.typ};\n")
         }
     }
-    for m in policy.mappings {
-        if m.context || (m.table.is_empty() && req.contextPredicates.contains(m.head.name)) {
+    for m in mappings {
+        if m.context && (modes.get(context_key(m.head)) ?? "") == "absent" {
+            if (mappings.any { other => !other.context && verdict.language.key(other.head) == verdict.language.key(m.head) && verdict.language.argument_types(other.head) == verdict.language.argument_types(m.head) }) {
+                continue
+            }
+            // A ground contradiction preserves the signature without exposing
+            // an external input or introducing an unbound head variable.
+            let head = m.head.clone()
+            for t in mut head.args {
+                if !t.literal {
+                    t.name = ""
+                    t.value = match t.typ {
+                        "boolean" => "false"
+                        "timestamptz" => std.json.encode("1970-01-01T00:00:00Z")
+                        _ => "0"
+                    }
+                }
+            }
+            output.push("${verdict.language.vd_atom(head,Map.new())} if 1 = 2;\n")
+            continue
+        }
+        if m.context {
             output.push("@context ")
         } else if !m.table.is_empty() {
             output.push("@table(${std.json.encode(m.table)}")
@@ -940,14 +962,13 @@ priv fn render_declarations(policy: verdict.language.Policy, req: Request, logic
 }
 
 priv fn inspect_optimized(session: Session, req: Request) -> str fails { Problem } {
-    if !req.templateOnly {
-        check_context(session.policy,req)?
-    }
+    let modes = context_modes(session.policy,req,!req.contextFacts.is_empty())?
     let policy = session.policy.clone()
     let decision = policy.profile == "authorization"
-    let deps = dependencies(policy,req)
+    let deps = dependencies(policy,req,modes)
+    prune_context(mut policy,modes)
     let events = optimize(mut policy,deps,decision)
-    let output = session.declarations.clone()
+    let output = render_declarations(policy,session.mappings,modes,session.logical_only)
     // A removed definition can still be referenced by a surviving rule.
     // Keep its signature with a contradiction, never a new external input.
     let defined: Set<str> = Set.new()
@@ -1084,4 +1105,127 @@ priv fn equal_keys(proof: Chase, slots: Vec<u64>) -> bool {
         }
     }
     true
+}
+
+// Resolve public names once, before consulting the cache or pruning mappings.
+priv fn context_key(head: verdict.language.Atom) -> str {
+    "${head.name.split("#")[0]}/${head.args.len()}"
+}
+
+priv fn context_modes(policy: verdict.language.Policy, req: Request, runtime: bool) -> Map<str,str> fails { Problem } {
+    let modes: Map<str,str> = Map.new()
+    for name in req.contextModes.keys_view() {
+        let mode = req.contextModes.get(name) ?? ""
+        if !verdict.language.one_of(["dynamic","present","absent"],mode) {
+            fail .Invalid { message: "invalid context mode for $name" }
+        }
+        let found = false
+        for m in policy.mappings {
+            if !m.context {
+                continue
+            }
+            let k = context_key(m.head)
+            if name != k && name != m.head.name.split("#")[0] {
+                continue
+            }
+            found = true
+            if (modes.get(k) ?? mode) != mode {
+                fail .Invalid { message: "conflicting context modes for $k" }
+            }
+            modes.insert(k,mode.clone())
+        }
+        if !found {
+            fail .Invalid { message: "unknown context predicate $name" }
+        }
+    }
+    if req.op != "inspectOptimized" && req.operation.kind == "auditInvariant" {
+        check_audit(policy,req,modes)?
+    }
+    if runtime || !req.contextFacts.is_empty() {
+        check_context(policy,req)?
+    }
+    for m in policy.mappings {
+        if !m.context {
+            continue
+        }
+        let public_key = context_key(m.head)
+        let mode = modes.get(public_key) ?? "dynamic"
+        if mode == "dynamic" {
+            continue
+        }
+        let count = context_count(policy,req,verdict.language.key(m.head))
+        if runtime && mode == "present" && count == 0 {
+            fail .Invalid { message: "missing required context predicate $public_key" }
+        }
+        if mode == "absent" && count > 0 {
+            fail .Invalid { message: "unexpected facts for absent context predicate $public_key" }
+        }
+    }
+    let effective: Map<str,str> = Map.new()
+    for k in modes.keys_view() {
+        let mode = modes.get(k) ?? ""
+        if mode != "dynamic" {
+            effective.insert(k.clone(),mode)
+        }
+    }
+    effective
+}
+
+priv fn context_bucket(policy: verdict.language.Policy, req: Request, modes: Map<str,str>, k: str) -> str {
+    let public_key = "${k.split("#")[0]}/${k.split("/")[1]}"
+    if modes.lookup(public_key) is .Some(mode) {
+        return mode.clone()
+    }
+    let count = if req.templateOnly { 0 } else { context_count(policy,req,k) }
+    if count == 0 { "0" } else if count == 1 { "1" } else { "many" }
+}
+
+priv fn prune_context(mut policy: verdict.language.Policy, modes: Map<str,str>) {
+    if modes.is_empty() {
+        return
+    }
+    let mappings = std.mem.take(mut policy.mappings)
+    for m in mappings {
+        let item = m.clone()
+        if item.context && (modes.get(context_key(item.head)) ?? "") == "absent" {
+            if item.table.is_empty() {
+                continue
+            }
+            item.context = false
+        }
+        policy.mappings.push(item)
+    }
+}
+
+priv fn check_audit(policy: verdict.language.Policy, req: Request, modes: Map<str,str>) fails { Problem } {
+    let id = req.operation.invariantId
+    let found = false
+    let contextual = false
+    for item in policy.invariants {
+        if id.is_empty() || item.source.id != id {
+            continue
+        }
+        found = true
+        for m in policy.mappings {
+            if !m.context {
+                continue
+            }
+            let key = verdict.language.key(m.head)
+            if !(item.premise.any { a => verdict.language.key(a) == key }) && !(item.conclusion.any { a => verdict.language.key(a) == key }) {
+                continue
+            }
+            contextual = true
+            let k = verdict.language.key(m.head)
+            let mode = modes.get(context_key(m.head)) ?? "dynamic"
+            if mode == "absent" || (req.templateOnly && mode != "present") || (!req.templateOnly && context_count(policy,req,k) == 0) {
+                fail .Invalid { message: "context-dependent invariant requires contextFacts for audit" }
+            }
+        }
+    }
+    if !found {
+        fail .Invalid { message: "unknown data invariant $id" }
+    }
+    if !contextual && (!req.contextFacts.is_empty() || !req.contextModes.keys_view().is_empty()) {
+        fail .Invalid { message: "table-only invariant audit requires empty context" }
+    }
 }

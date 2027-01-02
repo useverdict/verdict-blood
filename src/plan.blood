@@ -135,9 +135,7 @@ priv fn select_sql(mut plan: Plan, row: Branch, columns: Vec<Node>) -> Node {
     let implied: Vec<Node> = []
     for check in checks {
         for col in operands(plan,check) {
-            if !row.cast_keys.contains(col) {
-                implied.push(col)
-            }
+            implied.push(col)
         }
     }
     checks = checks.filter { check => !implied_null(plan,check,implied) }
@@ -184,7 +182,10 @@ priv fn qualifier(plan: Plan, value: Node) -> str {
 // can succeed without evaluating every comparison.
 priv fn operands(plan: Plan, check: Node) -> Vec<Node> {
     if plan.nodes[check.id] is .Compare(left,_,right,_) {
-        return [left,right]
+        // A text cast preserves NULL, so the comparison also excludes NULL inputs.
+        let lhs = if plan.nodes[left.id] is .Text(col) { col } else { left }
+        let rhs = if plan.nodes[right.id] is .Text(col) { col } else { right }
+        return [lhs,rhs]
     }
     if plan.nodes[check.id] is .InList(col,_,_) {
         return [col]

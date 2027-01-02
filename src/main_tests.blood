@@ -334,7 +334,7 @@ test "shape-only requests retain static misses and scalar wire types" {
 
 test "invariant variants retain typed signatures and sorted context keys" {
     let session = load(Request { policyVd: "@context declare z(int); @context declare z(string); @context declare a(int); @data_invariant assume not z(x); @data_invariant assume not a(x);" })?
-    assert session.policy.invariant_contexts == ["a/1","z/1"]
+    assert session.policy.invariant_contexts == ["a#0/1","z#0/1","z#1/1"]
     assert session.policy.invariants.len() == 3
     assert session.policy.invariants[0].conclusion[0].name == "z#0"
     assert session.policy.invariants[1].conclusion[0].name == "z#1"
@@ -407,4 +407,129 @@ test "decision proofs retain competing positive and fallback candidates" {
             assert !result.contains("AS proof_candidate_2 LIMIT 1")
         }
     }
+}
+
+test "preconfigured context and invariant audits specialize independently" {
+    let session = load(Request { policyVd: "@context declare p(int); @data_invariant empty_p: assume not p(x);" })?
+    let req = std.json.decode<Request>("{\"templateOnly\": true, \"contextModes\": {\"p\": \"absent\"}, \"operation\": {\"kind\": \"query\", \"predicate\": \"p\", \"args\": [{\"free\": \"x\"}]}}")?
+    assert !(compile(mut session,req)?).contains("unnest")
+    req = std.json.decode<Request>("{\"templateOnly\": true, \"contextModes\": {\"p\": \"present\"}, \"operation\": {\"kind\": \"auditInvariant\", \"invariantId\": \"empty_p\"}}")?
+    assert (compile(mut session,req)?).contains("LIMIT 1")
+}
+
+test "context modes validate arities and isolate warmed templates" {
+    let session = load(Request { policyVd: "@context declare p(int); @context declare p(int,int); declare q(int); @data_invariant empty_p: assume not p(x);" })?
+    let req = Request { templateOnly: true,operation: Operation { kind: "query",predicate: "p",args: [Argument { free: "x" }] } }
+    for name in ["unknown","q","p/3","p/01"] {
+        req.contextModes = Map.new()
+        req.contextModes.insert(name.clone(),"present")
+        assert (try compile(mut session,req)).is_err()
+    }
+    req.contextModes = Map.new()
+    req.contextModes.insert("p","invalid")
+    assert (try compile(mut session,req)).is_err()
+    req.contextModes.insert("p","present")
+    req.contextModes.insert("p/1","absent")
+    assert (try compile(mut session,req)).is_err()
+    req.contextModes.insert("p/1","present")
+    let warm = compile(mut session,req)?
+    assert warm.contains("\"cacheHit\":false")
+    req.templateOnly = false
+    let fact = ContextFact { predicate: "p",terms: [Ground { kind: "int",value: .Str("1") }] }
+    req.contextFacts = [fact.clone()]
+    assert (try compile(mut session,req)).is_err()
+    req.contextModes = Map.new()
+    req.contextModes.insert("p/2","present")
+    req.contextModes.insert("p/1","present")
+    req.contextFacts.push(ContextFact { predicate: "p",terms: [fact.terms[0].clone(),fact.terms[0].clone()] })
+    assert (compile(mut session,req)?).contains("\"cacheHit\":true")
+    req.contextFacts.push(fact.clone())
+    assert (compile(mut session,req)?).contains("\"cacheHit\":true")
+    req.contextModes.insert("p/1","absent")
+    assert (try compile(mut session,req)).is_err()
+    assert (try inspect_optimized(session,req)).is_err()
+    req.contextFacts = []
+    req.contextModes = Map.new()
+    req.contextModes.insert("p/1","absent")
+    assert !(compile(mut session,req)?).contains("unnest")
+    req.contextModes.insert("p/1","dynamic")
+    for i in 0..3 {
+        let result = compile(mut session,req)?
+        assert result.contains("\"cacheHit\":false")
+        assert (compile(mut session,req)?).contains("\"cacheHit\":true")
+        req.contextFacts.push(fact.clone())
+    }
+}
+
+test "audit violations preserve every specialized branch and reject invalid scopes" {
+    let source = "@table(\"p\",x:\"bigint\") declare p(int); @table(\"q\",x:\"bigint\") declare q(int); @table(\"pair\",x:\"bigint\",y:\"bigint\") declare pair(int,int); @table(\"names\",x:\"text\") declare p(string); @context declare scope(int);"
+    let assumptions = "@data_invariant eq: assume x = y if pair(x,y); @data_invariant bound: assume x <= y if pair(x,y); @data_invariant disjoint: assume not (p(x) and q(x)); @data_invariant conditional: assume not q(x) if p(x); @data_invariant required: assume q(x) if p(x); @data_invariant wild: assume pair(x,_) if q(x); @data_invariant either: assume not q(x) if pair(x,_) or pair(_,x); @data_invariant both: assume not p(x); @data_invariant reflex: assume x = x if q(x); @data_invariant scoped: assume x = y if q(x) and scope(y);"
+    let session = load(Request { policyVd: "$source$assumptions" })?
+    let req = Request { operation: Operation { kind: "auditInvariant" } }
+    for id in ["","missing","scoped"] {
+        req.operation.invariantId = id.clone()
+        assert (try compile(mut session,req)).is_err()
+    }
+    for id in ["eq","bound","disjoint","conditional","required","wild","either","both"] {
+        req.operation.invariantId = id.clone()
+        let result = compile(mut session,req)?
+        assert result.contains("LIMIT 1")
+        assert result.contains("\"resultTypes\":[]")
+        assert !result.contains("optimizations")
+        assert result.contains("\"cacheHit\":false")
+        if id == "either" || id == "both" {
+            assert result.contains("UNION ALL")
+        }
+        if id == "required" || id == "wild" {
+            assert result.contains("NOT EXISTS")
+        }
+        if id == "wild" {
+            assert result.contains("IS NOT NULL")
+        }
+    }
+    req.operation.invariantId = "reflex"
+    assert (compile(mut session,req)?).contains("\"tuples\":[]")
+    req.contextModes.insert("scope","dynamic")
+    assert (try compile(mut session,req)).is_err()
+    req.operation.invariantId = "scoped"
+    req.templateOnly = true
+    assert (try compile(mut session,req)).is_err()
+    req.contextModes.insert("scope","present")
+    assert (compile(mut session,req)?).contains("unnest")
+    req.templateOnly = false
+    assert (try compile(mut session,req)).is_err()
+    req.contextFacts = [ContextFact { predicate: "scope",terms: [Ground { kind: "int",value: .Str("1") }] }]
+    assert (compile(mut session,req)?).contains("\"cacheHit\":true")
+    req.contextModes.insert("scope","absent")
+    assert (try compile(mut session,req)).is_err()
+}
+
+test "context overloads require a complete declared signature" {
+    let session = load(Request { policyVd: "@context declare p(int); @context declare p(string); @context declare pair(int,string); @context declare pair(string,int); declare q(int);" })?
+    let number = Ground { kind: "int",value: .Str("1") }
+    let text = Ground { kind: "string",value: .Str("a") }
+    let req = Request { contextFacts: [
+        ContextFact { predicate: "p",terms: [number.clone()] },
+        ContextFact { predicate: "p",terms: [text.clone()] },
+        ContextFact { predicate: "pair",terms: [text.clone(),number.clone()] }
+    ] }
+    check_context(session.policy,req)?
+    req.contextFacts = [ContextFact { predicate: "pair",terms: [number.clone(),number.clone()] }]
+    assert (try check_context(session.policy,req)).is_err()
+    req.contextFacts = [ContextFact { predicate: "q",terms: [number.clone()] }]
+    assert (try check_context(session.policy,req)).is_err()
+}
+
+test "postgres mixed UUID ordering compares canonical text" {
+    let plan = Plan { dialect: .Postgres,features: features(.Postgres),context: SqlContext {} }
+    let x = column(mut plan,"p","x")
+    let y = column(mut plan,"q","x")
+    let uuid = Field { typ: "User",physical: "uuid",expr: x }
+    let text = Field { typ: "User",physical: "text",expr: y }
+    for op in ["!=","<","<=",">",">="] {
+        let comparison = postgres_predicate(mut plan,uuid,op,text)
+        assert plan.nodes[comparison.id] is .Compare(left,actual,right,"text") && actual == op && right == y && plan.nodes[left.id] == Tree.Text(x)
+    }
+    let equality = postgres_predicate(mut plan,uuid,"=",text)
+    assert plan.nodes[equality.id] is .Compare(left,"=",right,"") && left == x && plan.nodes[right.id] == Tree.SafeUuid(y)
 }
